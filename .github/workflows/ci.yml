@@ -39,14 +39,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Generate and verify rustfmt patch
-        run: |
-          cargo fmt --all
-          git -c core.quotePath=false diff --no-ext-diff --no-color --unified=3 > /tmp/rustfmt.patch
-          echo RUSTFMT_PATCH_BEGIN
-          cat /tmp/rustfmt.patch
-          echo RUSTFMT_PATCH_END
-          cargo fmt --all -- --check
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Run tests
         run: cargo test --workspace

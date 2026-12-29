@@ -442,8 +442,7 @@ impl ConversationTurn {
         }
 
         match (self.status, &self.assistant_message_id, &self.failure_code) {
-            (TurnStatus::Pending, None, None)
-            | (TurnStatus::Completed, Some(_), None) => Ok(()),
+            (TurnStatus::Pending, None, None) | (TurnStatus::Completed, Some(_), None) => Ok(()),
             (TurnStatus::Failed, None, Some(failure_code)) => failure_code.validate(),
             _ => bail!("conversation turn fields do not match its lifecycle status"),
         }
@@ -601,12 +600,10 @@ mod tests {
     use super::*;
     use crate::{
         agent::{
-            AgentEngine, AgentProfile, GenerationConfig, ModelProvider, ModelRequest, ModelResponse,
-            ModelRoute,
+            AgentEngine, AgentProfile, GenerationConfig, ModelProvider, ModelRequest,
+            ModelResponse, ModelRoute,
         },
-        conversation::{
-            ConversationRequest, ConversationService, ConversationServiceConfig,
-        },
+        conversation::{ConversationRequest, ConversationService, ConversationServiceConfig},
     };
     use anyhow::Context;
     use async_trait::async_trait;
@@ -828,7 +825,10 @@ mod tests {
             if turns.values().any(|turn| {
                 turn.session_id == request.session_id && turn.status == TurnStatus::Pending
             }) {
-                bail!("session '{}' already has a pending turn", request.session_id);
+                bail!(
+                    "session '{}' already has a pending turn",
+                    request.session_id
+                );
             }
 
             if messages
@@ -842,11 +842,12 @@ mod tests {
                 .get_mut(&request.session_id)
                 .context("session message index is missing")?;
 
-            let sequence = session_messages
-                .last()
-                .map_or(Ok(1), |message| {
-                    message.sequence.checked_add(1).context("message sequence overflow")
-                })?;
+            let sequence = session_messages.last().map_or(Ok(1), |message| {
+                message
+                    .sequence
+                    .checked_add(1)
+                    .context("message sequence overflow")
+            })?;
             let user_message = ConversationMessage {
                 id: request.user_message.id.clone(),
                 session_id: request.user_message.session_id.clone(),
@@ -901,8 +902,7 @@ mod tests {
                     }
                     match (query.after_created_at_ms, &query.after_turn_id) {
                         (Some(timestamp), Some(turn_id)) => {
-                            (turn.created_at_ms, turn.id.as_str())
-                                > (timestamp, turn_id.as_str())
+                            (turn.created_at_ms, turn.id.as_str()) > (timestamp, turn_id.as_str())
                         }
                         _ => true,
                     }
@@ -987,7 +987,10 @@ mod tests {
                         return Ok(turn);
                     }
                 }
-                bail!("turn '{}' is already completed with a different result", request.turn_id);
+                bail!(
+                    "turn '{}' is already completed with a different result",
+                    request.turn_id
+                );
             }
             if turn.status != TurnStatus::Pending {
                 bail!("turn '{}' is not pending", request.turn_id);
@@ -1019,11 +1022,12 @@ mod tests {
                 .get_mut(&turn.session_id)
                 .context("session message index is missing")?;
 
-            let sequence = session_messages
-                .last()
-                .map_or(Ok(1), |message| {
-                    message.sequence.checked_add(1).context("message sequence overflow")
-                })?;
+            let sequence = session_messages.last().map_or(Ok(1), |message| {
+                message
+                    .sequence
+                    .checked_add(1)
+                    .context("message sequence overflow")
+            })?;
             let assistant_message = ConversationMessage {
                 id: request.assistant_message.id.clone(),
                 session_id: request.assistant_message.session_id.clone(),
@@ -1193,7 +1197,10 @@ mod tests {
     #[tokio::test]
     async fn begins_turn_and_persists_user_message_together() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let turn = store
             .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
@@ -1218,7 +1225,10 @@ mod tests {
     #[tokio::test]
     async fn begin_turn_is_idempotent_without_duplicate_user_message() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let request = begin_request("turn-1", "session-1", "user-1", "Hello");
 
         let first = store.begin_turn(request.clone()).await.unwrap();
@@ -1239,7 +1249,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_second_pending_turn_and_agent_mismatch() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_request("turn-1", "session-1", "user-1", "First"))
             .await
@@ -1272,7 +1285,10 @@ mod tests {
     #[tokio::test]
     async fn completes_turn_and_assistant_message_together() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
             .await
@@ -1295,7 +1311,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(completed.status, TurnStatus::Completed);
-        assert_eq!(completed.assistant_message_id.as_ref().unwrap().as_str(), "assistant-1");
+        assert_eq!(
+            completed.assistant_message_id.as_ref().unwrap().as_str(),
+            "assistant-1"
+        );
         assert_eq!(completed.version, 2);
         assert_eq!(completed, retry);
         assert_eq!(messages.len(), 2);
@@ -1305,7 +1324,10 @@ mod tests {
     #[tokio::test]
     async fn complete_turn_rejects_wrong_session_and_invalid_timestamps() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
             .await
@@ -1346,7 +1368,10 @@ mod tests {
     #[tokio::test]
     async fn failed_turn_is_terminal_and_stores_only_safe_failure_code() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
             .await
@@ -1383,13 +1408,20 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(messages.len(), 1, "failed turn must not create an assistant message");
+        assert_eq!(
+            messages.len(),
+            1,
+            "failed turn must not create an assistant message"
+        );
     }
 
     #[tokio::test]
     async fn pending_turn_recovery_is_ordered_and_cursor_paginated() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_request("turn-a", "session-1", "user-a", "A"))
             .await
@@ -1427,7 +1459,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_begin_turn_allows_only_one_pending_turn() {
         let store = Arc::new(MemorySessionStore::default());
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let first_store = Arc::clone(&store);
         let second_store = Arc::clone(&store);
@@ -1458,7 +1493,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_turn_role_and_partial_recovery_cursor() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let mut request = begin_request("turn-1", "session-1", "message-1", "Hello");
         request.user_message.role = ConversationRole::Assistant;
@@ -1715,10 +1753,7 @@ mod tests {
             requests: AsyncMutex::new(Vec::new()),
             should_fail,
         });
-        engine
-            .register_provider(provider.clone())
-            .await
-            .unwrap();
+        engine.register_provider(provider.clone()).await.unwrap();
         engine
             .register_agent(conversation_agent_profile())
             .await
@@ -1752,7 +1787,10 @@ mod tests {
     #[tokio::test]
     async fn conversation_service_uses_only_bounded_completed_history_and_persists_success() {
         let store = Arc::new(MemorySessionStore::default());
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         store
             .begin_turn(begin_request(
@@ -1766,11 +1804,7 @@ mod tests {
         store
             .complete_turn(CompleteTurnRequest {
                 turn_id: TurnId::new("turn-old").unwrap(),
-                assistant_message: assistant_message(
-                    "assistant-old",
-                    "session-1",
-                    "Old answer",
-                ),
+                assistant_message: assistant_message("assistant-old", "session-1", "Old answer"),
                 completed_at_ms: 1_300,
             })
             .await
@@ -1780,8 +1814,7 @@ mod tests {
             begin_request("turn-latest", "session-1", "user-latest", "Latest question");
         latest_begin.user_message.created_at_ms = 1_400;
         store.begin_turn(latest_begin).await.unwrap();
-        let mut latest_reply =
-            assistant_message("assistant-latest", "session-1", "Latest answer");
+        let mut latest_reply = assistant_message("assistant-latest", "session-1", "Latest answer");
         latest_reply.created_at_ms = 1_450;
         store
             .complete_turn(CompleteTurnRequest {
@@ -1823,7 +1856,9 @@ mod tests {
         assert_eq!(messages[1].content, "Latest question");
         assert_eq!(messages[2].content, "Latest answer");
         assert_eq!(messages[3].content, "Current question");
-        assert!(!messages.iter().any(|message| message.content == "Old question"));
+        assert!(!messages
+            .iter()
+            .any(|message| message.content == "Old question"));
 
         let persisted = store
             .list_messages(MessageListQuery {
@@ -1844,7 +1879,10 @@ mod tests {
     #[tokio::test]
     async fn conversation_service_marks_provider_failure_without_saving_assistant_output() {
         let store = Arc::new(MemorySessionStore::default());
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let (service, provider) = conversation_service(Arc::clone(&store), true, 10).await;
         let request = conversation_request(
             "turn-failed",
@@ -1882,7 +1920,10 @@ mod tests {
     #[tokio::test]
     async fn conversation_service_resumes_the_same_pending_turn_without_duplicate_user_message() {
         let store = Arc::new(MemorySessionStore::default());
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let request = conversation_request(
             "turn-resume",
             "user-resume",
@@ -1923,5 +1964,4 @@ mod tests {
         assert_eq!(messages[1].id.as_str(), "assistant-resume");
         assert_eq!(provider.requests.lock().await.len(), 1);
     }
-
 }

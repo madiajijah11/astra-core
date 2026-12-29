@@ -86,14 +86,12 @@ impl SqliteSessionStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to create SQLite database directory {}",
-                        parent.display()
-                    )
-                })?;
+            tokio::fs::create_dir_all(parent).await.with_context(|| {
+                format!(
+                    "failed to create SQLite database directory {}",
+                    parent.display()
+                )
+            })?;
         }
 
         let connect_options = SqliteConnectOptions::new()
@@ -175,9 +173,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn create_schema_v1(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> Result<()> {
+async fn create_schema_v1(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
     sqlx::query(
         r#"
         CREATE TABLE sessions (
@@ -242,9 +238,7 @@ async fn create_schema_v1(
     Ok(())
 }
 
-async fn create_schema_v2(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-) -> Result<()> {
+async fn create_schema_v2(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
     // Composite parent key is required to guarantee that turn message references
     // belong to the same session as the turn.
     sqlx::query(
@@ -417,10 +411,7 @@ async fn reserve_turn_writer(
     Ok(())
 }
 
-fn same_persisted_message(
-    saved: &ConversationMessage,
-    input: &NewConversationMessage,
-) -> bool {
+fn same_persisted_message(saved: &ConversationMessage, input: &NewConversationMessage) -> bool {
     saved.id == input.id
         && saved.session_id == input.session_id
         && saved.role == input.role
@@ -546,11 +537,7 @@ impl SessionStore for SqliteSessionStore {
         rows.into_iter().map(session_from_row).collect()
     }
 
-    async fn archive_session(
-        &self,
-        session_id: SessionId,
-        archived_at_ms: i64,
-    ) -> Result<Session> {
+    async fn archive_session(&self, session_id: SessionId, archived_at_ms: i64) -> Result<Session> {
         if archived_at_ms < 0 {
             bail!("archived_at_ms must not be negative");
         }
@@ -600,7 +587,7 @@ impl SessionStore for SqliteSessionStore {
                 "SELECT EXISTS(
                 SELECT 1 FROM conversation_turns
                 WHERE session_id = ?1 AND status = 'pending'
-            )"
+            )",
             )
             .bind(session_id.as_str())
             .fetch_one(&mut *transaction)
@@ -615,10 +602,7 @@ impl SessionStore for SqliteSessionStore {
         Ok(session)
     }
 
-    async fn append_message(
-        &self,
-        input: NewConversationMessage,
-    ) -> Result<ConversationMessage> {
+    async fn append_message(&self, input: NewConversationMessage) -> Result<ConversationMessage> {
         input.validate()?;
         let execution_json = input
             .execution
@@ -653,7 +637,12 @@ impl SessionStore for SqliteSessionStore {
         .bind(MAX_SQLITE_INTEGER)
         .execute(&mut *transaction)
         .await
-        .with_context(|| format!("failed to reserve append for session '{}'", input.session_id))?;
+        .with_context(|| {
+            format!(
+                "failed to reserve append for session '{}'",
+                input.session_id
+            )
+        })?;
 
         if update.rows_affected() == 0 {
             let row = sqlx::query("SELECT status, version FROM sessions WHERE id = ?1")
@@ -670,13 +659,16 @@ impl SessionStore for SqliteSessionStore {
                         bail!("session '{}' is archived", input.session_id);
                     }
                     if version == MAX_SQLITE_INTEGER {
-                        bail!("session '{}' version cannot be incremented", input.session_id);
+                        bail!(
+                            "session '{}' version cannot be incremented",
+                            input.session_id
+                        );
                     }
                     let has_pending_turn: bool = sqlx::query_scalar(
                         "SELECT EXISTS(
                             SELECT 1 FROM conversation_turns
                             WHERE session_id = ?1 AND status = 'pending'
-                        )"
+                        )",
                     )
                     .bind(input.session_id.as_str())
                     .fetch_one(&mut *transaction)
@@ -689,14 +681,13 @@ impl SessionStore for SqliteSessionStore {
             }
         }
 
-        let last_sequence: Option<i64> =
-            sqlx::query_scalar(
-                "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1"
-            )
-                .bind(input.session_id.as_str())
-                .fetch_one(&mut *transaction)
-                .await
-                .context("failed to allocate conversation message sequence")?;
+        let last_sequence: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1",
+        )
+        .bind(input.session_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("failed to allocate conversation message sequence")?;
 
         let sequence = match last_sequence {
             Some(previous) => previous
@@ -872,7 +863,10 @@ impl ConversationTurnStore for SqliteSessionStore {
                         bail!("turn agent_id does not match the owning session agent");
                     }
                     if version == MAX_SQLITE_INTEGER {
-                        bail!("session '{}' version cannot be incremented", request.session_id);
+                        bail!(
+                            "session '{}' version cannot be incremented",
+                            request.session_id
+                        );
                     }
                     bail!("session '{}' is not writable", request.session_id);
                 }
@@ -883,13 +877,16 @@ impl ConversationTurnStore for SqliteSessionStore {
             "SELECT EXISTS(
                 SELECT 1 FROM conversation_turns
                 WHERE session_id = ?1 AND status = 'pending'
-            )"
+            )",
         )
         .bind(request.session_id.as_str())
         .fetch_one(&mut *transaction)
         .await?;
         if pending_exists {
-            bail!("session '{}' already has a pending turn", request.session_id);
+            bail!(
+                "session '{}' already has a pending turn",
+                request.session_id
+            );
         }
 
         let last_sequence: Option<i64> = sqlx::query_scalar(
@@ -959,7 +956,10 @@ impl ConversationTurnStore for SqliteSessionStore {
         .await
         .with_context(|| format!("failed to create pending turn '{}'", turn.id))?;
 
-        transaction.commit().await.context("failed to commit pending turn")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit pending turn")?;
         Ok(turn)
     }
 
@@ -974,10 +974,7 @@ impl ConversationTurnStore for SqliteSessionStore {
         row.map(turn_from_row).transpose()
     }
 
-    async fn list_pending_turns(
-        &self,
-        query: PendingTurnQuery,
-    ) -> Result<Vec<ConversationTurn>> {
+    async fn list_pending_turns(&self, query: PendingTurnQuery) -> Result<Vec<ConversationTurn>> {
         query.validate()?;
         let after_turn_id = query.after_turn_id.as_ref().map(TurnId::as_str);
         let rows = sqlx::query(&format!(
@@ -1088,7 +1085,10 @@ impl ConversationTurnStore for SqliteSessionStore {
                     return Ok(turn);
                 }
             }
-            bail!("turn '{}' is already completed with a different result", request.turn_id);
+            bail!(
+                "turn '{}' is already completed with a different result",
+                request.turn_id
+            );
         }
         if turn.status != TurnStatus::Pending {
             bail!("turn '{}' is not pending", request.turn_id);
@@ -1129,7 +1129,10 @@ impl ConversationTurnStore for SqliteSessionStore {
             match status.as_deref() {
                 None => bail!("session '{}' does not exist", turn.session_id),
                 Some("archived") => bail!("session '{}' is archived", turn.session_id),
-                _ => bail!("session '{}' version cannot be incremented", turn.session_id),
+                _ => bail!(
+                    "session '{}' version cannot be incremented",
+                    turn.session_id
+                ),
             }
         }
 
@@ -1253,7 +1256,10 @@ impl ConversationTurnStore for SqliteSessionStore {
         .await
         .context("failed to reserve session for turn failure")?;
         if session_update.rows_affected() == 0 {
-            bail!("session '{}' is not writable for turn failure", turn.session_id);
+            bail!(
+                "session '{}' is not writable for turn failure",
+                turn.session_id
+            );
         }
 
         let update = sqlx::query(
@@ -1300,9 +1306,11 @@ mod tests {
     use tempfile::TempDir;
 
     async fn open_store(directory: &TempDir) -> SqliteSessionStore {
-        SqliteSessionStore::open(SqliteStoreOptions::new(directory.path().join("sessions.sqlite")))
-            .await
-            .unwrap()
+        SqliteSessionStore::open(SqliteStoreOptions::new(
+            directory.path().join("sessions.sqlite"),
+        ))
+        .await
+        .unwrap()
     }
 
     fn new_session(id: &str) -> NewSession {
@@ -1324,7 +1332,6 @@ mod tests {
             execution: None,
         }
     }
-
 
     fn begin_turn_request(
         turn_id: &str,
@@ -1460,7 +1467,10 @@ mod tests {
         let options = SqliteStoreOptions::new(directory.path().join("sessions.sqlite"));
         let store = SqliteSessionStore::open(options.clone()).await.unwrap();
 
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .append_message(user_message("message-1", "session-1", "Hello from disk"))
             .await
@@ -1491,7 +1501,11 @@ mod tests {
     #[tokio::test]
     async fn creates_nested_database_directories_and_applies_schema() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("nested").join("deep").join("sessions.sqlite");
+        let path = directory
+            .path()
+            .join("nested")
+            .join("deep")
+            .join("sessions.sqlite");
         let store = SqliteSessionStore::open(SqliteStoreOptions::new(path.clone()))
             .await
             .unwrap();
@@ -1518,15 +1532,24 @@ mod tests {
         )
         .execute(&store.pool)
         .await;
-        assert!(orphan_insert.is_err(), "foreign keys must reject orphan messages");
+        assert!(
+            orphan_insert.is_err(),
+            "foreign keys must reject orphan messages"
+        );
     }
 
     #[tokio::test]
     async fn rejects_duplicate_session_and_message_ids() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
-        assert!(store.create_session(new_session("session-1")).await.is_err());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        assert!(store
+            .create_session(new_session("session-1"))
+            .await
+            .is_err());
 
         store
             .append_message(user_message("message-1", "session-1", "First"))
@@ -1542,15 +1565,24 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(session.version, 2, "failed append must roll back the version update");
+        assert_eq!(
+            session.version, 2,
+            "failed append must roll back the version update"
+        );
     }
 
     #[tokio::test]
     async fn lists_sessions_with_filters_and_stable_order() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-b")).await.unwrap();
-        store.create_session(new_session("session-a")).await.unwrap();
+        store
+            .create_session(new_session("session-b"))
+            .await
+            .unwrap();
+        store
+            .create_session(new_session("session-a"))
+            .await
+            .unwrap();
 
         let page = store
             .list_sessions(SessionListQuery {
@@ -1569,7 +1601,10 @@ mod tests {
     async fn archives_idempotently_and_blocks_appends() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let id = SessionId::new("session-1").unwrap();
 
         let first = store.archive_session(id.clone(), 2_000).await.unwrap();
@@ -1587,7 +1622,10 @@ mod tests {
     async fn appends_messages_with_assistant_metadata() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let message = NewConversationMessage {
             id: MessageId::new("assistant-1").unwrap(),
@@ -1633,7 +1671,10 @@ mod tests {
     async fn message_pagination_is_exclusive_and_ordered() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         for index in 1..=5 {
             store
                 .append_message(user_message(
@@ -1655,7 +1696,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            page.iter().map(|message| message.sequence).collect::<Vec<_>>(),
+            page.iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
             vec![3, 4]
         );
     }
@@ -1672,7 +1715,10 @@ mod tests {
             .await
             .unwrap(),
         );
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let tasks = (0..32).map(|index| {
             let store = Arc::clone(&store);
@@ -1702,7 +1748,10 @@ mod tests {
             .unwrap();
         assert_eq!(messages.len(), 32);
         assert_eq!(
-            messages.iter().map(|message| message.sequence).collect::<Vec<_>>(),
+            messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
             (1..=32).collect::<Vec<_>>()
         );
     }
@@ -1759,7 +1808,9 @@ mod tests {
             .await
             .is_err());
 
-        let inspect_options = SqliteConnectOptions::new().filename(&path).foreign_keys(true);
+        let inspect_options = SqliteConnectOptions::new()
+            .filename(&path)
+            .foreign_keys(true);
         let inspect_pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(inspect_options)
@@ -1790,9 +1841,17 @@ mod tests {
         let path = directory.path().join("turn-reopen.sqlite");
         let options = SqliteStoreOptions::new(&path);
         let store = SqliteSessionStore::open(options.clone()).await.unwrap();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let created = store
-            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Persist me"))
+            .begin_turn(begin_turn_request(
+                "turn-1",
+                "session-1",
+                "user-1",
+                "Persist me",
+            ))
             .await
             .unwrap();
         store.close().await;
@@ -1823,7 +1882,10 @@ mod tests {
     async fn begins_turn_idempotently_and_blocks_other_writes_while_pending() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let request = begin_turn_request("turn-1", "session-1", "user-1", "Hello");
 
         let first = store.begin_turn(request.clone()).await.unwrap();
@@ -1831,7 +1893,12 @@ mod tests {
         assert_eq!(first, retry);
 
         assert!(store
-            .begin_turn(begin_turn_request("turn-2", "session-1", "user-2", "Another"))
+            .begin_turn(begin_turn_request(
+                "turn-2",
+                "session-1",
+                "user-2",
+                "Another"
+            ))
             .await
             .is_err());
         assert!(store
@@ -1859,9 +1926,17 @@ mod tests {
     async fn completes_turn_atomically_and_is_idempotent_for_same_result() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
         store
-            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_turn_request(
+                "turn-1",
+                "session-1",
+                "user-1",
+                "Question",
+            ))
             .await
             .unwrap();
 
@@ -1888,7 +1963,13 @@ mod tests {
         assert_eq!(messages[1].role, ConversationRole::Assistant);
         assert_eq!(messages[1].content, "Answer");
         assert_eq!(
-            messages[1].execution.as_ref().unwrap().usage.unwrap().output_tokens,
+            messages[1]
+                .execution
+                .as_ref()
+                .unwrap()
+                .usage
+                .unwrap()
+                .output_tokens,
             4
         );
         assert!(store
@@ -1905,9 +1986,17 @@ mod tests {
     async fn failed_turn_persists_safe_code_and_allows_next_turn() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
         store
-            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_turn_request(
+                "turn-1",
+                "session-1",
+                "user-1",
+                "Question",
+            ))
             .await
             .unwrap();
 
@@ -1920,7 +2009,10 @@ mod tests {
         let retry = store.fail_turn(failure).await.unwrap();
         assert_eq!(failed, retry);
         assert_eq!(failed.status, TurnStatus::Failed);
-        assert_eq!(failed.failure_code.as_ref().unwrap().as_str(), "provider_timeout");
+        assert_eq!(
+            failed.failure_code.as_ref().unwrap().as_str(),
+            "provider_timeout"
+        );
 
         let pending = store
             .list_pending_turns(PendingTurnQuery::default())
@@ -1940,8 +2032,14 @@ mod tests {
     async fn pending_turn_recovery_uses_stable_cursor_order() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
-        store.create_session(new_session("session-2")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        store
+            .create_session(new_session("session-2"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_turn_request("turn-b", "session-2", "user-b", "B"))
             .await
@@ -1978,7 +2076,10 @@ mod tests {
     async fn database_unique_index_rejects_second_pending_turn_directly() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "First"))
             .await
@@ -2041,7 +2142,10 @@ mod tests {
             .await
             .unwrap(),
         );
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let tasks = (0..12).map(|index| {
             let store = Arc::clone(&store);
@@ -2084,7 +2188,10 @@ mod tests {
     async fn completed_turn_history_is_bounded_and_excludes_pending_or_failed_turns() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         for index in 1..=2 {
             let turn_id = format!("turn-{index}");
@@ -2099,11 +2206,8 @@ mod tests {
                 ))
                 .await
                 .unwrap();
-            let mut reply = assistant_message(
-                &assistant_id,
-                "session-1",
-                &format!("Answer {index}"),
-            );
+            let mut reply =
+                assistant_message(&assistant_id, "session-1", &format!("Answer {index}"));
             reply.created_at_ms = 1_200 + index;
             store
                 .complete_turn(CompleteTurnRequest {
@@ -2157,7 +2261,10 @@ mod tests {
     async fn failed_assistant_insert_does_not_complete_turn_or_increment_session() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         // Create a pre-existing message ID before the turn begins.
         store
             .append_message(NewConversationMessage {
@@ -2167,7 +2274,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .begin_turn(begin_turn_request(
+                "turn-1",
+                "session-1",
+                "user-1",
+                "Question",
+            ))
             .await
             .unwrap();
         let before = store

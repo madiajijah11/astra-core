@@ -5,10 +5,10 @@
 
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AssistantExecutionMetadata,
-    BeginTurnRequest, CompleteTurnRequest, ConversationMessage, ConversationRole,
-    ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId, MessageRole,
-    ModelMessage, NewConversationMessage, SessionId, SessionStatus, TurnFailureCode, TurnId,
-    TurnStatus, MAX_PAGE_SIZE,
+    BeginTurnRequest, CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
+    ConversationTurnStore, FailTurnRequest, MessageId, MessageRole, ModelMessage,
+    NewConversationMessage, SessionId, SessionStatus, TurnFailureCode, TurnId, TurnStatus,
+    MAX_PAGE_SIZE,
 };
 use anyhow::{bail, Context, Result};
 use std::{
@@ -36,9 +36,7 @@ impl Default for ConversationServiceConfig {
 impl ConversationServiceConfig {
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_PAGE_SIZE).contains(&self.history_turn_limit) {
-            bail!(
-                "conversation history_turn_limit must be between 1 and {MAX_PAGE_SIZE}"
-            );
+            bail!("conversation history_turn_limit must be between 1 and {MAX_PAGE_SIZE}");
         }
         Ok(())
     }
@@ -106,10 +104,7 @@ impl Drop for ActiveSessionGuard {
 }
 
 impl ConversationService {
-    pub fn new(
-        engine: Arc<AgentEngine>,
-        store: Arc<dyn ConversationTurnStore>,
-    ) -> Self {
+    pub fn new(engine: Arc<AgentEngine>, store: Arc<dyn ConversationTurnStore>) -> Self {
         Self::with_config(engine, store, ConversationServiceConfig::default())
             .expect("default conversation service configuration is valid")
     }
@@ -201,10 +196,7 @@ impl ConversationService {
         // Pending and failed user inputs never enter model context.
         let completed_messages = self
             .store
-            .list_completed_turn_messages(
-                session.id.clone(),
-                self.config.history_turn_limit,
-            )
+            .list_completed_turn_messages(session.id.clone(), self.config.history_turn_limit)
             .await
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
