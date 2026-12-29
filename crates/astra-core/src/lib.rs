@@ -6,6 +6,7 @@ pub mod conversation;
 pub mod events;
 pub mod runtime;
 pub mod sessions;
+pub mod tools;
 
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunHistoryRequest, AgentRunRequest, AgentRunResult,
@@ -19,6 +20,10 @@ pub use conversation::{
 };
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
+pub use tools::{
+    ToolCallId, ToolDefinition, ToolExecutionClass, ToolExecutionContext, ToolHandler, ToolId,
+    ToolRegistry,
+};
 
 pub use sessions::{
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
