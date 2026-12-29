@@ -47,10 +47,12 @@ The key is read at adapter construction and is never stored in TOML or source
 control. Use HTTPS for remote providers. Local HTTP endpoints are useful for
 development and mock testing, but must not carry production credentials.
 
-This adapter currently sends one non-streaming request using the Chat Completions
-`max_tokens` field. Streaming, provider-specific request variants, retries,
-persistent sessions, memory, tool-use loops, and multi-agent orchestration remain
-separate milestones.
+The adapter supports both non-streaming and streaming Chat Completions requests.
+Streaming emits normalized text deltas followed by completion metadata. The Agent
+Engine enforces one deadline across connection setup and stream consumption. The
+SSE parser handles split transport chunks and CRLF/LF framing, with a 1 MiB limit
+per event. Provider-specific request variants, retries, persistent sessions, memory,
+tool-use loops, and multi-agent orchestration remain separate milestones.
 
 ## Requirements
 

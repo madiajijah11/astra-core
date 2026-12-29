@@ -34,6 +34,14 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - AgentEngine: profile/provider registration and bounded execution.
 - Provider adapter crate: translates the neutral contract to one external API protocol.
 
+## Streaming semantics
+
+- ModelStreamEvent contains text deltas and a terminal completion event.
+- ModelEventStream is owned and provider-neutral; the core does not depend on HTTP or SSE.
+- The Agent Engine enforces an absolute deadline across initial connection setup and stream consumption.
+- Dropping the event stream cancels provider work.
+- Providers that do not implement streaming receive an explicit unsupported-streaming error.
+
 ## Concurrency and failure behavior
 
 - Agent profiles and provider adapters are stored behind asynchronous read/write locks.
@@ -55,6 +63,7 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - HTTPS should be used for remote providers; plain HTTP is appropriate only for
   trusted local development endpoints.
 - Prompts and outputs are not logged by the engine or adapter.
+- SSE event payloads are bounded to 1 MiB per event.
 - There is no shell, browser, MCP, or arbitrary tool execution in this slice.
 - Tool calls must later pass through a separate policy and approval engine.
 

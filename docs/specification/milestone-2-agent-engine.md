@@ -50,6 +50,18 @@ was also confirmed.
 
 This is local validation evidence only; GitHub Actions has not yet been restored.
 
+## Milestone 2B.1 Windows validation record
+
+Validated using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 24 tests total (18 astra-core, 5 provider adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed.
+- Example configuration validation: passed.
+
+The local validation script reported all commands passed.
+
 ## Validation
 
 Run from repository root:

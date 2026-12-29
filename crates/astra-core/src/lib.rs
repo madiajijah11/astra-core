@@ -7,8 +7,8 @@ pub mod runtime;
 
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunRequest, AgentRunResult, FinishReason,
-    GenerationConfig, MessageRole, ModelMessage, ModelProvider, ModelRequest, ModelResponse,
-    ModelRoute, TokenUsage,
+    GenerationConfig, MessageRole, ModelEventStream, ModelMessage, ModelProvider, ModelRequest,
+    ModelResponse, ModelRoute, ModelStreamEvent, TokenUsage,
 };
 pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
 pub use events::{CoreEvent, EventBus};

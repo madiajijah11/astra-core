@@ -6,11 +6,14 @@
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use futures_core::Stream;
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     path::Path,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -164,6 +167,22 @@ pub struct ModelResponse {
     pub usage: Option<TokenUsage>,
 }
 
+/** One normalized event emitted during a streaming model generation. */
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelStreamEvent {
+    /// A new piece of assistant text.
+    TextDelta(String),
+    /// The provider has completed the generation.
+    Completed {
+        finish_reason: FinishReason,
+        usage: Option<TokenUsage>,
+    },
+}
+
+/// Owned, provider-neutral stream of generation events.
+pub type ModelEventStream =
+    Pin<Box<dyn Stream<Item = Result<ModelStreamEvent>> + Send + 'static>>;
+
 /// Contract implemented by Astra-owned provider adapters.
 ///
 /// Implementations must not retain request content longer than required and
@@ -179,6 +198,18 @@ pub trait ModelProvider: Send + Sync {
     /// cancels the caller's wait. Adapters should propagate cancellation to
     /// their underlying HTTP request where their transport permits it.
     async fn generate(&self, request: ModelRequest) -> Result<ModelResponse>;
+
+    /// Start a streaming generation.
+    ///
+    /// Providers that do not support streaming may keep this default method.
+    /// The returned stream owns its transport state and can be cancelled by
+    /// dropping it.
+    async fn stream(&self, _request: ModelRequest) -> Result<ModelEventStream> {
+        bail!(
+            "provider '{}' does not support streaming",
+            self.provider_id()
+        );
+    }
 }
 
 /// Input to one agent execution.
@@ -245,18 +276,16 @@ impl AgentEngine {
         Ok(())
     }
 
-    /// Execute one user input against the registered agent and provider.
-    pub async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult> {
-        if request.input.trim().is_empty() {
-            bail!("agent input must not be empty");
-        }
-
+    async fn resolve_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<(Arc<AgentProfile>, Arc<dyn ModelProvider>)> {
         let profile = {
             let profiles = self.profiles.read().await;
             profiles
-                .get(&request.agent_id)
+                .get(agent_id)
                 .cloned()
-                .with_context(|| format!("agent '{}' is not registered", request.agent_id))?
+                .with_context(|| format!("agent '{agent_id}' is not registered"))?
         };
 
         let provider = {
@@ -272,10 +301,12 @@ impl AgentEngine {
                 })?
         };
 
-        let provider_id = provider.provider_id().to_owned();
-        let model = profile.model.model.clone();
-        let model_request = ModelRequest {
-            model: model.clone(),
+        Ok((profile, provider))
+    }
+
+    fn build_model_request(profile: &AgentProfile, input: String) -> ModelRequest {
+        ModelRequest {
+            model: profile.model.model.clone(),
             messages: vec![
                 ModelMessage {
                     role: MessageRole::System,
@@ -283,12 +314,24 @@ impl AgentEngine {
                 },
                 ModelMessage {
                     role: MessageRole::User,
-                    content: request.input,
+                    content: input,
                 },
             ],
             temperature: profile.generation.temperature,
             max_output_tokens: profile.generation.max_output_tokens,
-        };
+        }
+    }
+
+    /// Execute one user input and collect the complete assistant response.
+    pub async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult> {
+        if request.input.trim().is_empty() {
+            bail!("agent input must not be empty");
+        }
+
+        let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
+        let provider_id = provider.provider_id().to_owned();
+        let model = profile.model.model.clone();
+        let model_request = Self::build_model_request(&profile, request.input);
 
         let started = Instant::now();
         let response = tokio::time::timeout(
@@ -316,6 +359,47 @@ impl AgentEngine {
         })
     }
 
+    /// Start a streaming execution for an agent.
+    ///
+    /// The profile timeout covers both connection setup and consumption of the
+    /// complete stream. Dropping the returned stream cancels the provider stream.
+    pub async fn run_stream(&self, request: AgentRunRequest) -> Result<ModelEventStream> {
+        if request.input.trim().is_empty() {
+            bail!("agent input must not be empty");
+        }
+
+        let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
+        let timeout_seconds = profile.timeout_seconds;
+        let timeout_message = format!(
+            "agent '{}' exceeded its {} second execution timeout",
+            profile.id, timeout_seconds
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+        let model_request = Self::build_model_request(&profile, request.input);
+
+        let provider_stream = tokio::time::timeout_at(deadline, provider.stream(model_request))
+            .await
+            .with_context(|| timeout_message.clone())??;
+
+        let timed_stream = async_stream::try_stream! {
+            let mut events = provider_stream;
+            loop {
+                let next = tokio::time::timeout_at(deadline, events.next())
+                    .await
+                    .with_context(|| timeout_message.clone())?;
+
+                match next {
+                    Some(event) => {
+                        yield event?;
+                    }
+                    None => break,
+                }
+            }
+        };
+
+        Ok(Box::pin(timed_stream))
+    }
+
     pub async fn agent_count(&self) -> usize {
         self.profiles.read().await.len()
     }
@@ -328,6 +412,7 @@ impl AgentEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use tokio::sync::Mutex;
 
     struct MockProvider {
@@ -473,6 +558,197 @@ mod tests {
         profile.generation.max_output_tokens = 0;
 
         assert!(profile.validate().is_err());
+    }
+
+    struct StreamingMockProvider;
+
+    #[async_trait]
+    impl ModelProvider for StreamingMockProvider {
+        fn provider_id(&self) -> &str {
+            "streaming-mock"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            bail!("non-streaming path is not used by this test provider");
+        }
+
+        async fn stream(&self, _request: ModelRequest) -> Result<ModelEventStream> {
+            let events = vec![
+                Ok(ModelStreamEvent::TextDelta("Hello".into())),
+                Ok(ModelStreamEvent::TextDelta(" Astra".into())),
+                Ok(ModelStreamEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: Some(TokenUsage {
+                        input_tokens: 8,
+                        output_tokens: 2,
+                    }),
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_normalized_events_through_agent_engine() {
+        let engine = AgentEngine::new();
+        let mut profile = test_profile();
+        profile.model.provider = "streaming-mock".into();
+        engine.register_provider(Arc::new(StreamingMockProvider)).await.unwrap();
+        engine.register_agent(profile).await.unwrap();
+
+        let mut stream = engine
+            .run_stream(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Stream this".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut text = String::new();
+        let mut completed = false;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelStreamEvent::Completed { finish_reason, usage } => {
+                    assert_eq!(finish_reason, FinishReason::Stop);
+                    assert_eq!(usage.unwrap().output_tokens, 2);
+                    completed = true;
+                }
+            }
+        }
+
+        assert_eq!(text, "Hello Astra");
+        assert!(completed);
+    }
+
+    #[tokio::test]
+    async fn rejects_streaming_when_provider_does_not_support_it() {
+        let engine = AgentEngine::new();
+        engine.register_provider(Arc::new(MockProvider {
+            requests: Mutex::new(Vec::new()),
+        })).await.unwrap();
+        engine.register_agent(test_profile()).await.unwrap();
+
+        let result = engine
+            .run_stream(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Stream this".into(),
+            })
+            .await;
+
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("does not support streaming"));
+    }
+
+    struct SlowStreamingProvider;
+
+    #[async_trait]
+    impl ModelProvider for SlowStreamingProvider {
+        fn provider_id(&self) -> &str {
+            "slow-stream"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            bail!("non-streaming path is not used by this test provider");
+        }
+
+        async fn stream(&self, _request: ModelRequest) -> Result<ModelEventStream> {
+            let stream = async_stream::stream! {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                yield Ok(ModelStreamEvent::TextDelta("too late".into()));
+            };
+            Ok(Box::pin(stream))
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_timeout_while_consuming_agent_stream() {
+        let engine = AgentEngine::new();
+        let mut profile = test_profile();
+        profile.model.provider = "slow-stream".into();
+        profile.timeout_seconds = 1;
+        engine
+            .register_provider(Arc::new(SlowStreamingProvider))
+            .await
+            .unwrap();
+        engine.register_agent(profile).await.unwrap();
+
+        let mut stream = engine
+            .run_stream(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "This stream should time out".into(),
+            })
+            .await
+            .unwrap();
+
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("execution timeout"));
+    }
+
+    struct DropSignal(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct NeverEndingStreamProvider {
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for NeverEndingStreamProvider {
+        fn provider_id(&self) -> &str {
+            "never-ending-stream"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            bail!("non-streaming path is not used by this test provider");
+        }
+
+        async fn stream(&self, _request: ModelRequest) -> Result<ModelEventStream> {
+            let dropped = self.dropped.clone();
+            let stream = async_stream::stream! {
+                let _drop_signal = DropSignal(dropped);
+                loop {
+                    yield Ok(ModelStreamEvent::TextDelta("partial".into()));
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            Ok(Box::pin(stream))
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_agent_stream_cancels_provider_stream() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let engine = AgentEngine::new();
+        let mut profile = test_profile();
+        profile.model.provider = "never-ending-stream".into();
+        engine
+            .register_provider(Arc::new(NeverEndingStreamProvider {
+                dropped: dropped.clone(),
+            }))
+            .await
+            .unwrap();
+        engine.register_agent(profile).await.unwrap();
+
+        let mut stream = engine
+            .run_stream(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Cancel this stream".into(),
+            })
+            .await
+            .unwrap();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first, ModelStreamEvent::TextDelta("partial".into()));
+
+        drop(stream);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     struct DelayedProvider;

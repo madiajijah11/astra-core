@@ -5,9 +5,16 @@
 //! specific API protocol.
 
 use anyhow::{bail, Context, Result};
-use astra_core::{FinishReason, ModelProvider, ModelRequest, ModelResponse, TokenUsage};
+use astra_core::{
+    FinishReason, ModelEventStream, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent,
+    TokenUsage,
+};
 use async_trait::async_trait;
-use reqwest::{header::AUTHORIZATION, Client, Url};
+use futures_util::StreamExt;
+use reqwest::{
+    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
+    Client, Url,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{env, fs, net::IpAddr, path::Path, time::Duration};
@@ -133,6 +140,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             messages: &request.messages,
             temperature: request.temperature,
             max_tokens: request.max_output_tokens,
+            stream: false,
         };
 
         let response = self
@@ -192,6 +200,135 @@ impl ModelProvider for OpenAiCompatibleProvider {
             }),
         })
     }
+
+    async fn stream(&self, request: ModelRequest) -> Result<ModelEventStream> {
+        if request.model.trim().is_empty() {
+            bail!("model name must not be empty");
+        }
+        if request.messages.is_empty() {
+            bail!("model request must contain at least one message");
+        }
+        if request.max_output_tokens == 0 {
+            bail!("max_output_tokens must be greater than zero");
+        }
+
+        let body = ChatCompletionRequest {
+            model: &request.model,
+            messages: &request.messages,
+            temperature: request.temperature,
+            max_tokens: request.max_output_tokens,
+            stream: true,
+        };
+
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .header(ACCEPT, "text/event-stream")
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("provider '{}' streaming request failed", self.provider_id))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let payload = response.json::<Value>().await.unwrap_or(Value::Null);
+            let message = payload
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(|message| redact_and_limit(message, &self.api_key))
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "provider returned an error response".to_owned());
+
+            bail!(
+                "provider '{}' returned HTTP {}: {}",
+                self.provider_id,
+                status,
+                message
+            );
+        }
+
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !content_type
+            .to_ascii_lowercase()
+            .starts_with("text/event-stream")
+        {
+            bail!(
+                "provider '{}' returned an unexpected streaming content type",
+                self.provider_id
+            );
+        }
+
+        let mut byte_stream = response.bytes_stream();
+        let stream = async_stream::try_stream! {
+            let mut decoder = SseDecoder::default();
+            let mut finish_reason = FinishReason::Other;
+            let mut usage = None;
+            let mut received_done = false;
+
+            while let Some(chunk) = byte_stream.next().await {
+                let chunk = chunk?;
+                for frame in decoder.push(&chunk)? {
+                    match parse_stream_frame(&frame)? {
+                        None => {
+                            received_done = true;
+                            break;
+                        }
+                        Some((delta, reason, frame_usage)) => {
+                            if let Some(delta) = delta {
+                                if !delta.is_empty() {
+                                    yield ModelStreamEvent::TextDelta(delta);
+                                }
+                            }
+                            if let Some(reason) = reason {
+                                finish_reason = reason;
+                            }
+                            if frame_usage.is_some() {
+                                usage = frame_usage;
+                            }
+                        }
+                    }
+                }
+
+                if received_done {
+                    break;
+                }
+            }
+
+            if !received_done {
+                for frame in decoder.finish()? {
+                    match parse_stream_frame(&frame)? {
+                        None => break,
+                        Some((delta, reason, frame_usage)) => {
+                            if let Some(delta) = delta {
+                                if !delta.is_empty() {
+                                    yield ModelStreamEvent::TextDelta(delta);
+                                }
+                            }
+                            if let Some(reason) = reason {
+                                finish_reason = reason;
+                            }
+                            if frame_usage.is_some() {
+                                usage = frame_usage;
+                            }
+                        }
+                    }
+                }
+            }
+
+            yield ModelStreamEvent::Completed {
+                finish_reason,
+                usage,
+            };
+        };
+
+        Ok(Box::pin(stream))
+    }
 }
 
 #[derive(Serialize)]
@@ -201,6 +338,7 @@ struct ChatCompletionRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     max_tokens: u32,
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -227,6 +365,124 @@ struct ChatCompletionUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+}
+
+const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Incremental Server-Sent Events decoder with a per-event size limit.
+#[derive(Default)]
+struct SseDecoder {
+    buffer: Vec<u8>,
+    data_lines: Vec<String>,
+    data_size: usize,
+}
+
+impl SseDecoder {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>> {
+        self.buffer.extend_from_slice(chunk);
+        if self.buffer.len() > MAX_SSE_EVENT_BYTES {
+            bail!("provider SSE line exceeded the maximum event size");
+        }
+
+        let mut frames = Vec::new();
+        while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
+            let mut line: Vec<u8> = self.buffer.drain(..=newline).collect();
+            line.pop();
+            self.process_line(&line, &mut frames)?;
+        }
+
+        if self.data_size + self.buffer.len() > MAX_SSE_EVENT_BYTES {
+            bail!("provider SSE event exceeded the maximum event size");
+        }
+
+        Ok(frames)
+    }
+
+    fn finish(&mut self) -> Result<Vec<String>> {
+        let mut frames = Vec::new();
+        let remaining = std::mem::take(&mut self.buffer);
+        if !remaining.is_empty() {
+            self.process_line(&remaining, &mut frames)?;
+        }
+        self.flush_frame(&mut frames);
+        Ok(frames)
+    }
+
+    fn process_line(&mut self, bytes: &[u8], frames: &mut Vec<String>) -> Result<()> {
+        let mut line = std::str::from_utf8(bytes)
+            .context("provider SSE stream contained invalid UTF-8")?;
+        line = line.strip_suffix('\r').unwrap_or(line);
+
+        if line.is_empty() {
+            self.flush_frame(frames);
+        } else if line.starts_with(':') {
+            // SSE comment / heartbeat.
+        } else if let Some(data) = line.strip_prefix("data:") {
+            let data = data.strip_prefix(' ').unwrap_or(data);
+            self.data_size = self.data_size.saturating_add(data.len() + 1);
+            if self.data_size > MAX_SSE_EVENT_BYTES {
+                bail!("provider SSE event exceeded the maximum event size");
+            }
+            self.data_lines.push(data.to_owned());
+        }
+
+        Ok(())
+    }
+
+    fn flush_frame(&mut self, frames: &mut Vec<String>) {
+        if !self.data_lines.is_empty() {
+            frames.push(self.data_lines.join("\n"));
+            self.data_lines.clear();
+            self.data_size = 0;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionStreamChunk {
+    #[serde(default)]
+    choices: Vec<ChatCompletionStreamChoice>,
+    usage: Option<ChatCompletionUsage>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionStreamChoice {
+    delta: Option<ChatCompletionDelta>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionDelta {
+    content: Option<String>,
+}
+
+/// Returns None for the protocol's terminal [DONE] frame.
+fn parse_stream_frame(
+    frame: &str,
+) -> Result<Option<(Option<String>, Option<FinishReason>, Option<TokenUsage>)>> {
+    if frame.trim() == "[DONE]" {
+        return Ok(None);
+    }
+
+    let payload: ChatCompletionStreamChunk =
+        serde_json::from_str(frame).context("provider returned an invalid SSE JSON frame")?;
+
+    let (delta, finish_reason) = match payload.choices.into_iter().next() {
+        Some(choice) => (
+            choice.delta.and_then(|delta| delta.content),
+            choice
+                .finish_reason
+                .as_deref()
+                .map(|reason| normalize_finish_reason(Some(reason))),
+        ),
+        None => (None, None),
+    };
+    let usage = payload.usage.map(|usage| TokenUsage {
+        input_tokens: usage.prompt_tokens,
+        output_tokens: usage.completion_tokens,
+    });
+
+    Ok(Some((delta, finish_reason, usage)))
 }
 
 fn normalize_finish_reason(reason: Option<&str>) -> FinishReason {
@@ -300,8 +556,10 @@ mod tests {
         ModelRoute,
     };
     use axum::{
+        body::Body,
         extract::State,
         http::{HeaderMap, StatusCode},
+        response::Response,
         routing::post,
         Json, Router,
     };
@@ -351,6 +609,55 @@ mod tests {
         };
         let app = Router::new()
             .route("/v1/chat/completions", post(mock_completion))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{address}/v1"), state, task)
+    }
+
+    async fn mock_stream_completion(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        Json(request_body): Json<Value>,
+    ) -> Response<Body> {
+        let authorization = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        *state.captured.lock().await = Some(CapturedRequest {
+            authorization,
+            body: request_body,
+        });
+
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"content":" Astra"},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2}}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn start_mock_stream_server() -> (String, MockState, JoinHandle<()>) {
+        let state = MockState {
+            status: StatusCode::OK,
+            response_body: Value::Null,
+            captured: Arc::new(Mutex::new(None)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_stream_completion))
             .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -470,6 +777,62 @@ mod tests {
         assert!(!error.contains("secret-test-api-key"));
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_sse_deltas_through_agent_engine() {
+        let (base_url, state, server) = start_mock_stream_server().await;
+        let provider =
+            OpenAiCompatibleProvider::with_api_key(config(base_url), "secret-test-api-key")
+                .unwrap();
+        let engine = AgentEngine::new();
+        engine.register_provider(Arc::new(provider)).await.unwrap();
+        engine.register_agent(assistant_profile()).await.unwrap();
+
+        let mut stream = engine
+            .run_stream(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Stream from Astra".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut output = String::new();
+        let mut completion = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelStreamEvent::TextDelta(delta) => output.push_str(&delta),
+                ModelStreamEvent::Completed {
+                    finish_reason,
+                    usage,
+                } => completion = Some((finish_reason, usage)),
+            }
+        }
+
+        assert_eq!(output, "Hello Astra");
+        let (finish_reason, usage) = completion.unwrap();
+        assert_eq!(finish_reason, FinishReason::Stop);
+        assert_eq!(usage.unwrap().output_tokens, 2);
+
+        let captured = state.captured.lock().await.clone().unwrap();
+        assert_eq!(captured.authorization.as_deref(), Some("Bearer secret-test-api-key"));
+        assert!(captured.body["stream"].as_bool().unwrap_or(false));
+        assert_eq!(captured.body["model"], "test-model");
+
+        server.abort();
+    }
+
+    #[test]
+    fn sse_decoder_handles_split_chunks_and_crlf() {
+        let mut decoder = SseDecoder::default();
+
+        assert!(decoder.push(br#"data: {"value":"#).unwrap().is_empty());
+        let frames = decoder.push(b"1}\r\n\r\ndata: [DONE]\n\n").unwrap();
+
+        assert_eq!(
+            frames,
+            vec![r#"{"value":1}"#.to_owned(), "[DONE]".to_owned()]
+        );
     }
 
     #[test]
