@@ -42,3 +42,18 @@ without introducing HTTP or SSE dependencies into astra-core.
 - Tool-call delta events and structured tool arguments.
 - Multimodal/audio chunk types.
 - Persistent session integration and WebSocket API exposure.
+
+
+## Windows validation record
+
+Validated locally on Windows using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 30 tests total (22 astra-core, 7 provider adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed.
+- Example configuration validation: passed.
+- The validation script ended with: `All local validation commands passed.`
+
+This completes the Milestone 2B.2 local acceptance criteria. GitHub Actions status
+is tracked separately and is not represented as passing here.

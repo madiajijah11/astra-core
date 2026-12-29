@@ -1,0 +1,168 @@
+# Milestone 2C — Persistent Sessions & Conversation State
+
+## Objective
+
+Add durable, ordered conversation sessions to Astra Core so an agent conversation
+can survive application restarts and be resumed without coupling the Agent Engine
+to a specific database or provider.
+
+Astra Core continues to own the session domain and orchestration contracts.
+Persistence backends are adapters behind an Astra-defined storage interface.
+
+## Design principles
+
+1. **Core-owned contracts:** session and message types plus storage interfaces live
+   in `astra-core`; concrete database dependencies stay outside that crate.
+2. **Provider agnostic:** persisted conversation state uses normalized roles and
+   metadata, never provider-specific request or response objects.
+3. **Local-first, portable:** SQLite is the proposed first durable backend for
+   single-node Windows and Linux deployments. A future PostgreSQL adapter can
+   implement the same storage contract for multi-node deployments.
+4. **Explicit conversation ownership:** each session is bound to one registered
+   agent ID. A request cannot silently switch the session to another agent.
+5. **Ordered and recoverable:** message order is stable and append operations are
+   transactional. Reads support pagination rather than requiring the full history.
+6. **No secret persistence:** API keys, provider credentials, and environment
+   values are never stored in sessions or messages.
+7. **No hidden dependency:** Moltis, Hermes Agent, Mnemosyne, and Obsidian remain
+   research or migration references only; none is a runtime dependency.
+
+## Proposed architecture
+
+- **Session domain (`astra-core`):** opaque session/message identifiers, session
+  metadata, message roles, message sequence, timestamps, and normalized assistant
+  execution metadata.
+- **SessionStore port (`astra-core`):** asynchronous create/read/list/archive,
+  append, and paginated message-read operations. It exposes domain values only.
+- **SQLite adapter (separate crate):** schema migrations, transactions, foreign
+  keys, WAL mode, bounded busy timeout, and parameterized queries.
+- **Conversation service (core-owned):** validates session ownership, loads the
+  relevant ordered history, constructs provider-neutral model messages, delegates
+  generation to AgentEngine, and persists completed assistant output.
+- **API integration:** expose session lifecycle and message-history operations
+  only after the store and conversation-service contracts are stable.
+
+The first backend is not allowed to leak SQL rows, SQLite connection types, or
+SQLite error types through public `astra-core` interfaces.
+
+## Proposed data model
+
+### Session
+
+- `id`: opaque stable identifier.
+- `agent_id`: owning AgentProfile ID.
+- `title`: optional user-facing title.
+- `status`: active or archived.
+- `created_at`, `updated_at`: UTC timestamps.
+- `version`: monotonically increasing state version for concurrency checks.
+
+### Conversation message
+
+- `id`: opaque stable identifier.
+- `session_id`: owning session.
+- `sequence`: monotonically increasing position within the session.
+- `role`: initially user or assistant; system instructions are assembled from
+  the current AgentProfile and are not copied into every stored turn.
+- `content`: normalized text content.
+- `created_at`: UTC timestamp.
+- Optional assistant execution metadata: provider ID, model ID, finish reason,
+  and token usage.
+
+The initial milestone does not persist tool calls, multimodal payloads, hidden
+chain-of-thought, or provider-specific raw responses. Those require later explicit
+contracts and security review.
+
+## Persistence and consistency requirements
+
+- Creating a session validates that its agent ID is non-empty; service-level
+  creation also verifies that the agent is registered.
+- A message must reference an existing session.
+- Message sequence allocation and insertion happen atomically.
+- Concurrent appends to the same session must not produce duplicate sequence values.
+- Archived sessions are read-only for new conversation turns.
+- Message listing is ordered by sequence and supports cursor/limit pagination.
+- Database migrations are versioned and run deterministically.
+- Reopening the database after process restart preserves sessions and messages.
+- SQLite foreign keys are enabled on every connection; write contention is bounded
+  by a configured busy timeout.
+- Database paths and configuration are explicit; no credentials are written to
+  TOML, source control, logs, or database metadata.
+
+## Execution semantics
+
+A conversation turn must not be reported as successful until its assistant response
+has been persisted. The user input and assistant output need a durable turn boundary
+so a process interruption or provider failure cannot create a misleading completed
+turn. The implementation should choose and document one transactional lifecycle
+(pending, completed, failed) before integrating streaming.
+
+For non-streaming execution, the conversation service loads persisted messages,
+adds the current user input, invokes AgentEngine, and persists the normalized
+assistant result. The system prompt remains sourced from the current profile.
+
+For streaming execution, text deltas are transport events, not separate durable
+messages. A completed assistant message is committed only after a valid terminal
+completion event. An interrupted stream must leave an explicitly recoverable
+incomplete turn, not a falsely completed assistant message.
+
+History loading must be bounded and deterministic. The implementation must not
+blindly send an unlimited session transcript to a model. A simple configurable
+message window is acceptable for this milestone; advanced token-budgeting and
+summarization belong to the future Context/Memory Engine.
+
+## Suggested implementation slices
+
+### 2C.1 — Domain and storage contract
+
+- Session/message identifiers and validated domain types.
+- Async SessionStore trait in `astra-core`.
+- Session lifecycle and pagination semantics.
+- In-memory test implementation.
+- Contract tests reusable by every storage adapter.
+
+### 2C.2 — SQLite persistence adapter
+
+- Separate `astra-storage-sqlite` crate.
+- Versioned migrations and transactional message sequencing.
+- Persistence/reopen, foreign-key, pagination, and concurrent-append tests.
+- Configuration example and storage documentation.
+
+### 2C.3 — Conversation-aware execution
+
+- Conversation service connecting SessionStore and AgentEngine.
+- Session-to-agent ownership enforcement.
+- Bounded history assembly and normalized assistant metadata.
+- Durable turn lifecycle for success, failure, and interrupted streaming.
+- Tests for end-to-end session execution and restart/resume behavior.
+
+### 2C.4 — HTTP API
+
+- Session create/list/get/archive operations.
+- Message history pagination.
+- Conversation run and streaming endpoints.
+- Request validation, bounded payload sizes, and clear error mapping.
+- API tests using a temporary database.
+
+## Acceptance criteria
+
+1. Session domain and storage contracts have no concrete database dependency.
+2. SQLite adapter can create, read, archive, and persist sessions across reopen.
+3. Messages are append-only, correctly ordered, and transactionally sequenced.
+4. Concurrent appends cannot duplicate a session sequence number.
+5. History pagination is stable and bounded.
+6. Sessions cannot be used with a different agent ID.
+7. Failed or interrupted generation is not marked as a completed assistant turn.
+8. Streaming completion is persisted only after the terminal completion event.
+9. Provider credentials and secrets never enter persistent conversation data.
+10. Workspace formatting, tests, and Clippy pass with warnings denied on Windows.
+11. API-level tests prove session lifecycle and conversation history behavior.
+
+## Explicitly out of scope
+
+- Multi-agent shared sessions and delegation.
+- Cross-device synchronization and multi-node locking.
+- PostgreSQL adapter (the storage contract must leave room for it).
+- Semantic memory, embeddings, retrieval, and summarization.
+- Tool execution history and tool-call loops.
+- Audio, image, video, and other multimodal message payloads.
+- End-user authentication and multi-tenant authorization.

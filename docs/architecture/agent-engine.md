@@ -69,11 +69,10 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 
 ## Explicitly deferred
 
-- Streaming generation and backpressure (Milestone 2B.2).
 - Additional provider-specific request/response variants.
 - Retry policy, rate limits, and admission control.
 - Multi-turn tool-use loop.
-- Session persistence and conversation history.
+- Session persistence and conversation history (Milestone 2C).
 - Memory retrieval and context assembly.
 - Provider discovery and automatic model routing.
 - Multi-agent orchestration and delegation.

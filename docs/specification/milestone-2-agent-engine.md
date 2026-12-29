@@ -28,7 +28,6 @@
 
 ### Deferred milestones
 - 2B.1: external non-streaming provider adapter.
-- 2B.2: streaming provider contract and AgentEngine integration.
 - 2C: persistent sessions and conversation state.
 - 2D: bounded tool-call loop and policy integration.
 - 3: multi-agent orchestration, delegation, and parallel execution.
@@ -61,6 +60,24 @@ Validated using Rust/Cargo 1.100.1:
 - Example configuration validation: passed.
 
 The local validation script reported all commands passed.
+
+## Milestone 2B.2 Windows validation record
+
+Validated locally on Windows using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 30 tests total (22 astra-core, 7 provider adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed; runtime configuration reported valid.
+- Example configuration validation: passed.
+- Validation script result: `All local validation commands passed.`
+
+The tests include provider-neutral streaming, unsupported-provider behavior,
+stream timeout enforcement, cancellation on drop, SSE chunk-boundary and CRLF
+handling, provider response normalization, and credential redaction.
+
+Milestone 2B.2 is complete based on this local Windows validation. GitHub Actions
+verification remains separate and is not claimed by this record.
 
 ## Validation
 
