@@ -21,7 +21,10 @@ pub use conversation::{
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
 pub use tools::{
-    ToolCallId, ToolDefinition, ToolExecutionClass, ToolExecutionContext, ToolHandler, ToolId,
+    DefaultDenyToolPolicy, InMemoryToolAuditSink, ToolAllowlistPolicy, ToolAuditEvent,
+    ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolDefinition, ToolEngine, ToolErrorCode,
+    ToolExecutionClass, ToolExecutionContext, ToolExecutionError, ToolExecutionRequest,
+    ToolExecutionResult, ToolHandler, ToolId, ToolPolicy, ToolPolicyDecision, ToolPolicyRequest,
     ToolRegistry,
 };
 

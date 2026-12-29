@@ -9,12 +9,26 @@ use async_trait::async_trait;
 use boon::{Compiler, Draft, SchemaIndex, Schemas, SchemeUrlLoader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, fmt, sync::Arc};
-use tokio::sync::RwLock;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 
 use crate::{AgentId, SessionId};
 
 const MAX_TOOL_IDENTIFIER_BYTES: usize = 128;
+const MAX_TOOL_TIMEOUT_MS: u64 = 300_000;
+const MAX_TOOL_INPUT_BYTES: usize = 1_048_576;
+const MAX_TOOL_OUTPUT_BYTES: usize = 4_194_304;
+const MAX_TOOL_CONCURRENT_CALLS: usize = 128;
+const AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOL_SCHEMA_RESOURCE: &str = "https://astra.invalid/tool-input-schema.json";
 
 /// Stable identifier for a registered native tool.
@@ -126,17 +140,21 @@ impl ToolDefinition {
         if self.description.trim().is_empty() {
             bail!("tool.description must not be empty");
         }
-        if self.timeout_ms == 0 {
-            bail!("tool.timeout_ms must be greater than zero");
+        if self.timeout_ms == 0 || self.timeout_ms > MAX_TOOL_TIMEOUT_MS {
+            bail!("tool.timeout_ms must be between 1 and {MAX_TOOL_TIMEOUT_MS}");
         }
-        if self.max_input_bytes == 0 {
-            bail!("tool.max_input_bytes must be greater than zero");
+        if self.max_input_bytes == 0 || self.max_input_bytes > MAX_TOOL_INPUT_BYTES {
+            bail!("tool.max_input_bytes must be between 1 and {MAX_TOOL_INPUT_BYTES}");
         }
-        if self.max_output_bytes == 0 {
-            bail!("tool.max_output_bytes must be greater than zero");
+        if self.max_output_bytes == 0 || self.max_output_bytes > MAX_TOOL_OUTPUT_BYTES {
+            bail!("tool.max_output_bytes must be between 1 and {MAX_TOOL_OUTPUT_BYTES}");
         }
-        if self.max_concurrent_calls == 0 {
-            bail!("tool.max_concurrent_calls must be greater than zero");
+        if self.max_concurrent_calls == 0
+            || self.max_concurrent_calls > MAX_TOOL_CONCURRENT_CALLS
+        {
+            bail!(
+                "tool.max_concurrent_calls must be between 1 and {MAX_TOOL_CONCURRENT_CALLS}"
+            );
         }
         if self.input_schema.get("type").and_then(Value::as_str) != Some("object") {
             bail!("tool.input_schema root type must be object");
@@ -205,11 +223,12 @@ pub trait ToolHandler: Send + Sync {
     async fn execute(&self, context: ToolExecutionContext, input: Value) -> Result<Value>;
 }
 
+#[derive(Clone)]
 struct RegisteredTool {
     definition: Arc<ToolDefinition>,
     input_schema: Arc<CompiledInputSchema>,
-    #[allow(dead_code)]
     handler: Arc<dyn ToolHandler>,
+    semaphore: Arc<Semaphore>,
 }
 
 /// In-memory registry for immutable native tool registrations.
@@ -239,12 +258,14 @@ impl ToolRegistry {
             bail!("tool '{tool_id}' is already registered");
         }
 
+        let semaphore = Arc::new(Semaphore::new(definition.max_concurrent_calls));
         tools.insert(
             tool_id,
             RegisteredTool {
                 definition: Arc::new(definition),
                 input_schema,
                 handler,
+                semaphore,
             },
         );
 
@@ -272,22 +293,15 @@ impl ToolRegistry {
 
     /// Validate an input payload using the schema compiled at registration.
     pub async fn validate_input(&self, tool_id: &ToolId, input: &Value) -> Result<()> {
-        let tools = self.tools.read().await;
-        let tool = tools
-            .get(tool_id)
+        let tool = self
+            .resolve(tool_id)
+            .await
             .ok_or_else(|| anyhow!("tool '{tool_id}' is not registered"))?;
+        validate_registered_input(&tool, input)
+    }
 
-        if !input.is_object() {
-            bail!("tool input must be a JSON object");
-        }
-
-        let input_bytes = serde_json::to_vec(input)
-            .context("tool input could not be serialized for size validation")?;
-        if input_bytes.len() > tool.definition.max_input_bytes {
-            bail!("tool input exceeds the configured size limit");
-        }
-
-        tool.input_schema.validate(input)
+    async fn resolve(&self, tool_id: &ToolId) -> Option<RegisteredTool> {
+        self.tools.read().await.get(tool_id).cloned()
     }
 
     pub async fn len(&self) -> usize {
@@ -296,6 +310,931 @@ impl ToolRegistry {
 
     pub async fn is_empty(&self) -> bool {
         self.tools.read().await.is_empty()
+    }
+}
+
+
+fn validate_registered_input(tool: &RegisteredTool, input: &Value) -> Result<()> {
+    if !input.is_object() {
+        bail!("tool input must be a JSON object");
+    }
+
+    let input_bytes = serde_json::to_vec(input)
+        .context("tool input could not be serialized for size validation")?;
+    if input_bytes.len() > tool.definition.max_input_bytes {
+        bail!("tool input exceeds the configured size limit");
+    }
+
+    tool.input_schema.validate(input)
+}
+
+/// Explicit result of evaluating a tool invocation's authorization policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPolicyDecision {
+    Allow,
+    Deny,
+    RequireApproval,
+}
+
+/// Minimum context provided to an authorization policy. Input payloads are
+/// intentionally excluded so policy decisions do not need to inspect secrets.
+#[derive(Debug, Clone)]
+pub struct ToolPolicyRequest {
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub execution_class: ToolExecutionClass,
+}
+
+#[async_trait]
+pub trait ToolPolicy: Send + Sync {
+    async fn authorize(&self, request: &ToolPolicyRequest) -> Result<ToolPolicyDecision>;
+}
+
+/// A safe policy for initial deployments: every invocation is denied.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultDenyToolPolicy;
+
+#[async_trait]
+impl ToolPolicy for DefaultDenyToolPolicy {
+    async fn authorize(&self, _request: &ToolPolicyRequest) -> Result<ToolPolicyDecision> {
+        Ok(ToolPolicyDecision::Deny)
+    }
+}
+
+/// Immutable allowlist keyed by the requesting agent and tool ID.
+#[derive(Debug, Clone, Default)]
+pub struct ToolAllowlistPolicy {
+    allowed: BTreeSet<(AgentId, ToolId)>,
+}
+
+impl ToolAllowlistPolicy {
+    pub fn new(allowed: impl IntoIterator<Item = (AgentId, ToolId)>) -> Self {
+        Self {
+            allowed: allowed.into_iter().collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl ToolPolicy for ToolAllowlistPolicy {
+    async fn authorize(&self, request: &ToolPolicyRequest) -> Result<ToolPolicyDecision> {
+        if self
+            .allowed
+            .contains(&(request.agent_id.clone(), request.tool_id.clone()))
+        {
+            Ok(ToolPolicyDecision::Allow)
+        } else {
+            Ok(ToolPolicyDecision::Deny)
+        }
+    }
+}
+
+/// Stable, non-secret failure categories exposed by the Tool Engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolErrorCode {
+    ToolNotFound,
+    InvalidInvocation,
+    PolicyDenied,
+    ApprovalRequired,
+    PolicyUnavailable,
+    AuditUnavailable,
+    DeadlineExceeded,
+    ConcurrencyUnavailable,
+    ExecutionFailed,
+    OutputTooLarge,
+}
+
+/// Sanitized execution error. It deliberately carries no handler or policy
+/// diagnostics; execution_started tells callers whether a side effect may exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionError {
+    code: ToolErrorCode,
+    execution_started: bool,
+}
+
+impl ToolExecutionError {
+    fn new(code: ToolErrorCode, execution_started: bool) -> Self {
+        Self {
+            code,
+            execution_started,
+        }
+    }
+
+    pub fn code(&self) -> ToolErrorCode {
+        self.code
+    }
+
+    pub fn execution_started(&self) -> bool {
+        self.execution_started
+    }
+}
+
+impl fmt::Display for ToolExecutionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "tool execution failed ({:?})", self.code)
+    }
+}
+
+impl Error for ToolExecutionError {}
+
+/// One governed invocation request.
+#[derive(Debug, Clone)]
+pub struct ToolExecutionRequest {
+    pub tool_id: ToolId,
+    pub context: ToolExecutionContext,
+    pub input: Value,
+}
+
+/// Normalized result returned after successful execution and audit recording.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolExecutionResult {
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub output: Value,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolAuditEventKind {
+    Started,
+    Completed,
+    Denied,
+    Failed,
+}
+
+/// Sanitized event. Input and output payloads, credentials, and raw diagnostics
+/// are deliberately excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolAuditEvent {
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub kind: ToolAuditEventKind,
+    pub occurred_at_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub failure_code: Option<ToolErrorCode>,
+}
+
+#[async_trait]
+pub trait ToolAuditSink: Send + Sync {
+    async fn record(&self, event: ToolAuditEvent) -> Result<()>;
+}
+
+/// Bounded-purpose in-memory audit sink for tests and local development.
+#[derive(Default)]
+pub struct InMemoryToolAuditSink {
+    events: Mutex<Vec<ToolAuditEvent>>,
+}
+
+impl InMemoryToolAuditSink {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn events(&self) -> Vec<ToolAuditEvent> {
+        self.events.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl ToolAuditSink for InMemoryToolAuditSink {
+    async fn record(&self, event: ToolAuditEvent) -> Result<()> {
+        self.events.lock().await.push(event);
+        Ok(())
+    }
+}
+
+/// Native, provider-neutral executor. Every invocation is schema-validated,
+/// policy-authorized, concurrency-bounded, deadline-limited, and audited.
+pub struct ToolEngine {
+    registry: ToolRegistry,
+    policy: Arc<dyn ToolPolicy>,
+    audit: Arc<dyn ToolAuditSink>,
+}
+
+impl ToolEngine {
+    pub fn new(
+        registry: ToolRegistry,
+        policy: Arc<dyn ToolPolicy>,
+        audit: Arc<dyn ToolAuditSink>,
+    ) -> Self {
+        Self {
+            registry,
+            policy,
+            audit,
+        }
+    }
+
+    pub async fn execute(
+        &self,
+        request: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
+        if ToolId::new(request.tool_id.as_str()).is_err()
+            || ToolCallId::new(request.context.call_id.as_str()).is_err()
+            || validate_tool_identifier(&request.context.agent_id, "agent_id").is_err()
+        {
+            return Err(ToolExecutionError::new(
+                ToolErrorCode::InvalidInvocation,
+                false,
+            ));
+        }
+
+        let tool = self
+            .registry
+            .resolve(&request.tool_id)
+            .await
+            .ok_or_else(|| ToolExecutionError::new(ToolErrorCode::ToolNotFound, false))?;
+
+        validate_registered_input(&tool, &request.input).map_err(|_| {
+            ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false)
+        })?;
+
+        let started = Instant::now();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(tool.definition.timeout_ms);
+
+        let policy_request = ToolPolicyRequest {
+            call_id: request.context.call_id.clone(),
+            tool_id: request.tool_id.clone(),
+            agent_id: request.context.agent_id.clone(),
+            session_id: request.context.session_id.clone(),
+            execution_class: tool.definition.execution_class,
+        };
+
+        let decision = match tokio::time::timeout_at(
+            deadline,
+            self.policy.authorize(&policy_request),
+        )
+        .await
+        {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(_)) => {
+                let error = ToolExecutionError::new(ToolErrorCode::PolicyUnavailable, false);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    None,
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+            Err(_) => {
+                let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    Some(elapsed_ms(started)),
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
+        match decision {
+            ToolPolicyDecision::Allow => {}
+            ToolPolicyDecision::Deny => {
+                let error = ToolExecutionError::new(ToolErrorCode::PolicyDenied, false);
+                self.record_event(
+                    audit_event(
+                        &request.context,
+                        &request.tool_id,
+                        ToolAuditEventKind::Denied,
+                        None,
+                        Some(error.code()),
+                    ),
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+            ToolPolicyDecision::RequireApproval => {
+                let error = ToolExecutionError::new(ToolErrorCode::ApprovalRequired, false);
+                self.record_event(
+                    audit_event(
+                        &request.context,
+                        &request.tool_id,
+                        ToolAuditEventKind::Denied,
+                        None,
+                        Some(error.code()),
+                    ),
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+        }
+
+        let _permit = match tokio::time::timeout_at(
+            deadline,
+            Arc::clone(&tool.semaphore).acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                let error =
+                    ToolExecutionError::new(ToolErrorCode::ConcurrencyUnavailable, false);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    Some(elapsed_ms(started)),
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+            Err(_) => {
+                let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    Some(elapsed_ms(started)),
+                    false,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
+        self.record_event(
+            audit_event(
+                &request.context,
+                &request.tool_id,
+                ToolAuditEventKind::Started,
+                Some(elapsed_ms(started)),
+                None,
+            ),
+            false,
+        )
+        .await?;
+
+        let handler_result = tokio::time::timeout_at(
+            deadline,
+            tool.handler
+                .execute(request.context.clone(), request.input),
+        )
+        .await;
+
+        let output = match handler_result {
+            Ok(Ok(output)) => output,
+            Ok(Err(_)) => {
+                let error = ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    Some(elapsed_ms(started)),
+                    true,
+                )
+                .await?;
+                return Err(error);
+            }
+            Err(_) => {
+                let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, true);
+                self.record_failure(
+                    &request.context,
+                    &request.tool_id,
+                    error.code(),
+                    Some(elapsed_ms(started)),
+                    true,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
+        let output_bytes = serde_json::to_vec(&output).map_err(|_| {
+            ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true)
+        })?;
+        if output_bytes.len() > tool.definition.max_output_bytes {
+            let error = ToolExecutionError::new(ToolErrorCode::OutputTooLarge, true);
+            self.record_failure(
+                &request.context,
+                &request.tool_id,
+                error.code(),
+                Some(elapsed_ms(started)),
+                true,
+            )
+            .await?;
+            return Err(error);
+        }
+
+        let duration_ms = elapsed_ms(started);
+        self.record_event(
+            audit_event(
+                &request.context,
+                &request.tool_id,
+                ToolAuditEventKind::Completed,
+                Some(duration_ms),
+                None,
+            ),
+            true,
+        )
+        .await?;
+
+        Ok(ToolExecutionResult {
+            call_id: request.context.call_id,
+            tool_id: request.tool_id,
+            output,
+            duration_ms,
+        })
+    }
+
+    async fn record_failure(
+        &self,
+        context: &ToolExecutionContext,
+        tool_id: &ToolId,
+        code: ToolErrorCode,
+        duration_ms: Option<u64>,
+        execution_started: bool,
+    ) -> std::result::Result<(), ToolExecutionError> {
+        self.record_event(
+            audit_event(
+                context,
+                tool_id,
+                ToolAuditEventKind::Failed,
+                duration_ms,
+                Some(code),
+            ),
+            execution_started,
+        )
+        .await
+    }
+
+    async fn record_event(
+        &self,
+        event: ToolAuditEvent,
+        execution_started: bool,
+    ) -> std::result::Result<(), ToolExecutionError> {
+        match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, self.audit.record(event)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(ToolExecutionError::new(
+                ToolErrorCode::AuditUnavailable,
+                execution_started,
+            )),
+        }
+    }
+}
+
+fn audit_event(
+    context: &ToolExecutionContext,
+    tool_id: &ToolId,
+    kind: ToolAuditEventKind,
+    duration_ms: Option<u64>,
+    failure_code: Option<ToolErrorCode>,
+) -> ToolAuditEvent {
+    ToolAuditEvent {
+        call_id: context.call_id.clone(),
+        tool_id: tool_id.clone(),
+        agent_id: context.agent_id.clone(),
+        session_id: context.session_id.clone(),
+        kind,
+        occurred_at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64,
+        duration_ms,
+        failure_code,
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+
+#[cfg(test)]
+mod dispatcher_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+
+    struct ControlledTool {
+        definition: ToolDefinition,
+        calls: Arc<AtomicUsize>,
+        active: Arc<AtomicUsize>,
+        peak_active: Arc<AtomicUsize>,
+        delay: Duration,
+        output: Value,
+        fail: bool,
+    }
+
+    struct ActiveGuard(Arc<AtomicUsize>);
+
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ToolHandler for ControlledTool {
+        fn definition(&self) -> &ToolDefinition {
+            &self.definition
+        }
+
+        async fn execute(&self, _context: ToolExecutionContext, _input: Value) -> Result<Value> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak_active.fetch_max(active, Ordering::SeqCst);
+            let _guard = ActiveGuard(Arc::clone(&self.active));
+
+            tokio::time::sleep(self.delay).await;
+            if self.fail {
+                bail!("private handler diagnostic must not escape");
+            }
+            Ok(self.output.clone())
+        }
+    }
+
+    fn definition(id: &str) -> ToolDefinition {
+        ToolDefinition {
+            id: ToolId::new(id).expect("tool ID"),
+            name: format!("{id} tool"),
+            description: "Dispatcher test tool.".into(),
+            input_schema: json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            execution_class: ToolExecutionClass::ReadOnly,
+            timeout_ms: 2_000,
+            max_input_bytes: 1_024,
+            max_output_bytes: 1_024,
+            max_concurrent_calls: 2,
+        }
+    }
+
+    fn controlled_tool(
+        definition: ToolDefinition,
+        delay: Duration,
+        output: Value,
+        fail: bool,
+    ) -> (Arc<dyn ToolHandler>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let tool = ControlledTool {
+            definition,
+            calls: Arc::clone(&calls),
+            active: Arc::clone(&active),
+            peak_active: Arc::clone(&peak_active),
+            delay,
+            output,
+            fail,
+        };
+        (Arc::new(tool), calls, peak_active)
+    }
+
+    fn context(call_id: &str) -> ToolExecutionContext {
+        ToolExecutionContext {
+            call_id: ToolCallId::new(call_id).expect("call ID"),
+            agent_id: "agent-a".into(),
+            session_id: None,
+        }
+    }
+
+    fn request(tool_id: &str, call_id: &str) -> ToolExecutionRequest {
+        ToolExecutionRequest {
+            tool_id: ToolId::new(tool_id).expect("tool ID"),
+            context: context(call_id),
+            input: json!({"query": "Astra"}),
+        }
+    }
+
+    struct StaticPolicy(ToolPolicyDecision);
+
+    #[async_trait]
+    impl ToolPolicy for StaticPolicy {
+        async fn authorize(&self, _request: &ToolPolicyRequest) -> Result<ToolPolicyDecision> {
+            Ok(self.0)
+        }
+    }
+
+    struct FailingPolicy;
+
+    #[async_trait]
+    impl ToolPolicy for FailingPolicy {
+        async fn authorize(&self, _request: &ToolPolicyRequest) -> Result<ToolPolicyDecision> {
+            bail!("private policy diagnostic");
+        }
+    }
+
+    struct FailingAudit;
+
+    #[async_trait]
+    impl ToolAuditSink for FailingAudit {
+        async fn record(&self, _event: ToolAuditEvent) -> Result<()> {
+            bail!("private audit diagnostic");
+        }
+    }
+
+    struct FailOnCompletedAudit {
+        events: Mutex<Vec<ToolAuditEvent>>,
+    }
+
+    #[async_trait]
+    impl ToolAuditSink for FailOnCompletedAudit {
+        async fn record(&self, event: ToolAuditEvent) -> Result<()> {
+            if event.kind == ToolAuditEventKind::Completed {
+                bail!("private audit completion diagnostic");
+            }
+            self.events.lock().await.push(event);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn default_deny_policy_never_invokes_handler() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("lookup"),
+            Duration::ZERO,
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(
+            registry,
+            Arc::new(DefaultDenyToolPolicy),
+            audit.clone(),
+        );
+
+        let error = engine.execute(request("lookup", "call-deny")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::PolicyDenied);
+        assert!(!error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let events = audit.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ToolAuditEventKind::Denied);
+    }
+
+    #[tokio::test]
+    async fn allowlist_policy_executes_and_audits_successful_call() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("lookup"),
+            Duration::ZERO,
+            json!({"answer": 42}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("lookup").expect("tool ID"),
+        )]);
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
+
+        let result = engine.execute(request("lookup", "call-allow")).await.unwrap();
+        assert_eq!(result.output, json!({"answer": 42}));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(result.call_id.as_str(), "call-allow");
+
+        let events = audit.events().await;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, ToolAuditEventKind::Started);
+        assert_eq!(events[1].kind, ToolAuditEventKind::Completed);
+        assert!(events.iter().all(|event| event.failure_code.is_none()));
+    }
+
+    #[tokio::test]
+    async fn approval_required_never_executes_handler() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("write"),
+            Duration::ZERO,
+            json!({"done": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(
+            registry,
+            Arc::new(StaticPolicy(ToolPolicyDecision::RequireApproval)),
+            audit.clone(),
+        );
+
+        let error = engine.execute(request("write", "call-approval")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::ApprovalRequired);
+        assert!(!error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(audit.events().await[0].failure_code, Some(ToolErrorCode::ApprovalRequired));
+    }
+
+    #[tokio::test]
+    async fn policy_errors_fail_closed_without_leaking_diagnostics() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("lookup"),
+            Duration::ZERO,
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(registry, Arc::new(FailingPolicy), audit.clone());
+
+        let error = engine.execute(request("lookup", "call-policy-error")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::PolicyUnavailable);
+        assert!(!error.execution_started());
+        assert!(!error.to_string().contains("private"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(audit.events().await[0].failure_code, Some(ToolErrorCode::PolicyUnavailable));
+    }
+
+    #[tokio::test]
+    async fn audit_start_failure_prevents_handler_execution() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("lookup"),
+            Duration::ZERO,
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("lookup").expect("tool ID"),
+        )]);
+        let engine = ToolEngine::new(registry, Arc::new(policy), Arc::new(FailingAudit));
+
+        let error = engine.execute(request("lookup", "call-audit-start")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::AuditUnavailable);
+        assert!(!error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn output_limit_rejects_oversized_handler_result() {
+        let registry = ToolRegistry::new();
+        let mut tool_definition = definition("lookup");
+        tool_definition.max_output_bytes = 16;
+        let (handler, calls, _) = controlled_tool(
+            tool_definition,
+            Duration::ZERO,
+            json!({"long": "this output is too large"}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("lookup").expect("tool ID"),
+        )]);
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
+
+        let error = engine.execute(request("lookup", "call-output-limit")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::OutputTooLarge);
+        assert!(error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(audit.events().await.last().unwrap().failure_code, Some(ToolErrorCode::OutputTooLarge));
+    }
+
+    #[tokio::test]
+    async fn handler_timeout_is_audited_and_reports_possible_side_effect() {
+        let registry = ToolRegistry::new();
+        let mut tool_definition = definition("slow");
+        tool_definition.timeout_ms = 20;
+        let (handler, calls, _) = controlled_tool(
+            tool_definition,
+            Duration::from_millis(100),
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("slow").expect("tool ID"),
+        )]);
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
+
+        let error = engine.execute(request("slow", "call-timeout")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::DeadlineExceeded);
+        assert!(error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(audit.events().await.last().unwrap().kind, ToolAuditEventKind::Failed);
+    }
+
+    #[tokio::test]
+    async fn handler_errors_are_normalized_and_not_exposed() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("broken"),
+            Duration::ZERO,
+            json!(null),
+            true,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("broken").expect("tool ID"),
+        )]);
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
+
+        let error = engine.execute(request("broken", "call-handler-error")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::ExecutionFailed);
+        assert!(error.execution_started());
+        assert!(!error.to_string().contains("private handler diagnostic"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(audit.events().await.last().unwrap().failure_code, Some(ToolErrorCode::ExecutionFailed));
+    }
+
+    #[tokio::test]
+    async fn concurrency_permit_limits_parallel_handler_execution() {
+        let registry = ToolRegistry::new();
+        let mut tool_definition = definition("serial");
+        tool_definition.max_concurrent_calls = 1;
+        let (handler, calls, peak) = controlled_tool(
+            tool_definition,
+            Duration::from_millis(30),
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = Arc::new(ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("serial").expect("tool ID"),
+        )]));
+        let engine = Arc::new(ToolEngine::new(
+            registry,
+            policy,
+            Arc::new(InMemoryToolAuditSink::new()),
+        ));
+
+        let first_engine = Arc::clone(&engine);
+        let second_engine = Arc::clone(&engine);
+        let (first, second) = tokio::join!(
+            async move { first_engine.execute(request("serial", "call-one")).await },
+            async move { second_engine.execute(request("serial", "call-two")).await }
+        );
+
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn audit_completion_failure_marks_execution_as_started() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("write"),
+            Duration::ZERO,
+            json!({"done": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("write").expect("tool ID"),
+        )]);
+        let audit = Arc::new(FailOnCompletedAudit {
+            events: Mutex::new(Vec::new()),
+        });
+        let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
+
+        let error = engine.execute(request("write", "call-audit-complete")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::AuditUnavailable);
+        assert!(error.execution_started());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let events = audit.events.lock().await.clone();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ToolAuditEventKind::Started);
+    }
+
+    #[tokio::test]
+    async fn unknown_tool_is_rejected_before_policy_or_handler_execution() {
+        let registry = ToolRegistry::new();
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = ToolEngine::new(
+            registry,
+            Arc::new(DefaultDenyToolPolicy),
+            audit.clone(),
+        );
+
+        let error = engine.execute(request("missing", "call-missing")).await.unwrap_err();
+        assert_eq!(error.code(), ToolErrorCode::ToolNotFound);
+        assert!(!error.execution_started());
+        assert!(audit.events().await.is_empty());
     }
 }
 
