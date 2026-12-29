@@ -576,7 +576,7 @@ impl SessionStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{FinishReason, TokenUsage};
+    use astra_core::{FinishReason, TokenUsage, MAX_PAGE_SIZE};
     use std::sync::Arc;
     use tempfile::TempDir;
 
