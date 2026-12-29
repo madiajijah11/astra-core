@@ -1111,6 +1111,20 @@ mod tests {
         assert!(pending.validate().is_ok());
         pending.status = TurnStatus::Completed;
         assert!(pending.validate().is_err());
+
+        let invalid_failure_code: TurnFailureCode =
+            serde_json::from_str(r#""provider error with secret""#).unwrap();
+        let mut failed = ConversationTurn {
+            status: TurnStatus::Failed,
+            failure_code: Some(invalid_failure_code),
+            ..pending.clone()
+        };
+        assert!(failed.validate().is_err());
+
+        failed.status = TurnStatus::Completed;
+        failed.failure_code = None;
+        failed.assistant_message_id = Some(failed.user_message_id.clone());
+        assert!(failed.validate().is_err());
     }
 
     #[tokio::test]
