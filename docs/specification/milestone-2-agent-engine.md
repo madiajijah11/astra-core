@@ -33,6 +33,21 @@
 - 3: multi-agent orchestration, delegation, and parallel execution.
 - 4: native Memory Engine and context retrieval.
 
+## Local validation record
+
+Windows local validation completed successfully using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 19 total (18 core tests and 1 API test).
+- Clippy with warnings denied: passed.
+- CLI status: passed.
+- Example configuration validation: passed.
+
+The public API health endpoint was also started manually and returned `status=ok`,
+`service=astra-core`, and `runtime_state=running`.
+
+This is local validation evidence only; GitHub Actions has not yet been restored.
+
 ## Validation
 
 Run from repository root:
