@@ -1225,13 +1225,12 @@ mod dispatcher_tests {
     async fn unknown_tool_is_rejected_before_policy_or_handler_execution() {
         let registry = ToolRegistry::new();
         let audit = Arc::new(InMemoryToolAuditSink::new());
-        let engine = ToolEngine::new(
-            registry,
-            Arc::new(DefaultDenyToolPolicy),
-            audit.clone(),
-        );
+        let engine = ToolEngine::new(registry, Arc::new(DefaultDenyToolPolicy), audit.clone());
 
-        let error = engine.execute(request("missing", "call-missing")).await.unwrap_err();
+        let error = engine
+            .execute(request("missing", "call-missing"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::ToolNotFound);
         assert!(!error.execution_started());
         assert!(audit.events().await.is_empty());
