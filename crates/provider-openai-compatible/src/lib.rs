@@ -1,0 +1,525 @@
+//! OpenAI Chat Completions-compatible HTTP provider adapter.
+//!
+//! This adapter is intentionally kept outside astra-core. It implements the
+//! provider-neutral contract without coupling the core engine to HTTP or a
+//! specific API protocol.
+
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use astra_core::{
+    FinishReason, ModelProvider, ModelRequest, ModelResponse, TokenUsage,
+};
+use reqwest::{header::AUTHORIZATION, Client, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    env, fs,
+    path::Path,
+    time::Duration,
+};
+
+/// Non-secret configuration for an OpenAI Chat Completions-compatible endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenAiCompatibleConfig {
+    /// Key used by AgentProfile.model.provider.
+    pub provider_id: String,
+    /// API base URL, for example https://api.openai.com/v1.
+    pub base_url: String,
+    /// Name of the environment variable containing the API key.
+    pub api_key_env: String,
+    /// Total HTTP request timeout.
+    pub request_timeout_seconds: u64,
+}
+
+impl OpenAiCompatibleConfig {
+    /// Load a provider configuration from TOML and validate it.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let display_path = path.display();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read provider config {display_path}"))?;
+        let config: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse provider config {display_path}"))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Validate non-secret configuration fields.
+    pub fn validate(&self) -> Result<()> {
+        if self.provider_id.trim().is_empty() {
+            bail!("provider_id must not be empty");
+        }
+        if self.api_key_env.trim().is_empty() {
+            bail!("api_key_env must not be empty");
+        }
+        if self.request_timeout_seconds == 0 {
+            bail!("request_timeout_seconds must be greater than zero");
+        }
+        endpoint_from_base_url(&self.base_url)?;
+        Ok(())
+    }
+}
+
+/// Adapter implementing Astra Core's provider-neutral ModelProvider contract.
+///
+/// The API key is deliberately not part of the configuration type and this
+/// type does not implement Debug, reducing accidental credential disclosure.
+pub struct OpenAiCompatibleProvider {
+    provider_id: String,
+    endpoint: Url,
+    api_key: String,
+    client: Client,
+}
+
+impl OpenAiCompatibleProvider {
+    /// Construct an adapter by reading the configured environment variable.
+    pub fn from_env(config: OpenAiCompatibleConfig) -> Result<Self> {
+        config.validate()?;
+        let api_key = env::var(&config.api_key_env).with_context(|| {
+            format!(
+                "provider '{}' requires environment variable '{}' to be set",
+                config.provider_id, config.api_key_env
+            )
+        })?;
+
+        Self::with_api_key(config, api_key)
+    }
+
+    /// Construct an adapter with a key obtained from an external secret source.
+    ///
+    /// Production callers should normally use from_env or a future Astra vault
+    /// integration. This method also makes isolated adapter tests possible.
+    pub fn with_api_key(
+        config: OpenAiCompatibleConfig,
+        api_key: impl Into<String>,
+    ) -> Result<Self> {
+        config.validate()?;
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            bail!("provider API key must not be empty");
+        }
+
+        let endpoint = endpoint_from_base_url(&config.base_url)?;
+        let timeout = Duration::from_secs(config.request_timeout_seconds);
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("failed to build provider HTTP client")?;
+
+        Ok(Self {
+            provider_id: config.provider_id,
+            endpoint,
+            api_key,
+            client,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiCompatibleProvider {
+    fn provider_id(&self) -> &str {
+        &self.provider_id
+    }
+
+    async fn generate(&self, request: ModelRequest) -> Result<ModelResponse> {
+        if request.model.trim().is_empty() {
+            bail!("model name must not be empty");
+        }
+        if request.messages.is_empty() {
+            bail!("model request must contain at least one message");
+        }
+        if request.max_output_tokens == 0 {
+            bail!("max_output_tokens must be greater than zero");
+        }
+
+        let body = ChatCompletionRequest {
+            model: &request.model,
+            messages: &request.messages,
+            temperature: request.temperature,
+            max_tokens: request.max_output_tokens,
+        };
+
+        let response = self
+            .client
+            .post(self.endpoint.clone())
+            .header(AUTHORIZATION, format!("Bearer {}", self.api_key))
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| {
+                format!(
+                    "provider '{}' HTTP request failed",
+                    self.provider_id
+                )
+            })?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let payload = response.json::<Value>().await.unwrap_or(Value::Null);
+            let message = payload
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(|message| redact_and_limit(message, &self.api_key))
+                .filter(|message| !message.is_empty())
+                .unwrap_or_else(|| "provider returned an error response".to_owned());
+
+            bail!(
+                "provider '{}' returned HTTP {}: {}",
+                self.provider_id,
+                status,
+                message
+            );
+        }
+
+        let payload = response
+            .json::<ChatCompletionResponse>()
+            .await
+            .with_context(|| {
+                format!(
+                    "provider '{}' returned an invalid Chat Completions response",
+                    self.provider_id
+                )
+            })?;
+
+        let choice = payload
+            .choices
+            .into_iter()
+            .next()
+            .context("provider response did not contain any choices")?;
+        let content = choice
+            .message
+            .and_then(|message| message.content)
+            .context("provider response did not contain text message content")?;
+
+        Ok(ModelResponse {
+            content,
+            finish_reason: normalize_finish_reason(choice.finish_reason.as_deref()),
+            usage: payload.usage.map(|usage| TokenUsage {
+                input_tokens: usage.prompt_tokens,
+                output_tokens: usage.completion_tokens,
+            }),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct ChatCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [astra_core::ModelMessage],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    max_tokens: u32,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionResponse {
+    #[serde(default)]
+    choices: Vec<ChatCompletionChoice>,
+    usage: Option<ChatCompletionUsage>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionChoice {
+    message: Option<ChatCompletionMessage>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionMessage {
+    content: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+}
+
+fn normalize_finish_reason(reason: Option<&str>) -> FinishReason {
+    match reason {
+        Some("stop") => FinishReason::Stop,
+        Some("length") => FinishReason::Length,
+        Some("content_filter") => FinishReason::ContentFilter,
+        _ => FinishReason::Other,
+    }
+}
+
+fn endpoint_from_base_url(base_url: &str) -> Result<Url> {
+    let mut url = Url::parse(base_url.trim())
+        .with_context(|| format!("invalid provider base_url '{base_url}'"))?;
+
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("provider base_url must use http or https");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("provider base_url must not contain embedded credentials");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("provider base_url must not contain a query string or fragment");
+    }
+    if url.host_str().is_none() {
+        bail!("provider base_url must include a host");
+    }
+
+    let path = url.path().trim_end_matches('/');
+    let endpoint_path = if path.ends_with("/chat/completions") {
+        path.to_owned()
+    } else if path.is_empty() {
+        "/chat/completions".to_owned()
+    } else {
+        format!("{path}/chat/completions")
+    };
+    url.set_path(&endpoint_path);
+    Ok(url)
+}
+
+fn redact_and_limit(message: &str, api_key: &str) -> String {
+    let sanitized = if api_key.len() >= 8 {
+        message.replace(api_key, "[REDACTED]")
+    } else {
+        message.to_owned()
+    };
+
+    sanitized
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(240)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astra_core::{
+        AgentEngine, AgentProfile, AgentRunRequest, GenerationConfig, MessageRole,
+        ModelMessage, ModelRoute,
+    };
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::post,
+        Json, Router,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+    use tokio::{
+        net::TcpListener,
+        sync::Mutex,
+        task::JoinHandle,
+    };
+
+    #[derive(Clone)]
+    struct MockState {
+        status: StatusCode,
+        response_body: Value,
+        captured: Arc<Mutex<Option<CapturedRequest>>>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedRequest {
+        authorization: Option<String>,
+        body: Value,
+    }
+
+    async fn mock_completion(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        let authorization = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        *state.captured.lock().await = Some(CapturedRequest {
+            authorization,
+            body,
+        });
+
+        (state.status, Json(state.response_body))
+    }
+
+    async fn start_mock_server(
+        status: StatusCode,
+        response_body: Value,
+    ) -> (String, MockState, JoinHandle<()>) {
+        let state = MockState {
+            status,
+            response_body,
+            captured: Arc::new(Mutex::new(None)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_completion))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{address}/v1"), state, task)
+    }
+
+    fn config(base_url: String) -> OpenAiCompatibleConfig {
+        OpenAiCompatibleConfig {
+            provider_id: "test-openai-compatible".into(),
+            base_url,
+            api_key_env: "ASTRA_TEST_API_KEY".into(),
+            request_timeout_seconds: 5,
+        }
+    }
+
+    fn assistant_profile() -> AgentProfile {
+        AgentProfile {
+            id: "assistant".into(),
+            name: "Assistant".into(),
+            description: "Provider integration test".into(),
+            system_prompt: "You are a concise assistant.".into(),
+            model: ModelRoute {
+                provider: "test-openai-compatible".into(),
+                model: "test-model".into(),
+            },
+            generation: GenerationConfig {
+                temperature: Some(0.2),
+                max_output_tokens: 128,
+            },
+            timeout_seconds: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn integrates_with_agent_engine_and_normalizes_response() {
+        let response_body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "Astra provider response"
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 21,
+                "completion_tokens": 7,
+                "total_tokens": 28
+            }
+        });
+        let (base_url, state, server) =
+            start_mock_server(StatusCode::OK, response_body).await;
+
+        let provider = OpenAiCompatibleProvider::with_api_key(
+            config(base_url),
+            "secret-test-api-key",
+        )
+        .unwrap();
+        let engine = AgentEngine::new();
+        engine.register_provider(Arc::new(provider)).await.unwrap();
+        engine.register_agent(assistant_profile()).await.unwrap();
+
+        let result = engine
+            .run(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Hello from Astra".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.output, "Astra provider response");
+        assert_eq!(result.finish_reason, FinishReason::Stop);
+        assert_eq!(result.usage.unwrap().input_tokens, 21);
+
+        let captured = state.captured.lock().await.clone().unwrap();
+        assert_eq!(
+            captured.authorization.as_deref(),
+            Some("Bearer secret-test-api-key")
+        );
+        assert_eq!(captured.body["model"], "test-model");
+        assert_eq!(captured.body["max_tokens"], 128);
+        assert_eq!(captured.body["messages"][0]["role"], "system");
+        assert_eq!(
+            captured.body["messages"][1]["content"],
+            "Hello from Astra"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn normalizes_provider_http_errors_and_redacts_credentials() {
+        let response_body = json!({
+            "error": {
+                "message": "invalid key secret-test-api-key"
+            }
+        });
+        let (base_url, _state, server) =
+            start_mock_server(StatusCode::UNAUTHORIZED, response_body).await;
+        let provider = OpenAiCompatibleProvider::with_api_key(
+            config(base_url),
+            "secret-test-api-key",
+        )
+        .unwrap();
+
+        let error = provider
+            .generate(ModelRequest {
+                model: "test-model".into(),
+                messages: vec![ModelMessage {
+                    role: MessageRole::User,
+                    content: "Hello".into(),
+                }],
+                temperature: None,
+                max_output_tokens: 32,
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("HTTP 401"));
+        assert!(error.contains("[REDACTED]"));
+        assert!(!error.contains("secret-test-api-key"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn rejects_invalid_provider_configuration() {
+        let mut config = config("ftp://example.com/v1".into());
+        assert!(config.validate().is_err());
+
+        config = config("https://user:password@example.com/v1".into());
+        assert!(config.validate().is_err());
+
+        config = config("https://example.com/v1".into());
+        config.request_timeout_seconds = 0;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn parses_non_secret_toml_configuration() {
+        let raw = r#"
+provider_id = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "ASTRA_OPENAI_API_KEY"
+request_timeout_seconds = 90
+"#;
+        let config: OpenAiCompatibleConfig = toml::from_str(raw).unwrap();
+
+        assert!(config.validate().is_ok());
+        assert_eq!(config.provider_id, "openai-compatible");
+        assert_eq!(config.api_key_env, "ASTRA_OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn maps_finish_reasons_to_neutral_values() {
+        assert_eq!(normalize_finish_reason(Some("stop")), FinishReason::Stop);
+        assert_eq!(normalize_finish_reason(Some("length")), FinishReason::Length);
+        assert_eq!(
+            normalize_finish_reason(Some("content_filter")),
+            FinishReason::ContentFilter
+        );
+        assert_eq!(normalize_finish_reason(Some("tool_calls")), FinishReason::Other);
+        assert_eq!(normalize_finish_reason(None), FinishReason::Other);
+    }
+}

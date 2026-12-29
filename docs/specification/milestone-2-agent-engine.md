@@ -27,7 +27,8 @@
 10. No arbitrary tool execution is introduced.
 
 ### Deferred milestones
-- 2B: provider adapters and streaming.
+- 2B.1: external non-streaming provider adapter.
+- 2B.2: streaming provider contract and AgentEngine integration.
 - 2C: persistent sessions and conversation state.
 - 2D: bounded tool-call loop and policy integration.
 - 3: multi-agent orchestration, delegation, and parallel execution.
@@ -43,8 +44,9 @@ Windows local validation completed successfully using Rust/Cargo 1.100.1:
 - CLI status: passed.
 - Example configuration validation: passed.
 
-The public API health endpoint was also started manually and returned `status=ok`,
-`service=astra-core`, and `runtime_state=running`.
+The API health endpoint was started manually and returned `status=ok`,
+`service=astra-core`, and `runtime_state=running`. Graceful shutdown with Ctrl+C
+was also confirmed.
 
 This is local validation evidence only; GitHub Actions has not yet been restored.
 
@@ -52,9 +54,10 @@ This is local validation evidence only; GitHub Actions has not yet been restored
 
 Run from repository root:
 
-\`\`\`powershell
-.\\scripts\\validate.ps1
-\`\`\`
+~~~powershell
+.\scripts\validate.ps1
+~~~
 
-Milestone 2A is complete only after local compilation, tests, formatting, and Clippy
-pass on Windows and CI passes when GitHub Actions access is restored.
+Milestone 2A is complete after local compilation, tests, formatting, Clippy, and
+the API startup/shutdown smoke test pass on Windows. CI verification remains pending
+until GitHub Actions access is restored.

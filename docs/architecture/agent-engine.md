@@ -19,6 +19,10 @@ Milestone 2A implements one bounded, non-streaming execution cycle:
 5. Enforce a profile-level timeout.
 6. Return normalized output, finish reason, usage, and elapsed time.
 
+Milestone 2B.1 adds the first external HTTP adapter as a separate workspace
+crate. The adapter depends on astra-core and implements ModelProvider; astra-core
+does not depend on reqwest or any concrete provider protocol.
+
 The initial registry is in-memory. Persistence and hot reload are deferred.
 
 ## Main contracts
@@ -28,6 +32,7 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - ModelRequest: model name, normalized messages, neutral generation settings.
 - ModelResponse: output, finish reason, optional token usage.
 - AgentEngine: profile/provider registration and bounded execution.
+- Provider adapter crate: translates the neutral contract to one external API protocol.
 
 ## Concurrency and failure behavior
 
@@ -35,27 +40,33 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - Locks are released before provider calls; unrelated agents can execute concurrently.
 - Duplicate IDs are rejected rather than silently overwriting registrations.
 - Unknown agents and missing providers fail before network work starts.
-- Provider errors are propagated with context.
-- A timeout drops the provider future. Adapters should propagate cancellation to
-  their HTTP transport where possible.
+- Provider errors are propagated with context and API keys are redacted from provider
+  error messages before they are surfaced.
+- A timeout drops the provider future. The HTTP adapter relies on reqwest cancellation
+  when its request future is dropped.
 - No automatic retry is performed. Retry policy belongs to a later orchestration layer.
 
 ## Security boundaries
 
 - Credentials do not belong in AgentProfile or ModelRequest.
-- Provider adapters own credential lookup through a future credential interface.
-- Prompts and outputs are not logged by the engine.
+- The HTTP adapter reads its API key from an explicitly configured environment variable.
+- Provider configuration stores only the environment variable name, never the secret.
+- HTTPS should be used for remote providers; plain HTTP is appropriate only for
+  trusted local development endpoints.
+- Prompts and outputs are not logged by the engine or adapter.
 - There is no shell, browser, MCP, or arbitrary tool execution in this slice.
 - Tool calls must later pass through a separate policy and approval engine.
 
 ## Explicitly deferred
 
-- Streaming generation and backpressure.
+- Streaming generation and backpressure (Milestone 2B.2).
+- Additional provider-specific request/response variants.
+- Retry policy, rate limits, and admission control.
 - Multi-turn tool-use loop.
 - Session persistence and conversation history.
 - Memory retrieval and context assembly.
 - Provider discovery and automatic model routing.
 - Multi-agent orchestration and delegation.
-- Rate limits, admission control, and durable queues.
+- Durable queues and multi-node execution.
 
-These are separate milestones, not implied capabilities of the first slice.
+These are separate milestones, not implied capabilities of the first slices.

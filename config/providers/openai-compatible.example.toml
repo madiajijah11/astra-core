@@ -1,0 +1,7 @@
+# Non-secret configuration for an OpenAI Chat Completions-compatible endpoint.
+# The API key itself must be supplied through the named environment variable.
+
+provider_id = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "ASTRA_OPENAI_API_KEY"
+request_timeout_seconds = 90
