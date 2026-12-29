@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod events;
 pub mod runtime;
+pub mod sessions;
 
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunRequest, AgentRunResult, FinishReason,
@@ -13,3 +14,9 @@ pub use agent::{
 pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
+
+pub use sessions::{
+    AssistantExecutionMetadata, ConversationMessage, ConversationRole, MessageId,
+    MessageListQuery, NewConversationMessage, NewSession, Session, SessionId, SessionListQuery,
+    SessionStatus, SessionStore, MAX_PAGE_SIZE,
+};
