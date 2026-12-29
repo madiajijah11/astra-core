@@ -4,7 +4,7 @@
 //! This module defines only validated domain values and the asynchronous port.
 
 use crate::agent::{AgentId, FinishReason, TokenUsage};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, fmt};
