@@ -219,6 +219,36 @@ pub struct AgentRunRequest {
     pub input: String,
 }
 
+/// Input to one execution with a bounded, already-completed conversation history.
+/// History must contain complete user/assistant pairs; the engine always supplies
+/// the registered profile's system prompt and appends the current user input last.
+#[derive(Debug, Clone)]
+pub struct AgentRunHistoryRequest {
+    pub agent_id: AgentId,
+    pub history: Vec<ModelMessage>,
+    pub input: String,
+}
+
+impl AgentRunHistoryRequest {
+    fn validate(&self) -> Result<()> {
+        if self.input.trim().is_empty() {
+            bail!("agent input must not be empty");
+        }
+        if self.history.len() % 2 != 0 {
+            bail!("agent history must contain complete user/assistant pairs");
+        }
+        for pair in self.history.chunks_exact(2) {
+            if pair[0].role != MessageRole::User || pair[1].role != MessageRole::Assistant {
+                bail!("agent history must alternate user and assistant messages");
+            }
+            if pair.iter().any(|message| message.content.trim().is_empty()) {
+                bail!("agent history messages must not be empty");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Result of one agent execution cycle.
 #[derive(Debug, Clone)]
 pub struct AgentRunResult {
@@ -304,6 +334,11 @@ impl AgentEngine {
         Ok((profile, provider))
     }
 
+    /// Verify that both the agent profile and its configured provider are registered.
+    pub async fn ensure_agent_ready(&self, agent_id: &str) -> Result<()> {
+        self.resolve_agent(agent_id).await.map(|_| ())
+    }
+
     fn build_model_request(profile: &AgentProfile, input: String) -> ModelRequest {
         ModelRequest {
             model: profile.model.model.clone(),
@@ -324,14 +359,33 @@ impl AgentEngine {
 
     /// Execute one user input and collect the complete assistant response.
     pub async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult> {
-        if request.input.trim().is_empty() {
-            bail!("agent input must not be empty");
-        }
+        self.run_with_history(AgentRunHistoryRequest {
+            agent_id: request.agent_id,
+            history: Vec::new(),
+            input: request.input,
+        })
+        .await
+    }
+
+    /// Execute with completed conversation history and collect the full response.
+    pub async fn run_with_history(
+        &self,
+        request: AgentRunHistoryRequest,
+    ) -> Result<AgentRunResult> {
+        request.validate()?;
 
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
         let provider_id = provider.provider_id().to_owned();
         let model = profile.model.model.clone();
-        let model_request = Self::build_model_request(&profile, request.input);
+        let mut model_request = Self::build_model_request(&profile, request.input);
+        if !request.history.is_empty() {
+            let current_input = model_request
+                .messages
+                .pop()
+                .context("agent request is missing its current user message")?;
+            model_request.messages.extend(request.history);
+            model_request.messages.push(current_input);
+        }
 
         let started = Instant::now();
         let response = tokio::time::timeout(

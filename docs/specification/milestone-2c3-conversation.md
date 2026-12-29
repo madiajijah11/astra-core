@@ -62,23 +62,28 @@ inside `astra-storage-sqlite`.
 
 ## Conversation service
 
-A core-owned `ConversationService` receives an `AgentEngine` and an
-`Arc<dyn SessionStore>`. It must:
+A core-owned `ConversationService` receives an `Arc<AgentEngine>` and an
+`Arc<dyn ConversationTurnStore>`. It must:
 
 1. Load the session and resolve its fixed agent ID.
 2. Reject archived sessions and mismatched agent IDs.
 3. Begin or resume the durable pending turn.
-4. Load only bounded history from completed turns, in ascending message sequence.
-5. Build provider-neutral context using the current agent system prompt plus
-   historical user/assistant messages and the current turn input.
+4. Load only the configured number of most recent completed turns, returned in
+   ascending message sequence by `list_completed_turn_messages`.
+5. Build provider-neutral context from the registered system prompt, complete
+   historical user/assistant pairs, and the current user input exactly once.
 6. Execute through the native Agent Engine without depending on a provider crate.
-7. Persist the assistant result and complete the turn atomically.
-8. On a model/provider error, mark the turn failed without persisting raw secrets.
-9. If the process exits unexpectedly, leave the turn pending for explicit recovery.
+7. Persist normalized execution metadata and the assistant result while completing
+   the turn atomically.
+8. On a model/provider error or empty model response, mark the turn failed using a
+   bounded failure code; never persist raw provider diagnostics.
+9. If the process exits unexpectedly, leave the turn pending. Re-submit the exact
+   same request and stable IDs to resume it without duplicating the user message.
 
-The history window is configurable, bounded to the storage page maximum, and must
-not include assistant output from pending or failed turns as successful context.
-The current pending user input is included exactly once.
+The history window is configurable from 1 to `MAX_PAGE_SIZE` completed turns.
+Each turn contributes a user/assistant pair, so the resulting model history is
+bounded to at most twice that number of messages. Pending and failed turns are
+excluded. The current pending user input is included exactly once.
 
 ## Streaming semantics
 
@@ -146,8 +151,49 @@ Committed to `astra-storage-sqlite`:
   terminal transitions, unique-index enforcement, multi-connection begin, and
   assistant-insert rollback.
 
-The SQLite adapter now implements `ConversationTurnStore`. Windows formatting,
-workspace tests, and Clippy validation for this slice are pending.
+The SQLite adapter now implements `ConversationTurnStore`.
+
+### 2C.3.2 Windows validation record
+
+Validated locally on Windows using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 67 tests total (40 astra-core, 7 provider adapter,
+  19 SQLite adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed; runtime reported `not started` and configuration valid.
+- Example configuration validation: passed.
+- Validation script result: `All local validation commands passed.`
+
+The validation included v1-to-v2 migration preservation and rollback, database
+reopen/recovery, turn lifecycle atomicity and idempotency, pending-turn uniqueness,
+and concurrent begin attempts across eight SQLite pool connections.
+
+## 2C.3.3 implementation status
+
+Implemented in `astra-core` and `astra-storage-sqlite`:
+
+- Provider-neutral `AgentRunHistoryRequest` and `AgentEngine::run_with_history`;
+  the registered system prompt is prepended and the current input is appended once.
+- `ConversationService` coordinates the agent engine and durable turn store without
+  depending on provider or SQLite crates.
+- Session state and registered agent/provider readiness are checked before a turn
+  is persisted; the session's fixed agent ID is authoritative.
+- `ConversationServiceConfig` bounds history to 1–50 completed turns. The storage
+  port returns only the selected completed turn message pairs, in chronological
+  message-sequence order; pending and failed turns are excluded.
+- Assistant output and normalized provider/model/finish/usage metadata are persisted
+  atomically with the completed turn.
+- Provider failures and empty model responses transition the turn to failed using
+  safe failure codes; raw provider diagnostics are never stored as turn metadata.
+- Exact request IDs and input allow a pending turn to be resumed after restart
+  without creating a second user message. Terminal turn IDs are not re-executed.
+- A shared service instance guards against concurrent duplicate execution for the
+  same session within one process.
+- Tests cover bounded recent history, successful persistence, failure persistence
+  without assistant output, and pending-turn resume.
+
+Windows formatting, workspace tests, and Clippy validation for 2C.3.3 are pending.
 
 ## 2C.3.1 implementation status
 
@@ -164,7 +210,7 @@ Committed to `astra-core`:
 - A pending turn prevents session archival. Failure transitions update session activity.
 
 The SQLite adapter intentionally remained on `SessionStore` only in this slice;
-its durable turn implementation and schema-v2 migration are reserved for 2C.3.2.
+its durable turn implementation and schema-v2 migration were added in 2C.3.2.
 Windows validation passed; see the 2C.3.1 validation record above.
 
 ## Suggested slices
@@ -196,10 +242,13 @@ Implementation is committed; Windows local validation is pending.
 
 ### 2C.3.3 — Non-streaming ConversationService
 
-- Bounded history assembly.
-- Session-to-agent ownership enforcement.
-- AgentEngine execution with historical messages.
-- Persisted success/failure and restart/resume behavior.
+- Bounded history assembly from the most recent completed user/assistant pairs.
+- Session-to-agent ownership enforcement and process-local duplicate-execution guard.
+- AgentEngine execution with the registered system prompt and historical messages.
+- Persisted success/failure and exact-request restart/resume behavior.
+
+Implementation is committed; Windows validation is pending. The new service and
+history-query tests raise the expected workspace total to 71 tests.
 
 ### 2C.3.4 — Streaming ConversationService
 

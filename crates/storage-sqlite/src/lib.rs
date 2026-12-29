@@ -1004,6 +1004,54 @@ impl ConversationTurnStore for SqliteSessionStore {
         rows.into_iter().map(turn_from_row).collect()
     }
 
+    async fn list_completed_turn_messages(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<ConversationMessage>> {
+        if !(1..=astra_core::MAX_PAGE_SIZE).contains(&limit) {
+            bail!(
+                "completed turn history limit must be between 1 and {}",
+                astra_core::MAX_PAGE_SIZE
+            );
+        }
+
+        let rows = sqlx::query(
+            r#"
+            WITH recent_turns AS (
+                SELECT user_message_id, assistant_message_id
+                FROM conversation_turns
+                WHERE session_id = ?1 AND status = 'completed'
+                ORDER BY updated_at_ms DESC, turn_id DESC
+                LIMIT ?2
+            )
+            SELECT
+                message.id,
+                message.session_id,
+                message.sequence,
+                message.role,
+                message.content,
+                message.created_at_ms,
+                message.execution_json
+            FROM recent_turns AS turn
+            JOIN conversation_messages AS message
+              ON message.id = turn.user_message_id
+              OR message.id = turn.assistant_message_id
+            WHERE message.session_id = ?1
+            ORDER BY message.sequence ASC
+            "#,
+        )
+        .bind(session_id.as_str())
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| {
+            format!("failed to list completed turn history for session '{session_id}'")
+        })?;
+
+        rows.into_iter().map(message_from_row).collect()
+    }
+
     async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn> {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
@@ -2030,6 +2078,79 @@ mod tests {
             .unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn completed_turn_history_is_bounded_and_excludes_pending_or_failed_turns() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        for index in 1..=2 {
+            let turn_id = format!("turn-{index}");
+            let user_id = format!("user-{index}");
+            let assistant_id = format!("assistant-{index}");
+            store
+                .begin_turn(begin_turn_request(
+                    &turn_id,
+                    "session-1",
+                    &user_id,
+                    &format!("Question {index}"),
+                ))
+                .await
+                .unwrap();
+            let mut reply = assistant_message(
+                &assistant_id,
+                "session-1",
+                &format!("Answer {index}"),
+            );
+            reply.created_at_ms = 1_200 + index;
+            store
+                .complete_turn(CompleteTurnRequest {
+                    turn_id: TurnId::new(turn_id).unwrap(),
+                    assistant_message: reply,
+                    completed_at_ms: 1_300 + index,
+                })
+                .await
+                .unwrap();
+        }
+
+        store
+            .begin_turn(begin_turn_request(
+                "turn-pending",
+                "session-1",
+                "user-pending",
+                "Still running",
+            ))
+            .await
+            .unwrap();
+        store
+            .fail_turn(FailTurnRequest {
+                turn_id: TurnId::new("turn-pending").unwrap(),
+                failed_at_ms: 1_500,
+                failure_code: TurnFailureCode::new("provider_timeout").unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let latest = store
+            .list_completed_turn_messages(SessionId::new("session-1").unwrap(), 1)
+            .await
+            .unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[0].id.as_str(), "user-2");
+        assert_eq!(latest[0].content, "Question 2");
+        assert_eq!(latest[1].id.as_str(), "assistant-2");
+        assert_eq!(latest[1].content, "Answer 2");
+
+        let all_completed = store
+            .list_completed_turn_messages(SessionId::new("session-1").unwrap(), 10)
+            .await
+            .unwrap();
+        assert_eq!(all_completed.len(), 4);
+        assert!(all_completed
+            .iter()
+            .all(|message| !message.id.as_str().contains("pending")));
     }
 
     #[tokio::test]

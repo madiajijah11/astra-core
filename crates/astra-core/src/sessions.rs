@@ -576,6 +576,14 @@ pub trait ConversationTurnStore: SessionStore {
     /// Return pending turns ordered by (created_at_ms, turn_id), after an exclusive cursor.
     async fn list_pending_turns(&self, query: PendingTurnQuery) -> Result<Vec<ConversationTurn>>;
 
+    /// Return messages from the most recent completed turns, in ascending message sequence.
+    /// The limit counts turns; each returned turn contributes its user and assistant messages.
+    async fn list_completed_turn_messages(
+        &self,
+        session_id: SessionId,
+        limit: u32,
+    ) -> Result<Vec<ConversationMessage>>;
+
     /// Atomically append the assistant message and move pending to completed.
     async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn>;
 
@@ -591,9 +599,19 @@ pub fn compare_sessions(left: &Session, right: &Session) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        agent::{
+            AgentEngine, AgentProfile, GenerationConfig, ModelProvider, ModelRequest, ModelResponse,
+            ModelRoute,
+        },
+        conversation::{
+            ConversationRequest, ConversationService, ConversationServiceConfig,
+        },
+    };
     use anyhow::Context;
+    use async_trait::async_trait;
     use std::{collections::BTreeMap, sync::Arc};
-    use tokio::sync::RwLock;
+    use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
     #[derive(Default)]
     struct MemorySessionStore {
@@ -896,6 +914,49 @@ mod tests {
                     .cmp(&(right.created_at_ms, right.id.as_str()))
             });
             Ok(pending.into_iter().take(query.limit as usize).collect())
+        }
+
+        async fn list_completed_turn_messages(
+            &self,
+            session_id: SessionId,
+            limit: u32,
+        ) -> Result<Vec<ConversationMessage>> {
+            validate_identifier(session_id.as_str(), "session_id")?;
+            validate_page_size(limit)?;
+
+            // Keep the same messages -> turns lock order used by the lifecycle writer.
+            let messages = self.messages.read().await;
+            let turns = self.turns.read().await;
+            let mut completed: Vec<_> = turns
+                .values()
+                .filter(|turn| {
+                    turn.session_id == session_id && turn.status == TurnStatus::Completed
+                })
+                .cloned()
+                .collect();
+            completed.sort_by(|left, right| {
+                (right.updated_at_ms, right.id.as_str())
+                    .cmp(&(left.updated_at_ms, left.id.as_str()))
+            });
+            completed.truncate(limit as usize);
+
+            let mut selected: Vec<_> = completed
+                .iter()
+                .flat_map(|turn| {
+                    std::iter::once(turn.user_message_id.clone())
+                        .chain(turn.assistant_message_id.iter().cloned())
+                })
+                .collect();
+            selected.sort();
+            let mut result: Vec<_> = messages
+                .get(&session_id)
+                .context("session message index is missing")?
+                .iter()
+                .filter(|message| selected.binary_search(&message.id).is_ok())
+                .cloned()
+                .collect();
+            result.sort_by_key(|message| message.sequence);
+            Ok(result)
         }
 
         async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn> {
@@ -1599,4 +1660,266 @@ mod tests {
             (1..=32).collect::<Vec<_>>()
         );
     }
+    struct ConversationMockProvider {
+        requests: AsyncMutex<Vec<crate::agent::ModelRequest>>,
+        should_fail: bool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ConversationMockProvider {
+        fn provider_id(&self) -> &str {
+            "conversation-mock"
+        }
+
+        async fn generate(&self, request: ModelRequest) -> Result<ModelResponse> {
+            self.requests.lock().await.push(request);
+            if self.should_fail {
+                bail!("mock provider failed with a private diagnostic");
+            }
+            Ok(ModelResponse {
+                content: "Generated conversation answer".into(),
+                finish_reason: FinishReason::Stop,
+                usage: Some(TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 5,
+                }),
+            })
+        }
+    }
+
+    fn conversation_agent_profile() -> AgentProfile {
+        AgentProfile {
+            id: "assistant".into(),
+            name: "Conversation assistant".into(),
+            description: "Conversation service test profile".into(),
+            system_prompt: "You are Astra.".into(),
+            model: ModelRoute {
+                provider: "conversation-mock".into(),
+                model: "conversation-test-model".into(),
+            },
+            generation: GenerationConfig {
+                temperature: Some(0.1),
+                max_output_tokens: 128,
+            },
+            timeout_seconds: 5,
+        }
+    }
+
+    async fn conversation_service(
+        store: Arc<MemorySessionStore>,
+        should_fail: bool,
+        history_turn_limit: u32,
+    ) -> (ConversationService, Arc<ConversationMockProvider>) {
+        let engine = Arc::new(AgentEngine::new());
+        let provider = Arc::new(ConversationMockProvider {
+            requests: AsyncMutex::new(Vec::new()),
+            should_fail,
+        });
+        engine
+            .register_provider(provider.clone())
+            .await
+            .unwrap();
+        engine
+            .register_agent(conversation_agent_profile())
+            .await
+            .unwrap();
+        let store_port: Arc<dyn ConversationTurnStore> = store;
+        let service = ConversationService::with_config(
+            engine,
+            store_port,
+            ConversationServiceConfig { history_turn_limit },
+        )
+        .unwrap();
+        (service, provider)
+    }
+
+    fn conversation_request(
+        turn_id: &str,
+        user_message_id: &str,
+        assistant_message_id: &str,
+        input: &str,
+    ) -> ConversationRequest {
+        ConversationRequest {
+            session_id: SessionId::new("session-1").unwrap(),
+            turn_id: TurnId::new(turn_id).unwrap(),
+            user_message_id: MessageId::new(user_message_id).unwrap(),
+            assistant_message_id: MessageId::new(assistant_message_id).unwrap(),
+            input: input.into(),
+            created_at_ms: 1_500,
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_service_uses_only_bounded_completed_history_and_persists_success() {
+        let store = Arc::new(MemorySessionStore::default());
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        store
+            .begin_turn(begin_request(
+                "turn-old",
+                "session-1",
+                "user-old",
+                "Old question",
+            ))
+            .await
+            .unwrap();
+        store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-old").unwrap(),
+                assistant_message: assistant_message(
+                    "assistant-old",
+                    "session-1",
+                    "Old answer",
+                ),
+                completed_at_ms: 1_300,
+            })
+            .await
+            .unwrap();
+
+        let mut latest_begin =
+            begin_request("turn-latest", "session-1", "user-latest", "Latest question");
+        latest_begin.user_message.created_at_ms = 1_400;
+        store.begin_turn(latest_begin).await.unwrap();
+        let mut latest_reply =
+            assistant_message("assistant-latest", "session-1", "Latest answer");
+        latest_reply.created_at_ms = 1_450;
+        store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-latest").unwrap(),
+                assistant_message: latest_reply,
+                completed_at_ms: 1_460,
+            })
+            .await
+            .unwrap();
+
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 1).await;
+        let request = conversation_request(
+            "turn-current",
+            "user-current",
+            "assistant-current",
+            "Current question",
+        );
+        let response = service.run(request.clone()).await.unwrap();
+
+        assert_eq!(response.turn.status, TurnStatus::Completed);
+        assert_eq!(response.execution.output, "Generated conversation answer");
+        assert_eq!(
+            response
+                .turn
+                .assistant_message_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            "assistant-current"
+        );
+
+        let requests = provider.requests.lock().await;
+        let messages = &requests[0].messages;
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0].role, crate::agent::MessageRole::System);
+        assert_eq!(messages[0].content, "You are Astra.");
+        assert_eq!(messages[1].content, "Latest question");
+        assert_eq!(messages[2].content, "Latest answer");
+        assert_eq!(messages[3].content, "Current question");
+        assert!(!messages.iter().any(|message| message.content == "Old question"));
+
+        let persisted = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 6);
+        assert_eq!(persisted[4].role, ConversationRole::User);
+        assert_eq!(persisted[5].role, ConversationRole::Assistant);
+
+        assert!(service.run(request).await.is_err());
+        assert_eq!(provider.requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn conversation_service_marks_provider_failure_without_saving_assistant_output() {
+        let store = Arc::new(MemorySessionStore::default());
+        store.create_session(new_session("session-1")).await.unwrap();
+        let (service, provider) = conversation_service(Arc::clone(&store), true, 10).await;
+        let request = conversation_request(
+            "turn-failed",
+            "user-failed",
+            "assistant-failed",
+            "Cause a provider failure",
+        );
+
+        assert!(service.run(request).await.is_err());
+        let turn = store
+            .get_turn(TurnId::new("turn-failed").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(
+            turn.failure_code.as_ref().unwrap().as_str(),
+            "agent_execution_failed"
+        );
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, ConversationRole::User);
+        assert!(!messages[0].content.contains("private diagnostic"));
+        assert_eq!(provider.requests.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn conversation_service_resumes_the_same_pending_turn_without_duplicate_user_message() {
+        let store = Arc::new(MemorySessionStore::default());
+        store.create_session(new_session("session-1")).await.unwrap();
+        let request = conversation_request(
+            "turn-resume",
+            "user-resume",
+            "assistant-resume",
+            "Resume this request",
+        );
+        store
+            .begin_turn(BeginTurnRequest {
+                id: request.turn_id.clone(),
+                session_id: request.session_id.clone(),
+                agent_id: "assistant".into(),
+                user_message: NewConversationMessage {
+                    id: request.user_message_id.clone(),
+                    session_id: request.session_id.clone(),
+                    role: ConversationRole::User,
+                    content: request.input.clone(),
+                    created_at_ms: request.created_at_ms,
+                    execution: None,
+                },
+            })
+            .await
+            .unwrap();
+
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        let result = service.run(request).await.unwrap();
+        assert_eq!(result.turn.status, TurnStatus::Completed);
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id.as_str(), "user-resume");
+        assert_eq!(messages[1].id.as_str(), "assistant-resume");
+        assert_eq!(provider.requests.lock().await.len(), 1);
+    }
+
 }
