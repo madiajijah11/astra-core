@@ -9,11 +9,7 @@ use async_trait::async_trait;
 use boon::{Compiler, Draft, SchemaIndex, Schemas, SchemeUrlLoader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    fmt,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 use tokio::sync::RwLock;
 
 use crate::{AgentId, SessionId};
@@ -427,8 +423,14 @@ mod tests {
             .expect("register schema with local reference");
 
         let id = ToolId::new("search").expect("tool ID");
-        assert!(registry.validate_input(&id, &json!({"count": 3})).await.is_ok());
-        assert!(registry.validate_input(&id, &json!({"count": 0})).await.is_err());
+        assert!(registry
+            .validate_input(&id, &json!({"count": 3}))
+            .await
+            .is_ok());
+        assert!(registry
+            .validate_input(&id, &json!({"count": 0}))
+            .await
+            .is_err());
     }
 
     #[test]
@@ -452,8 +454,14 @@ mod tests {
     #[tokio::test]
     async fn registers_and_lists_tool_definitions_in_stable_order() {
         let registry = ToolRegistry::new();
-        registry.register(handler("zeta")).await.expect("register zeta");
-        registry.register(handler("alpha")).await.expect("register alpha");
+        registry
+            .register(handler("zeta"))
+            .await
+            .expect("register zeta");
+        registry
+            .register(handler("alpha"))
+            .await
+            .expect("register alpha");
 
         let definitions = registry.list_definitions().await;
         assert_eq!(definitions.len(), 2);
@@ -466,7 +474,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_duplicate_tool_registration_without_overwriting() {
         let registry = ToolRegistry::new();
-        registry.register(handler("search")).await.expect("first registration");
+        registry
+            .register(handler("search"))
+            .await
+            .expect("first registration");
 
         let mut replacement = definition("search");
         replacement.description = "Replacement definition.".into();
@@ -488,17 +499,29 @@ mod tests {
     #[tokio::test]
     async fn validates_input_before_any_handler_execution_path() {
         let registry = ToolRegistry::new();
-        registry.register(handler("search")).await.expect("register tool");
+        registry
+            .register(handler("search"))
+            .await
+            .expect("register tool");
         let id = ToolId::new("search").expect("tool ID");
 
-        assert!(registry.validate_input(&id, &json!({"query": "Astra"})).await.is_ok());
-        assert!(registry.validate_input(&id, &json!({"query": ""})).await.is_err());
+        assert!(registry
+            .validate_input(&id, &json!({"query": "Astra"}))
+            .await
+            .is_ok());
+        assert!(registry
+            .validate_input(&id, &json!({"query": ""}))
+            .await
+            .is_err());
         assert!(registry.validate_input(&id, &json!({})).await.is_err());
         assert!(registry
             .validate_input(&id, &json!({"query": "Astra", "extra": true}))
             .await
             .is_err());
-        assert!(registry.validate_input(&id, &json!(["not", "an", "object"])).await.is_err());
+        assert!(registry
+            .validate_input(&id, &json!(["not", "an", "object"]))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -512,7 +535,10 @@ mod tests {
             .expect("register tool");
 
         let id = ToolId::new("search").expect("tool ID");
-        assert!(registry.validate_input(&id, &json!({"query": "x"})).await.is_ok());
+        assert!(registry
+            .validate_input(&id, &json!({"query": "x"}))
+            .await
+            .is_ok());
         assert!(registry
             .validate_input(&id, &json!({"query": "this is too long"}))
             .await
@@ -523,7 +549,10 @@ mod tests {
     async fn rejects_unknown_tool_input_validation() {
         let registry = ToolRegistry::new();
         let unknown = ToolId::new("missing").expect("tool ID");
-        assert!(registry.validate_input(&unknown, &json!({"query": "Astra"})).await.is_err());
+        assert!(registry
+            .validate_input(&unknown, &json!({"query": "Astra"}))
+            .await
+            .is_err());
         assert!(registry.get_definition(&unknown).await.is_none());
     }
 
