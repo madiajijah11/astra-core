@@ -1145,6 +1145,47 @@ mod dispatcher_tests {
     }
 
     #[tokio::test]
+    async fn caller_cancellation_leaves_started_audit_without_false_completion() {
+        let registry = ToolRegistry::new();
+        let (handler, calls, _) = controlled_tool(
+            definition("slow"),
+            Duration::from_secs(5),
+            json!({"ok": true}),
+            false,
+        );
+        registry.register(handler).await.expect("register tool");
+        let policy = ToolAllowlistPolicy::new([(
+            "agent-a".to_owned(),
+            ToolId::new("slow").expect("tool ID"),
+        )]);
+        let audit = Arc::new(InMemoryToolAuditSink::new());
+        let engine = Arc::new(ToolEngine::new(registry, Arc::new(policy), audit.clone()));
+
+        let task_engine = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            task_engine
+                .execute(request("slow", "call-cancel"))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("handler should start before cancellation");
+
+        task.abort();
+        assert!(task.await.expect_err("task should be cancelled").is_cancelled());
+
+        let events = audit.events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, ToolAuditEventKind::Started);
+        assert!(events[0].failure_code.is_none());
+    }
+
+    #[tokio::test]
     async fn handler_errors_are_normalized_and_not_exposed() {
         let registry = ToolRegistry::new();
         let (handler, calls, _) =

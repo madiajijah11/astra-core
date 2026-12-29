@@ -116,3 +116,19 @@ This slice registers, discovers, and validates tools but does not execute them.
 The governed dispatcher, authorization policy, timeout enforcement, and audit
 boundary are separate implementation work. Tool registration never grants
 execution permission.
+
+### 2C.4.2 — Governed tool dispatch
+
+The Tool Engine now includes policy-gated execution with:
+
+- Deny-by-default and explicit per-agent/tool allowlisting.
+- Explicit denial and approval-required outcomes; approval-required never executes.
+- Per-tool concurrency permits and execution deadlines.
+- Input and output size limits.
+- Sanitized audit events; a successful `Started` audit write is required before
+  handler execution.
+- Safe failure codes and explicit indication when execution has started and a
+  side effect may therefore be uncertain.
+
+Handler cancellation drops the in-process future. A `Started` event without a
+terminal event records an interrupted or unknown outcome, not a success.

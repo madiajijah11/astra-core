@@ -288,3 +288,48 @@ Validated on Linux using Rust 1.100.1:
 - Workflow run #75: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52543753136).
 
 Windows local validation is pending for this slice.
+
+## 2C.4.2 implementation status
+
+Implemented in `crates/astra-core/src/tools.rs`:
+
+- `ToolPolicy` contract with explicit `Allow`, `Deny`, and
+  `RequireApproval` decisions.
+- `DefaultDenyToolPolicy` denies every invocation.
+- `ToolAllowlistPolicy` grants only explicit agent/tool pairs.
+- Policy failures and policy deadlines fail closed.
+- `ToolEngine` dispatch validates the invocation and input, applies policy,
+  acquires a bounded per-tool semaphore, records audit `Started`, and invokes
+  the handler under the tool deadline.
+- `RequireApproval` is rejected as approval-required in this milestone; it is
+  never treated as approval.
+- Input and output byte limits are enforced. Tool definitions also have bounded
+  timeout, size, and concurrency values.
+- Handler, policy, and audit diagnostics are normalized to safe error codes.
+  Raw inputs, outputs, credentials, and handler diagnostics are excluded from
+  audit events.
+- Audit start failure prevents handler invocation. Completion-audit failure
+  reports that execution has already started.
+- Handler timeout and caller cancellation drop the in-process handler future.
+  A started side effect may still have an unknown external outcome; no rollback
+  or exactly-once guarantee is claimed.
+- Per-tool concurrency is process-local. The in-memory audit sink is a testing
+  and local-development implementation, not a durable ledger.
+
+### 2C.4.2 GitHub Actions validation record
+
+Validated on Linux using Rust 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, **99 tests total**:
+  - API: 1
+  - astra-core: 71
+  - provider adapter: 7
+  - SQLite adapter: 20
+- Clippy with warnings denied: passed.
+- Workflow run #81: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52545957073)
+  validated the previous dispatcher suite before the caller-cancellation test.
+- A fresh CI run including the caller-cancellation test is required before
+  this 99-test record can be treated as verified.
+
+Windows local validation is pending for 2C.4.1 and 2C.4.2.

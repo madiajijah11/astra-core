@@ -87,3 +87,17 @@ and an in-memory registry in `astra-core`. The registry exposes definitions
 and input validation but not direct handler invocation. Policy-gated dispatch,
 execution limits, and audit recording are implemented as the next Tool Engine
 slice; provider adapters and ConversationService do not grant tool permissions.
+
+## Governed tool dispatch
+
+The 2C.4.2 dispatcher resolves a registered handler, validates JSON input,
+evaluates the agent-aware policy, acquires a per-tool concurrency permit, writes
+a sanitized `Started` audit event, and only then invokes the handler under a
+deadline. Deny and approval-required decisions do not invoke handlers. Policy
+errors and audit-start failures fail closed.
+
+A timeout or cancellation after handler start does not imply rollback of an
+external side effect. A `Started` audit record without a terminal record means
+the outcome is interrupted or unknown. The in-memory audit sink is suitable
+for tests and local development; durable cross-process audit is not part of
+this slice.
