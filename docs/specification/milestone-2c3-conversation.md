@@ -106,6 +106,25 @@ after the durable turn contract is stable.
 - A failed assistant-message insert cannot leave a completed turn.
 - Cross-process concurrency behavior must be tested against a single file-backed DB.
 
+## 2C.3.1 Windows validation record
+
+Validated locally on Windows using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 57 tests total (40 astra-core, 7 provider adapter,
+  9 SQLite adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed; configuration reported valid.
+- Example configuration validation: passed.
+- Validation script result: `All local validation commands passed.`
+
+The tests include turn lifecycle invariants, atomic in-memory user/assistant
+message boundaries, begin/complete/fail idempotency, agent ownership, pending
+turn exclusivity, recovery pagination, and concurrent begin attempts.
+
+This closes the 2C.3.1 domain and storage-port slice. Durable SQLite turn
+operations and schema-v2 migration are the next slice.
+
 ## 2C.3.1 implementation status
 
 Committed to `astra-core`:
@@ -120,9 +139,9 @@ Committed to `astra-core`:
   one-pending-turn-per-session, recovery pagination, and concurrent begin attempts.
 - A pending turn prevents session archival. Failure transitions update session activity.
 
-The SQLite adapter intentionally remains on `SessionStore` only; its durable turn
-implementation and schema-v2 migration are reserved for 2C.3.2. Windows validation
-for this source slice is pending.
+The SQLite adapter intentionally remained on `SessionStore` only in this slice;
+its durable turn implementation and schema-v2 migration are reserved for 2C.3.2.
+Windows validation passed; see the 2C.3.1 validation record above.
 
 ## Suggested slices
 
