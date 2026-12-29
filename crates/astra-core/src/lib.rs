@@ -16,7 +16,7 @@ pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
 
 pub use sessions::{
-    AssistantExecutionMetadata, ConversationMessage, ConversationRole, MessageId,
-    MessageListQuery, NewConversationMessage, NewSession, Session, SessionId, SessionListQuery,
-    SessionStatus, SessionStore, MAX_PAGE_SIZE,
+    AssistantExecutionMetadata, ConversationMessage, ConversationRole, MessageId, MessageListQuery,
+    NewConversationMessage, NewSession, Session, SessionId, SessionListQuery, SessionStatus,
+    SessionStore, MAX_PAGE_SIZE,
 };

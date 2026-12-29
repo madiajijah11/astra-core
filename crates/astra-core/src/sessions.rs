@@ -331,16 +331,9 @@ pub trait SessionStore: Send + Sync {
     async fn list_sessions(&self, query: SessionListQuery) -> Result<Vec<Session>>;
 
     /// Archive a session. Repeated archival is idempotent.
-    async fn archive_session(
-        &self,
-        session_id: SessionId,
-        archived_at_ms: i64,
-    ) -> Result<Session>;
+    async fn archive_session(&self, session_id: SessionId, archived_at_ms: i64) -> Result<Session>;
 
-    async fn append_message(
-        &self,
-        message: NewConversationMessage,
-    ) -> Result<ConversationMessage>;
+    async fn append_message(&self, message: NewConversationMessage) -> Result<ConversationMessage>;
 
     async fn list_messages(&self, query: MessageListQuery) -> Result<Vec<ConversationMessage>>;
 }
@@ -539,7 +532,10 @@ mod tests {
     #[tokio::test]
     async fn creates_and_retrieves_a_session() {
         let store = MemorySessionStore::default();
-        let created = store.create_session(new_session("session-1")).await.unwrap();
+        let created = store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         assert_eq!(created.status, SessionStatus::Active);
         assert_eq!(created.version, 1);
         assert_eq!(
@@ -554,14 +550,23 @@ mod tests {
     #[tokio::test]
     async fn rejects_duplicate_session_ids() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
-        assert!(store.create_session(new_session("session-1")).await.is_err());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        assert!(store
+            .create_session(new_session("session-1"))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn appends_messages_with_monotonic_sequences() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let first = store
             .append_message(user_message("message-1", "session-1", "Hello"))
@@ -579,7 +584,10 @@ mod tests {
     #[tokio::test]
     async fn message_pagination_is_ordered_and_bounded() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         for index in 1..=5 {
             store
                 .append_message(user_message(
@@ -600,7 +608,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            page.iter().map(|message| message.sequence).collect::<Vec<_>>(),
+            page.iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
             vec![3, 4]
         );
     }
@@ -608,7 +618,10 @@ mod tests {
     #[tokio::test]
     async fn archives_are_idempotent_and_block_appends() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         let id = SessionId::new("session-1").unwrap();
 
         let archived = store.archive_session(id.clone(), 2_000).await.unwrap();
@@ -625,7 +638,10 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_message_content_and_missing_sessions() {
         let store = MemorySessionStore::default();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         assert!(store
             .append_message(user_message("message-1", "session-1", "  "))
             .await
@@ -639,7 +655,10 @@ mod tests {
     #[tokio::test]
     async fn concurrent_appends_receive_unique_sequences() {
         let store = Arc::new(MemorySessionStore::default());
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let tasks = (0..32).map(|index| {
             let store = Arc::clone(&store);
@@ -669,7 +688,10 @@ mod tests {
             .unwrap();
         assert_eq!(messages.len(), 32);
         assert_eq!(
-            messages.iter().map(|message| message.sequence).collect::<Vec<_>>(),
+            messages
+                .iter()
+                .map(|message| message.sequence)
+                .collect::<Vec<_>>(),
             (1..=32).collect::<Vec<_>>()
         );
     }
