@@ -279,17 +279,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
                             received_done = true;
                             break;
                         }
-                        Some((delta, reason, frame_usage)) => {
-                            if let Some(delta) = delta {
+                        Some(frame) => {
+                            if let Some(delta) = frame.delta {
                                 if !delta.is_empty() {
                                     yield ModelStreamEvent::TextDelta(delta);
                                 }
                             }
-                            if let Some(reason) = reason {
+                            if let Some(reason) = frame.finish_reason {
                                 finish_reason = reason;
                             }
-                            if frame_usage.is_some() {
-                                usage = frame_usage;
+                            if frame.usage.is_some() {
+                                usage = frame.usage;
                             }
                         }
                     }
@@ -304,17 +304,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
                 for frame in decoder.finish()? {
                     match parse_stream_frame(&frame)? {
                         None => break,
-                        Some((delta, reason, frame_usage)) => {
-                            if let Some(delta) = delta {
+                        Some(frame) => {
+                            if let Some(delta) = frame.delta {
                                 if !delta.is_empty() {
                                     yield ModelStreamEvent::TextDelta(delta);
                                 }
                             }
-                            if let Some(reason) = reason {
+                            if let Some(reason) = frame.finish_reason {
                                 finish_reason = reason;
                             }
-                            if frame_usage.is_some() {
-                                usage = frame_usage;
+                            if frame.usage.is_some() {
+                                usage = frame.usage;
                             }
                         }
                     }
@@ -453,10 +453,14 @@ struct ChatCompletionDelta {
     content: Option<String>,
 }
 
+struct ParsedStreamFrame {
+    delta: Option<String>,
+    finish_reason: Option<FinishReason>,
+    usage: Option<TokenUsage>,
+}
+
 /// Returns None for the protocol's terminal [DONE] frame.
-fn parse_stream_frame(
-    frame: &str,
-) -> Result<Option<(Option<String>, Option<FinishReason>, Option<TokenUsage>)>> {
+fn parse_stream_frame(frame: &str) -> Result<Option<ParsedStreamFrame>> {
     if frame.trim() == "[DONE]" {
         return Ok(None);
     }
@@ -479,7 +483,11 @@ fn parse_stream_frame(
         output_tokens: usage.completion_tokens,
     });
 
-    Ok(Some((delta, finish_reason, usage)))
+    Ok(Some(ParsedStreamFrame {
+        delta,
+        finish_reason,
+        usage,
+    }))
 }
 
 fn normalize_finish_reason(reason: Option<&str>) -> FinishReason {
