@@ -528,7 +528,7 @@ mod tests {
     async fn enforces_input_byte_limit() {
         let registry = ToolRegistry::new();
         let mut tool = definition("search");
-        tool.max_input_bytes = 12;
+        tool.max_input_bytes = 16;
         registry
             .register(Arc::new(MockTool { definition: tool }))
             .await
