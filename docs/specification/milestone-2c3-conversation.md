@@ -39,6 +39,7 @@ adjacent message roles.
 
 Only one pending turn per session is allowed in the first version. A storage-level
 constraint, not only an in-process mutex, enforces this across multiple app instances.
+A session with a pending turn cannot be archived; it must first be completed or failed.
 Retrying a pending turn reuses its existing TurnId and user message; it must not
 append a second copy of the user input.
 
@@ -104,6 +105,24 @@ after the durable turn contract is stable.
 - A failed provider call cannot leave an assistant message.
 - A failed assistant-message insert cannot leave a completed turn.
 - Cross-process concurrency behavior must be tested against a single file-backed DB.
+
+## 2C.3.1 implementation status
+
+Committed to `astra-core`:
+
+- `TurnId`, `TurnStatus`, and `TurnFailureCode` validated domain types.
+- `ConversationTurn` lifecycle invariants for pending, completed, and failed states.
+- Validated begin, complete, fail, and pending-recovery request types.
+- `ConversationTurnStore: SessionStore` extension port. Existing session-only
+  adapters remain source-compatible until they implement the turn extension.
+- Test-only in-memory implementation covering atomic turn/message boundaries,
+  idempotent retries, terminal-state conflicts, agent/session ownership,
+  one-pending-turn-per-session, recovery pagination, and concurrent begin attempts.
+- A pending turn prevents session archival. Failure transitions update session activity.
+
+The SQLite adapter intentionally remains on `SessionStore` only; its durable turn
+implementation and schema-v2 migration are reserved for 2C.3.2. Windows validation
+for this source slice is pending.
 
 ## Suggested slices
 
