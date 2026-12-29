@@ -784,7 +784,6 @@ impl SessionStore for SqliteSessionStore {
     }
 }
 
-
 #[async_trait::async_trait]
 impl ConversationTurnStore for SqliteSessionStore {
     async fn begin_turn(&self, request: BeginTurnRequest) -> Result<ConversationTurn> {
