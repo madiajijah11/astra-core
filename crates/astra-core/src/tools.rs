@@ -1150,7 +1150,10 @@ mod dispatcher_tests {
         let audit = Arc::new(InMemoryToolAuditSink::new());
         let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
 
-        let error = engine.execute(request("broken", "call-handler-error")).await.unwrap_err();
+        let error = engine
+            .execute(request("broken", "call-handler-error"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::ExecutionFailed);
         assert!(error.execution_started());
         assert!(!error.to_string().contains("private handler diagnostic"));
