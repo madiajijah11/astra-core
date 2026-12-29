@@ -926,6 +926,8 @@ impl ConversationTurnStore for SqliteSessionStore {
             )
         })?;
 
+        // Read the timestamp before moving owned fields out of the request.
+        let created_at_ms = request.created_at_ms();
         let turn = ConversationTurn {
             id: request.id,
             session_id: request.session_id,
@@ -933,8 +935,8 @@ impl ConversationTurnStore for SqliteSessionStore {
             user_message_id: request.user_message.id,
             assistant_message_id: None,
             status: TurnStatus::Pending,
-            created_at_ms: request.created_at_ms(),
-            updated_at_ms: request.created_at_ms(),
+            created_at_ms,
+            updated_at_ms: created_at_ms,
             failure_code: None,
             version: 1,
         };
