@@ -656,12 +656,13 @@ mod tests {
                 .get_mut(&session_id)
                 .with_context(|| format!("session '{session_id}' does not exist"))?;
             if session.status == SessionStatus::Active {
-                session.status = SessionStatus::Archived;
-                session.updated_at_ms = session.updated_at_ms.max(archived_at_ms);
-                session.version = session
+                let next_version = session
                     .version
                     .checked_add(1)
                     .context("session version overflow")?;
+                session.status = SessionStatus::Archived;
+                session.updated_at_ms = session.updated_at_ms.max(archived_at_ms);
+                session.version = next_version;
             }
             Ok(session.clone())
         }
@@ -840,11 +841,12 @@ mod tests {
             };
             turn.validate()?;
 
-            session.updated_at_ms = session.updated_at_ms.max(user_message.created_at_ms);
-            session.version = session
+            let next_session_version = session
                 .version
                 .checked_add(1)
                 .context("session version overflow")?;
+            session.updated_at_ms = session.updated_at_ms.max(user_message.created_at_ms);
+            session.version = next_session_version;
             session_messages.push(user_message);
             turns.insert(turn.id.clone(), turn.clone());
             Ok(turn)
@@ -956,13 +958,10 @@ mod tests {
             };
             assistant_message.validate()?;
 
-            session.updated_at_ms = session.updated_at_ms.max(assistant_message.created_at_ms);
-            session.version = session
+            let next_session_version = session
                 .version
                 .checked_add(1)
                 .context("session version overflow")?;
-            session_messages.push(assistant_message);
-
             let mut completed = turn;
             completed.assistant_message_id = Some(request.assistant_message.id);
             completed.status = TurnStatus::Completed;
@@ -972,6 +971,10 @@ mod tests {
                 .checked_add(1)
                 .context("turn version overflow")?;
             completed.validate()?;
+
+            session.updated_at_ms = session.updated_at_ms.max(assistant_message.created_at_ms);
+            session.version = next_session_version;
+            session_messages.push(assistant_message);
             turns.insert(completed.id.clone(), completed.clone());
             Ok(completed)
         }
@@ -996,13 +999,14 @@ mod tests {
                 bail!("failed_at_ms must not precede turn creation");
             }
 
-            turn.status = TurnStatus::Failed;
-            turn.failure_code = Some(request.failure_code);
-            turn.updated_at_ms = request.failed_at_ms;
-            turn.version = turn
+            let next_version = turn
                 .version
                 .checked_add(1)
                 .context("turn version overflow")?;
+            turn.status = TurnStatus::Failed;
+            turn.failure_code = Some(request.failure_code);
+            turn.updated_at_ms = request.failed_at_ms;
+            turn.version = next_version;
             turn.validate()?;
             Ok(turn.clone())
         }
@@ -1138,6 +1142,10 @@ mod tests {
             .begin_turn(begin_request("turn-2", "session-1", "user-2", "Second"))
             .await
             .is_err());
+        assert!(store
+            .archive_session(SessionId::new("session-1").unwrap(), 1_500)
+            .await
+            .is_err());
 
         let mut mismatch = begin_request("turn-3", "session-1", "user-3", "Wrong agent");
         mismatch.agent_id = "another-agent".into();
@@ -1188,6 +1196,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn complete_turn_rejects_wrong_session_and_invalid_timestamps() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
+            .await
+            .unwrap();
+
+        let wrong_session = store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-1").unwrap(),
+                assistant_message: assistant_message("assistant-1", "other-session", "Wrong"),
+                completed_at_ms: 1_300,
+            })
+            .await;
+        assert!(wrong_session.is_err());
+
+        let early_timestamp = store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-1").unwrap(),
+                assistant_message: NewConversationMessage {
+                    created_at_ms: 900,
+                    ..assistant_message("assistant-2", "session-1", "Too early")
+                },
+                completed_at_ms: 1_300,
+            })
+            .await;
+        assert!(early_timestamp.is_err());
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
     async fn failed_turn_is_terminal_and_stores_only_safe_failure_code() {
         let store = MemorySessionStore::default();
         store.create_session(new_session("session-1")).await.unwrap();
@@ -1216,6 +1265,15 @@ mod tests {
             })
             .await
             .is_err());
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1, "failed turn must not create an assistant message");
     }
 
     #[tokio::test]
