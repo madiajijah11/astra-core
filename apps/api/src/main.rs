@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("\\"status\\":\\"ok\\""));
-        assert!(body.contains("\\"runtime_state\\":\\"running\\""));
+        assert!(body.contains("\"status\":\"ok\""));
+        assert!(body.contains("\"runtime_state\":\"running\""));
     }
 }
