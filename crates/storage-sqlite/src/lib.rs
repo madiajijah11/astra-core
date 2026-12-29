@@ -14,7 +14,6 @@ use sqlx::{
     Row, SqlitePool,
 };
 use std::{
-    convert::TryFrom,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -71,7 +70,7 @@ impl SqliteStoreOptions {
 }
 
 /// Durable SQLite-backed session storage.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SqliteSessionStore {
     pool: SqlitePool,
 }
@@ -482,7 +481,9 @@ impl SessionStore for SqliteSessionStore {
         }
 
         let last_sequence: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1")
+            sqlx::query_scalar(
+                "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1"
+            )
                 .bind(input.session_id.as_str())
                 .fetch_one(&mut *transaction)
                 .await
@@ -577,12 +578,7 @@ impl SessionStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{
-        AssistantExecutionMetadata, ConversationRole, FinishReason, MessageId, MessageListQuery,
-        NewConversationMessage, NewSession, SessionId, SessionStatus, SessionStore, TokenUsage,
-        MAX_PAGE_SIZE,
-    };
-    use std::{sync::Arc, time::Duration};
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     async fn open_store(directory: &TempDir) -> SqliteSessionStore {
@@ -665,6 +661,17 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(foreign_keys, 1);
         assert!(path.exists());
+
+        let orphan_insert = sqlx::query(
+            r#"
+            INSERT INTO conversation_messages (
+                id, session_id, sequence, role, content, created_at_ms, execution_json
+            ) VALUES ('orphan', 'missing-session', 1, 'user', 'orphan', 1, NULL)
+            "#,
+        )
+        .execute(&store.pool)
+        .await;
+        assert!(orphan_insert.is_err(), "foreign keys must reject orphan messages");
     }
 
     #[tokio::test]
@@ -682,6 +689,13 @@ mod tests {
             .append_message(user_message("message-1", "session-1", "Duplicate"))
             .await
             .is_err());
+
+        let session = store
+            .get_session(SessionId::new("session-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.version, 2, "failed append must roll back the version update");
     }
 
     #[tokio::test]
