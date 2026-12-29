@@ -406,8 +406,8 @@ impl SseDecoder {
     }
 
     fn process_line(&mut self, bytes: &[u8], frames: &mut Vec<String>) -> Result<()> {
-        let mut line = std::str::from_utf8(bytes)
-            .context("provider SSE stream contained invalid UTF-8")?;
+        let mut line =
+            std::str::from_utf8(bytes).context("provider SSE stream contained invalid UTF-8")?;
         line = line.strip_suffix('\r').unwrap_or(line);
 
         if line.is_empty() {
@@ -820,7 +820,10 @@ mod tests {
         assert_eq!(usage.unwrap().output_tokens, 2);
 
         let captured = state.captured.lock().await.clone().unwrap();
-        assert_eq!(captured.authorization.as_deref(), Some("Bearer secret-test-api-key"));
+        assert_eq!(
+            captured.authorization.as_deref(),
+            Some("Bearer secret-test-api-key")
+        );
         assert!(captured.body["stream"].as_bool().unwrap_or(false));
         assert_eq!(captured.body["model"], "test-model");
 

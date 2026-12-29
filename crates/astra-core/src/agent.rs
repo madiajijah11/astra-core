@@ -180,8 +180,7 @@ pub enum ModelStreamEvent {
 }
 
 /// Owned, provider-neutral stream of generation events.
-pub type ModelEventStream =
-    Pin<Box<dyn Stream<Item = Result<ModelStreamEvent>> + Send + 'static>>;
+pub type ModelEventStream = Pin<Box<dyn Stream<Item = Result<ModelStreamEvent>> + Send + 'static>>;
 
 /// Contract implemented by Astra-owned provider adapters.
 ///
@@ -593,7 +592,10 @@ mod tests {
         let engine = AgentEngine::new();
         let mut profile = test_profile();
         profile.model.provider = "streaming-mock".into();
-        engine.register_provider(Arc::new(StreamingMockProvider)).await.unwrap();
+        engine
+            .register_provider(Arc::new(StreamingMockProvider))
+            .await
+            .unwrap();
         engine.register_agent(profile).await.unwrap();
 
         let mut stream = engine
@@ -609,7 +611,10 @@ mod tests {
         while let Some(event) = stream.next().await {
             match event.unwrap() {
                 ModelStreamEvent::TextDelta(delta) => text.push_str(&delta),
-                ModelStreamEvent::Completed { finish_reason, usage } => {
+                ModelStreamEvent::Completed {
+                    finish_reason,
+                    usage,
+                } => {
                     assert_eq!(finish_reason, FinishReason::Stop);
                     assert_eq!(usage.unwrap().output_tokens, 2);
                     completed = true;
@@ -624,9 +629,12 @@ mod tests {
     #[tokio::test]
     async fn rejects_streaming_when_provider_does_not_support_it() {
         let engine = AgentEngine::new();
-        engine.register_provider(Arc::new(MockProvider {
-            requests: Mutex::new(Vec::new()),
-        })).await.unwrap();
+        engine
+            .register_provider(Arc::new(MockProvider {
+                requests: Mutex::new(Vec::new()),
+            }))
+            .await
+            .unwrap();
         engine.register_agent(test_profile()).await.unwrap();
 
         let result = engine
