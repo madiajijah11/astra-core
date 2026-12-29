@@ -110,6 +110,20 @@ blindly send an unlimited session transcript to a model. A simple configurable
 message window is acceptable for this milestone; advanced token-budgeting and
 summarization belong to the future Context/Memory Engine.
 
+## 2C.1 Windows validation record
+
+Validated locally on Windows with Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 38 tests total (30 astra-core, 7 provider adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed; configuration reported valid.
+- Example configuration validation: passed.
+- Validation script result: `All local validation commands passed.`
+
+This closes the 2C.1 domain and storage-contract slice. The SQLite adapter
+(2C.2) is the next implementation slice; it is not included in this validation.
+
 ## 2C.1 implementation status
 
 The initial provider-neutral domain and storage port are committed in
@@ -127,7 +141,7 @@ The initial provider-neutral domain and storage port are committed in
 
 This is the storage contract only. No SQLite backend, conversation execution
 service, streaming turn recovery, or session HTTP API is implemented yet.
-Windows local validation is pending for this initial 2C.1 code.
+Windows local validation passed; see the 2C.1 validation record above.
 
 ## Suggested implementation slices
 
@@ -185,3 +199,13 @@ Windows local validation is pending for this initial 2C.1 code.
 - Tool execution history and tool-call loops.
 - Audio, image, video, and other multimodal message payloads.
 - End-user authentication and multi-tenant authorization.
+
+
+## Session persistence adapter
+
+The first durable backend is a separate `astra-storage-sqlite` crate implementing
+the `SessionStore` port. The core crate must remain database-agnostic.
+
+The workspace declares Rust 1.78 as its minimum. SQLx 0.8.x is selected for this
+adapter because its documented MSRV is Rust 1.78; SQLx 0.9.1 raises the MSRV to
+Rust 1.94 and would silently violate the workspace compatibility promise.
