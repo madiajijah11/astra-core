@@ -162,9 +162,28 @@ Windows local validation passed; see the 2C.1 validation record above.
 - Persistence/reopen, metadata round-trip, foreign-key, pagination, archive, and concurrent-append tests.
 - File-backed database paths with automatic parent-directory creation.
 
-Implementation is committed but Windows validation is pending.
+Implementation is committed and Windows local validation passed; see the 2C.2 record below.
 
-### 2C.3 — Conversation-aware execution
+### 2C.2 Windows validation record
+
+Validated locally on Windows using Rust/Cargo 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 47 tests total (30 astra-core, 7 provider adapter, 9 SQLite adapter, 1 API).
+- Clippy with warnings denied: passed.
+- CLI status: passed; configuration reported valid.
+- Example configuration validation: passed.
+- Validation script result: `All local validation commands passed.`
+
+SQLite-specific tests verified persistence after close/reopen, nested database directory
+creation, schema migration, per-connection foreign-key enforcement, duplicate IDs,
+stable session filters, idempotent archival, assistant metadata round-trip, exclusive
+message pagination, concurrent sequence allocation, and invalid-option handling.
+
+This completes the 2C.2 local Windows acceptance slice. GitHub Actions is tracked
+separately and is not claimed as passing by this record.
+
+## 2C.3 — Conversation-aware execution
 
 - Conversation service connecting SessionStore and AgentEngine.
 - Session-to-agent ownership enforcement.
