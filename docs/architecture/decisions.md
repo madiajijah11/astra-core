@@ -23,3 +23,9 @@ Internal lifecycle and task notifications use typed events. The initial broadcas
 Status: Accepted
 
 No arbitrary shell execution, browser access, or third-party tool execution is enabled in Milestone 1. Permission policy, sandbox boundaries, and approval semantics must be designed before those capabilities are added.
+
+## ADR-005: Provider-neutral native Agent Engine
+
+Status: Accepted for Milestone 2A
+
+Astra owns agent profile validation, provider selection, request normalization, timeout handling, and execution results. Provider adapters implement Astra's ModelProvider contract. Agent Engine must not depend on an external agent framework or store provider credentials in agent profiles.

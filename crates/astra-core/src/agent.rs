@@ -1,0 +1,519 @@
+//! Native single-agent execution foundation.
+//!
+//! This module owns agent profiles, provider contracts, registration, and the
+//! first execution path. It deliberately does not implement tool execution,
+//! durable sessions, memory, or multi-agent orchestration yet.
+
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::RwLock;
+
+/// Stable identifier for an agent profile.
+pub type AgentId = String;
+
+/// Provider and model selection for an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelRoute {
+    pub provider: String,
+    pub model: String,
+}
+
+/// Generation settings shared across providers.
+///
+/// Provider adapters are responsible for mapping these neutral settings to
+/// provider-specific request fields and validating provider-specific limits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GenerationConfig {
+    pub temperature: Option<f32>,
+    pub max_output_tokens: u32,
+}
+
+impl Default for GenerationConfig {
+    fn default() -> Self {
+        Self {
+            temperature: None,
+            max_output_tokens: 1024,
+        }
+    }
+}
+
+/// Declarative identity and execution policy for one agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    pub id: AgentId,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub system_prompt: String,
+    pub model: ModelRoute,
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default = "default_timeout_seconds")]
+    pub timeout_seconds: u64,
+}
+
+fn default_timeout_seconds() -> u64 {
+    120
+}
+
+impl AgentProfile {
+    /// Load and validate a profile from a TOML file.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let display_path = path.display();
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("failed to read agent profile {display_path}"))?;
+        let profile: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse agent profile {display_path}"))?;
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    /// Validate fields that are independent of a concrete model provider.
+    pub fn validate(&self) -> Result<()> {
+        if self.id.trim().is_empty() {
+            bail!("agent.id must not be empty");
+        }
+        if self.name.trim().is_empty() {
+            bail!("agent.name must not be empty");
+        }
+        if self.system_prompt.trim().is_empty() {
+            bail!("agent.system_prompt must not be empty");
+        }
+        if self.model.provider.trim().is_empty() {
+            bail!("agent.model.provider must not be empty");
+        }
+        if self.model.model.trim().is_empty() {
+            bail!("agent.model.model must not be empty");
+        }
+        if self.timeout_seconds == 0 {
+            bail!("agent.timeout_seconds must be greater than zero");
+        }
+        if self.generation.max_output_tokens == 0 {
+            bail!("agent.generation.max_output_tokens must be greater than zero");
+        }
+        if self
+            .generation
+            .temperature
+            .is_some_and(|temperature| !temperature.is_finite())
+        {
+            bail!("agent.generation.temperature must be a finite number");
+        }
+
+        Ok(())
+    }
+}
+
+/// Conversation role passed through the provider-neutral interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+}
+
+/// One provider-neutral chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelMessage {
+    pub role: MessageRole,
+    pub content: String,
+}
+
+/// One non-streaming generation request.
+#[derive(Debug, Clone)]
+pub struct ModelRequest {
+    pub model: String,
+    pub messages: Vec<ModelMessage>,
+    pub temperature: Option<f32>,
+    pub max_output_tokens: u32,
+}
+
+/// Why a model stopped generating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    ContentFilter,
+    Other,
+}
+
+/// Optional token accounting returned by a provider.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+/// Provider-neutral generation response.
+#[derive(Debug, Clone)]
+pub struct ModelResponse {
+    pub content: String,
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
+}
+
+/// Contract implemented by Astra-owned provider adapters.
+///
+/// Implementations must not retain request content longer than required and
+/// must avoid logging prompts, credentials, or model responses by default.
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    /// Stable provider key used by ModelRoute.provider.
+    fn provider_id(&self) -> &str;
+
+    /// Generate one assistant response.
+    ///
+    /// Dropping this future (for example, when the engine timeout expires)
+    /// cancels the caller's wait. Adapters should propagate cancellation to
+    /// their underlying HTTP request where their transport permits it.
+    async fn generate(&self, request: ModelRequest) -> Result<ModelResponse>;
+}
+
+/// Input to one agent execution.
+#[derive(Debug, Clone)]
+pub struct AgentRunRequest {
+    pub agent_id: AgentId,
+    pub input: String,
+}
+
+/// Result of one agent execution cycle.
+#[derive(Debug, Clone)]
+pub struct AgentRunResult {
+    pub agent_id: AgentId,
+    pub provider: String,
+    pub model: String,
+    pub output: String,
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
+    pub duration_ms: u64,
+}
+
+/// In-memory registry and execution engine.
+///
+/// Registry locks are held only while cloning the selected profile/provider;
+/// no registry lock is held across a provider network call.
+#[derive(Clone, Default)]
+pub struct AgentEngine {
+    profiles: Arc<RwLock<BTreeMap<AgentId, Arc<AgentProfile>>>>,
+    providers: Arc<RwLock<BTreeMap<String, Arc<dyn ModelProvider>>>>,
+}
+
+impl AgentEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register a provider adapter. Duplicate provider IDs are rejected.
+    pub async fn register_provider(&self, provider: Arc<dyn ModelProvider>) -> Result<()> {
+        let provider_id = provider.provider_id().trim().to_owned();
+        if provider_id.is_empty() {
+            bail!("provider_id must not be empty");
+        }
+
+        let mut providers = self.providers.write().await;
+        if providers.contains_key(&provider_id) {
+            bail!("provider '{provider_id}' is already registered");
+        }
+
+        providers.insert(provider_id, provider);
+        Ok(())
+    }
+
+    /// Register an immutable profile. Duplicate agent IDs are rejected.
+    pub async fn register_agent(&self, profile: AgentProfile) -> Result<()> {
+        profile.validate()?;
+        let agent_id = profile.id.clone();
+
+        let mut profiles = self.profiles.write().await;
+        if profiles.contains_key(&agent_id) {
+            bail!("agent '{agent_id}' is already registered");
+        }
+
+        profiles.insert(agent_id, Arc::new(profile));
+        Ok(())
+    }
+
+    /// Execute one user input against the registered agent and provider.
+    pub async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult> {
+        if request.input.trim().is_empty() {
+            bail!("agent input must not be empty");
+        }
+
+        let profile = {
+            let profiles = self.profiles.read().await;
+            profiles
+                .get(&request.agent_id)
+                .cloned()
+                .with_context(|| format!("agent '{}' is not registered", request.agent_id))?
+        };
+
+        let provider = {
+            let providers = self.providers.read().await;
+            providers
+                .get(&profile.model.provider)
+                .cloned()
+                .with_context(|| {
+                    format!(
+                        "provider '{}' required by agent '{}' is not registered",
+                        profile.model.provider, profile.id
+                    )
+                })?
+        };
+
+        let provider_id = provider.provider_id().to_owned();
+        let model = profile.model.model.clone();
+        let model_request = ModelRequest {
+            model: model.clone(),
+            messages: vec![
+                ModelMessage {
+                    role: MessageRole::System,
+                    content: profile.system_prompt.clone(),
+                },
+                ModelMessage {
+                    role: MessageRole::User,
+                    content: request.input,
+                },
+            ],
+            temperature: profile.generation.temperature,
+            max_output_tokens: profile.generation.max_output_tokens,
+        };
+
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(profile.timeout_seconds),
+            provider.generate(model_request),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "agent '{}' exceeded its {} second execution timeout",
+                profile.id, profile.timeout_seconds
+            )
+        })??;
+
+        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+        Ok(AgentRunResult {
+            agent_id: profile.id.clone(),
+            provider: provider_id,
+            model,
+            output: response.content,
+            finish_reason: response.finish_reason,
+            usage: response.usage,
+            duration_ms,
+        })
+    }
+
+    pub async fn agent_count(&self) -> usize {
+        self.profiles.read().await.len()
+    }
+
+    pub async fn provider_count(&self) -> usize {
+        self.providers.read().await.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Mutex;
+
+    struct MockProvider {
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for MockProvider {
+        fn provider_id(&self) -> &str {
+            "mock"
+        }
+
+        async fn generate(&self, request: ModelRequest) -> Result<ModelResponse> {
+            self.requests.lock().await.push(request);
+            Ok(ModelResponse {
+                content: "Astra test response".into(),
+                finish_reason: FinishReason::Stop,
+                usage: Some(TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 5,
+                }),
+            })
+        }
+    }
+
+    fn test_profile() -> AgentProfile {
+        AgentProfile {
+            id: "assistant".into(),
+            name: "Assistant".into(),
+            description: "Test agent".into(),
+            system_prompt: "You are a helpful test agent.".into(),
+            model: ModelRoute {
+                provider: "mock".into(),
+                model: "mock-model".into(),
+            },
+            generation: GenerationConfig {
+                temperature: Some(0.2),
+                max_output_tokens: 256,
+            },
+            timeout_seconds: 5,
+        }
+    }
+
+    #[tokio::test]
+    async fn registers_and_executes_agent_through_provider_contract() {
+        let engine = AgentEngine::new();
+        let provider = Arc::new(MockProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+
+        engine.register_provider(provider.clone()).await.unwrap();
+        engine.register_agent(test_profile()).await.unwrap();
+
+        let result = engine
+            .run(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Hello Astra".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.output, "Astra test response");
+        assert_eq!(result.provider, "mock");
+        assert_eq!(result.model, "mock-model");
+        assert_eq!(result.finish_reason, FinishReason::Stop);
+        assert_eq!(result.usage.unwrap().input_tokens, 12);
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages.len(), 2);
+        assert_eq!(requests[0].messages[0].role, MessageRole::System);
+        assert_eq!(requests[0].messages[1].content, "Hello Astra");
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_agent() {
+        let engine = AgentEngine::new();
+
+        let result = engine
+            .run(AgentRunRequest {
+                agent_id: "missing".into(),
+                input: "Hello".into(),
+            })
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_provider() {
+        let engine = AgentEngine::new();
+        engine.register_agent(test_profile()).await.unwrap();
+
+        let result = engine
+            .run(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "Hello".into(),
+            })
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_agent_registration() {
+        let engine = AgentEngine::new();
+
+        engine.register_agent(test_profile()).await.unwrap();
+        assert!(engine.register_agent(test_profile()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_provider_registration() {
+        let engine = AgentEngine::new();
+        let first = Arc::new(MockProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        let second = Arc::new(MockProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+
+        engine.register_provider(first).await.unwrap();
+        assert!(engine.register_provider(second).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_user_input() {
+        let engine = AgentEngine::new();
+
+        let result = engine
+            .run(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "   ".into(),
+            })
+            .await;
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn profile_validation_rejects_zero_output_tokens() {
+        let mut profile = test_profile();
+        profile.generation.max_output_tokens = 0;
+
+        assert!(profile.validate().is_err());
+    }
+
+    struct DelayedProvider;
+
+    #[async_trait]
+    impl ModelProvider for DelayedProvider {
+        fn provider_id(&self) -> &str {
+            "delayed"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(ModelResponse {
+                content: "late response".into(),
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_agent_execution_timeout() {
+        let engine = AgentEngine::new();
+        engine
+            .register_provider(Arc::new(DelayedProvider))
+            .await
+            .unwrap();
+
+        let mut profile = test_profile();
+        profile.model.provider = "delayed".into();
+        profile.timeout_seconds = 1;
+        engine.register_agent(profile).await.unwrap();
+
+        let error = engine
+            .run(AgentRunRequest {
+                agent_id: "assistant".into(),
+                input: "This should time out".into(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("execution timeout"));
+    }
+}

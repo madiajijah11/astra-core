@@ -1,0 +1,45 @@
+# Milestone 2 — Native Agent Engine
+
+## Milestone 2A: execution contract and first vertical slice
+
+### Scope
+- Agent profile data model and TOML loader.
+- Profile validation.
+- Provider-neutral message, request, response, finish-reason, and usage types.
+- Async ModelProvider trait.
+- In-memory provider and agent registries.
+- Single-cycle agent execution.
+- Execution timeout.
+- Unit tests using a mock provider.
+- Architecture and security documentation.
+
+### Acceptance criteria
+1. Agent profiles reject blank identifiers, names, system prompts, provider IDs,
+   model IDs, zero timeouts, zero output-token limits, and non-finite temperatures.
+2. Unknown profile TOML keys are rejected.
+3. Duplicate agent IDs and provider IDs are rejected.
+4. Missing agents and missing providers fail before provider invocation.
+5. A registered agent sends system and user messages through the selected provider.
+6. Provider responses are normalized into AgentRunResult.
+7. Execution timeout is enforced.
+8. Registry locks are not held while awaiting provider execution.
+9. No credentials are stored in profiles or request structures.
+10. No arbitrary tool execution is introduced.
+
+### Deferred milestones
+- 2B: provider adapters and streaming.
+- 2C: persistent sessions and conversation state.
+- 2D: bounded tool-call loop and policy integration.
+- 3: multi-agent orchestration, delegation, and parallel execution.
+- 4: native Memory Engine and context retrieval.
+
+## Validation
+
+Run from repository root:
+
+\`\`\`powershell
+.\\scripts\\validate.ps1
+\`\`\`
+
+Milestone 2A is complete only after local compilation, tests, formatting, and Clippy
+pass on Windows and CI passes when GitHub Actions access is restored.

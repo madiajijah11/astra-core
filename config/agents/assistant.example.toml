@@ -1,0 +1,17 @@
+id = "assistant"
+name = "Astra Assistant"
+description = "A general-purpose assistant profile for local development."
+system_prompt = """
+You are an assistant running inside Astra Core.
+Be accurate, concise, and explicit about uncertainty.
+Do not claim to have executed tools unless a tool result confirms it.
+"""
+timeout_seconds = 120
+
+[model]
+provider = "example-provider"
+model = "example-model"
+
+[generation]
+max_output_tokens = 1024
+temperature = 0.2
