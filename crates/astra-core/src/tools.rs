@@ -802,7 +802,6 @@ mod dispatcher_tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::atomic::AtomicUsize;
 
     struct ControlledTool {
         definition: ToolDefinition,
