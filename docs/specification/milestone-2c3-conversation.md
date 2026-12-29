@@ -44,7 +44,7 @@ append a second copy of the user input.
 
 ## Storage contract changes
 
-The `SessionStore` port must add operations to:
+The core defines a `ConversationTurnStore` extension port on top of `SessionStore`:
 
 - Begin a turn and retrieve a turn by ID.
 - List pending turns for recovery.
@@ -107,11 +107,16 @@ after the durable turn contract is stable.
 
 ## Suggested slices
 
-### 2C.3.1 — Turn domain and SessionStore port
+### 2C.3.1 — Turn domain and ConversationTurnStore port
 
-- Turn IDs, statuses, validated input/result types.
-- Storage contract methods and in-memory contract tests.
-- Explicit transition/conflict semantics.
+- Turn IDs, statuses, validated begin/complete/fail request types, and recovery query.
+- A `ConversationTurnStore: SessionStore` extension contract, keeping existing
+  session-only adapters source-compatible until they implement durable turns.
+- In-memory contract tests for atomic lifecycle semantics, idempotency, terminal
+  transitions, ownership checks, pending uniqueness, and recovery pagination.
+
+The SQLite adapter intentionally does not implement this extension in 2C.3.1;
+its version-2 schema and transactional methods are 2C.3.2.
 
 ### 2C.3.2 — SQLite schema v2
 

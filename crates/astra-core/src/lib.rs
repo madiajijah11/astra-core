@@ -18,5 +18,6 @@ pub use runtime::{AstraRuntime, RuntimeState};
 pub use sessions::{
     AssistantExecutionMetadata, ConversationMessage, ConversationRole, MessageId, MessageListQuery,
     NewConversationMessage, NewSession, Session, SessionId, SessionListQuery, SessionStatus,
-    SessionStore, MAX_PAGE_SIZE,
+    SessionStore, MAX_PAGE_SIZE, BeginTurnRequest, CompleteTurnRequest, ConversationTurn,
+    ConversationTurnStore, FailTurnRequest, PendingTurnQuery, TurnFailureCode, TurnId, TurnStatus,
 };

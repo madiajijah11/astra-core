@@ -338,6 +338,239 @@ pub trait SessionStore: Send + Sync {
     async fn list_messages(&self, query: MessageListQuery) -> Result<Vec<ConversationMessage>>;
 }
 
+/// Stable identifier for one durable conversation turn.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnId(String);
+
+impl TurnId {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        validate_identifier(&value, "turn_id")?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TurnId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Sanitized, bounded failure category. Never put raw provider errors here.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnFailureCode(String);
+
+impl TurnFailureCode {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 64 {
+            bail!("turn failure code must contain 1 to 64 ASCII characters");
+        }
+        if !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        {
+            bail!("turn failure code may contain only ASCII letters, digits, '.', '_' and '-'");
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Durable lifecycle state of one user-to-assistant interaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStatus {
+    Pending,
+    Completed,
+    Failed,
+}
+
+/// Durable turn record. A pending turn has a user message but no assistant result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTurn {
+    pub id: TurnId,
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub user_message_id: MessageId,
+    pub assistant_message_id: Option<MessageId>,
+    pub status: TurnStatus,
+    /// UTC Unix timestamp in milliseconds.
+    pub created_at_ms: i64,
+    /// UTC Unix timestamp in milliseconds.
+    pub updated_at_ms: i64,
+    pub failure_code: Option<TurnFailureCode>,
+    /// Incremented on each successful state transition.
+    pub version: u64,
+}
+
+impl ConversationTurn {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier(self.id.as_str(), "turn_id")?;
+        validate_identifier(self.session_id.as_str(), "session_id")?;
+        validate_identifier(&self.agent_id, "agent_id")?;
+        validate_identifier(self.user_message_id.as_str(), "user_message_id")?;
+        if let Some(message_id) = &self.assistant_message_id {
+            validate_identifier(message_id.as_str(), "assistant_message_id")?;
+        }
+        if self.created_at_ms < 0 || self.updated_at_ms < self.created_at_ms {
+            bail!("conversation turn timestamps are invalid");
+        }
+        if self.version == 0 {
+            bail!("conversation turn version must be greater than zero");
+        }
+
+        match (self.status, &self.assistant_message_id, &self.failure_code) {
+            (TurnStatus::Pending, None, None)
+            | (TurnStatus::Completed, Some(_), None)
+            | (TurnStatus::Failed, None, Some(_)) => Ok(()),
+            _ => bail!("conversation turn fields do not match its lifecycle status"),
+        }
+    }
+}
+
+/// Atomically create a pending turn and append its user message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeginTurnRequest {
+    pub id: TurnId,
+    pub session_id: SessionId,
+    pub agent_id: AgentId,
+    pub user_message: NewConversationMessage,
+}
+
+impl BeginTurnRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier(self.id.as_str(), "turn_id")?;
+        validate_identifier(self.session_id.as_str(), "session_id")?;
+        validate_identifier(&self.agent_id, "agent_id")?;
+        self.user_message.validate()?;
+
+        if self.user_message.role != ConversationRole::User {
+            bail!("begin turn requires a user message");
+        }
+        if self.user_message.session_id != self.session_id {
+            bail!("user message session_id does not match turn session_id");
+        }
+        if self.user_message.execution.is_some() {
+            bail!("user message must not contain assistant execution metadata");
+        }
+        Ok(())
+    }
+
+    pub fn created_at_ms(&self) -> i64 {
+        self.user_message.created_at_ms
+    }
+}
+
+/// Atomically append an assistant message and complete a pending turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompleteTurnRequest {
+    pub turn_id: TurnId,
+    pub assistant_message: NewConversationMessage,
+    /// UTC Unix timestamp in milliseconds.
+    pub completed_at_ms: i64,
+}
+
+impl CompleteTurnRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier(self.turn_id.as_str(), "turn_id")?;
+        self.assistant_message.validate()?;
+        if self.assistant_message.role != ConversationRole::Assistant {
+            bail!("complete turn requires an assistant message");
+        }
+        if self.completed_at_ms < 0 {
+            bail!("completed_at_ms must not be negative");
+        }
+        Ok(())
+    }
+}
+
+/// Transition a pending turn to failed using a sanitized failure category.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailTurnRequest {
+    pub turn_id: TurnId,
+    /// UTC Unix timestamp in milliseconds.
+    pub failed_at_ms: i64,
+    pub failure_code: TurnFailureCode,
+}
+
+impl FailTurnRequest {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier(self.turn_id.as_str(), "turn_id")?;
+        if self.failed_at_ms < 0 {
+            bail!("failed_at_ms must not be negative");
+        }
+        TurnFailureCode::new(self.failure_code.as_str())?;
+        Ok(())
+    }
+}
+
+/// Cursor-based, bounded query for pending-turn recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTurnQuery {
+    pub after_created_at_ms: Option<i64>,
+    pub after_turn_id: Option<TurnId>,
+    /// Must be between 1 and MAX_PAGE_SIZE.
+    pub limit: u32,
+}
+
+impl Default for PendingTurnQuery {
+    fn default() -> Self {
+        Self {
+            after_created_at_ms: None,
+            after_turn_id: None,
+            limit: 50,
+        }
+    }
+}
+
+impl PendingTurnQuery {
+    pub fn validate(&self) -> Result<()> {
+        validate_page_size(self.limit)?;
+        match (self.after_created_at_ms, &self.after_turn_id) {
+            (None, None) => Ok(()),
+            (Some(timestamp), Some(turn_id)) => {
+                if timestamp < 0 {
+                    bail!("pending turn cursor timestamp must not be negative");
+                }
+                validate_identifier(turn_id.as_str(), "after_turn_id")
+            }
+            _ => bail!("pending turn cursor requires both timestamp and turn_id"),
+        }
+    }
+}
+
+/// Extension port for durable turn lifecycle operations.
+///
+/// Implementations must make begin (user message + pending record) and complete
+/// (assistant message + completed record) atomic. A session may have at most one
+/// pending turn, enforced by storage rather than only an in-process lock.
+#[async_trait]
+pub trait ConversationTurnStore: SessionStore {
+    /// Begin a turn or return the identical existing pending turn for an idempotent retry.
+    async fn begin_turn(&self, request: BeginTurnRequest) -> Result<ConversationTurn>;
+
+    async fn get_turn(&self, turn_id: TurnId) -> Result<Option<ConversationTurn>>;
+
+    /// Return pending turns ordered by (created_at_ms, turn_id), after an exclusive cursor.
+    async fn list_pending_turns(&self, query: PendingTurnQuery) -> Result<Vec<ConversationTurn>>;
+
+    /// Atomically append the assistant message and move pending to completed.
+    async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn>;
+
+    /// Move pending to failed without persisting raw provider or transport errors.
+    async fn fail_turn(&self, request: FailTurnRequest) -> Result<ConversationTurn>;
+}
+
 /// Compare sessions consistently across storage backends.
 pub fn compare_sessions(left: &Session, right: &Session) -> Ordering {
     (left.created_at_ms, left.id.as_str()).cmp(&(right.created_at_ms, right.id.as_str()))
@@ -354,6 +587,7 @@ mod tests {
     struct MemorySessionStore {
         sessions: RwLock<BTreeMap<SessionId, Session>>,
         messages: RwLock<BTreeMap<SessionId, Vec<ConversationMessage>>>,
+        turns: RwLock<BTreeMap<TurnId, ConversationTurn>>,
     }
 
     #[async_trait]
@@ -497,6 +731,269 @@ mod tests {
         }
     }
 
+
+
+    fn same_user_message(saved: &ConversationMessage, input: &NewConversationMessage) -> bool {
+        saved.id == input.id
+            && saved.session_id == input.session_id
+            && saved.role == input.role
+            && saved.content == input.content
+            && saved.created_at_ms == input.created_at_ms
+            && saved.execution == input.execution
+    }
+
+    fn same_assistant_message(saved: &ConversationMessage, input: &NewConversationMessage) -> bool {
+        same_user_message(saved, input)
+    }
+
+    #[async_trait]
+    impl ConversationTurnStore for MemorySessionStore {
+        async fn begin_turn(&self, request: BeginTurnRequest) -> Result<ConversationTurn> {
+            request.validate()?;
+
+            // Lock order is always sessions -> messages -> turns.
+            let mut sessions = self.sessions.write().await;
+            let mut messages = self.messages.write().await;
+            let mut turns = self.turns.write().await;
+
+            if let Some(existing) = turns.get(&request.id) {
+                if existing.status == TurnStatus::Pending
+                    && existing.session_id == request.session_id
+                    && existing.agent_id == request.agent_id
+                    && existing.user_message_id == request.user_message.id
+                {
+                    let saved = messages
+                        .get(&request.session_id)
+                        .and_then(|items| {
+                            items.iter().find(|item| item.id == request.user_message.id)
+                        })
+                        .context("pending turn user message is missing")?;
+                    if same_user_message(saved, &request.user_message) {
+                        return Ok(existing.clone());
+                    }
+                }
+                bail!("turn '{}' already exists with a conflicting request or terminal status", request.id);
+            }
+
+            let session = sessions
+                .get_mut(&request.session_id)
+                .with_context(|| format!("session '{}' does not exist", request.session_id))?;
+            if session.status != SessionStatus::Active {
+                bail!("session '{}' is archived", request.session_id);
+            }
+            if session.agent_id != request.agent_id {
+                bail!("turn agent_id does not match the owning session agent");
+            }
+            if turns.values().any(|turn| {
+                turn.session_id == request.session_id && turn.status == TurnStatus::Pending
+            }) {
+                bail!("session '{}' already has a pending turn", request.session_id);
+            }
+
+            let session_messages = messages
+                .get_mut(&request.session_id)
+                .context("session message index is missing")?;
+            if messages
+                .values()
+                .flatten()
+                .any(|message| message.id == request.user_message.id)
+            {
+                bail!("message '{}' already exists", request.user_message.id);
+            }
+
+            let sequence = session_messages
+                .last()
+                .map_or(Ok(1), |message| {
+                    message.sequence.checked_add(1).context("message sequence overflow")
+                })?;
+            let user_message = ConversationMessage {
+                id: request.user_message.id.clone(),
+                session_id: request.user_message.session_id.clone(),
+                sequence,
+                role: ConversationRole::User,
+                content: request.user_message.content.clone(),
+                created_at_ms: request.user_message.created_at_ms,
+                execution: None,
+            };
+            user_message.validate()?;
+
+            let turn = ConversationTurn {
+                id: request.id.clone(),
+                session_id: request.session_id.clone(),
+                agent_id: request.agent_id.clone(),
+                user_message_id: user_message.id.clone(),
+                assistant_message_id: None,
+                status: TurnStatus::Pending,
+                created_at_ms: request.created_at_ms(),
+                updated_at_ms: request.created_at_ms(),
+                failure_code: None,
+                version: 1,
+            };
+            turn.validate()?;
+
+            session.updated_at_ms = session.updated_at_ms.max(user_message.created_at_ms);
+            session.version = session
+                .version
+                .checked_add(1)
+                .context("session version overflow")?;
+            session_messages.push(user_message);
+            turns.insert(turn.id.clone(), turn.clone());
+            Ok(turn)
+        }
+
+        async fn get_turn(&self, turn_id: TurnId) -> Result<Option<ConversationTurn>> {
+            Ok(self.turns.read().await.get(&turn_id).cloned())
+        }
+
+        async fn list_pending_turns(&self, query: PendingTurnQuery) -> Result<Vec<ConversationTurn>> {
+            query.validate()?;
+            let turns = self.turns.read().await;
+            let mut pending: Vec<_> = turns
+                .values()
+                .filter(|turn| {
+                    if turn.status != TurnStatus::Pending {
+                        return false;
+                    }
+                    match (query.after_created_at_ms, &query.after_turn_id) {
+                        (Some(timestamp), Some(turn_id)) => {
+                            (turn.created_at_ms, turn.id.as_str())
+                                > (timestamp, turn_id.as_str())
+                        }
+                        _ => true,
+                    }
+                })
+                .cloned()
+                .collect();
+            pending.sort_by(|left, right| {
+                (left.created_at_ms, left.id.as_str())
+                    .cmp(&(right.created_at_ms, right.id.as_str()))
+            });
+            Ok(pending.into_iter().take(query.limit as usize).collect())
+        }
+
+        async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn> {
+            request.validate()?;
+
+            // Lock order is always sessions -> messages -> turns.
+            let mut sessions = self.sessions.write().await;
+            let mut messages = self.messages.write().await;
+            let mut turns = self.turns.write().await;
+            let turn = turns
+                .get(&request.turn_id)
+                .with_context(|| format!("turn '{}' does not exist", request.turn_id))?
+                .clone();
+
+            if turn.status == TurnStatus::Completed {
+                if turn.assistant_message_id.as_ref() == Some(&request.assistant_message.id) {
+                    let saved = messages
+                        .get(&turn.session_id)
+                        .and_then(|items| {
+                            items
+                                .iter()
+                                .find(|item| item.id == request.assistant_message.id)
+                        })
+                        .context("completed turn assistant message is missing")?;
+                    if same_assistant_message(saved, &request.assistant_message) {
+                        return Ok(turn);
+                    }
+                }
+                bail!("turn '{}' is already completed with a different result", request.turn_id);
+            }
+            if turn.status != TurnStatus::Pending {
+                bail!("turn '{}' is not pending", request.turn_id);
+            }
+            if request.assistant_message.session_id != turn.session_id {
+                bail!("assistant message session_id does not match turn session_id");
+            }
+            if request.completed_at_ms < turn.created_at_ms {
+                bail!("completed_at_ms must not precede turn creation");
+            }
+
+            let session = sessions
+                .get_mut(&turn.session_id)
+                .with_context(|| format!("session '{}' does not exist", turn.session_id))?;
+            if session.status != SessionStatus::Active {
+                bail!("session '{}' is archived", turn.session_id);
+            }
+            let session_messages = messages
+                .get_mut(&turn.session_id)
+                .context("session message index is missing")?;
+            if messages
+                .values()
+                .flatten()
+                .any(|message| message.id == request.assistant_message.id)
+            {
+                bail!("message '{}' already exists", request.assistant_message.id);
+            }
+
+            let sequence = session_messages
+                .last()
+                .map_or(Ok(1), |message| {
+                    message.sequence.checked_add(1).context("message sequence overflow")
+                })?;
+            let assistant_message = ConversationMessage {
+                id: request.assistant_message.id.clone(),
+                session_id: request.assistant_message.session_id.clone(),
+                sequence,
+                role: ConversationRole::Assistant,
+                content: request.assistant_message.content.clone(),
+                created_at_ms: request.assistant_message.created_at_ms,
+                execution: request.assistant_message.execution.clone(),
+            };
+            assistant_message.validate()?;
+
+            session.updated_at_ms = session.updated_at_ms.max(assistant_message.created_at_ms);
+            session.version = session
+                .version
+                .checked_add(1)
+                .context("session version overflow")?;
+            session_messages.push(assistant_message);
+
+            let mut completed = turn;
+            completed.assistant_message_id = Some(request.assistant_message.id);
+            completed.status = TurnStatus::Completed;
+            completed.updated_at_ms = request.completed_at_ms.max(completed.updated_at_ms);
+            completed.version = completed
+                .version
+                .checked_add(1)
+                .context("turn version overflow")?;
+            completed.validate()?;
+            turns.insert(completed.id.clone(), completed.clone());
+            Ok(completed)
+        }
+
+        async fn fail_turn(&self, request: FailTurnRequest) -> Result<ConversationTurn> {
+            request.validate()?;
+            let mut turns = self.turns.write().await;
+            let turn = turns
+                .get_mut(&request.turn_id)
+                .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
+
+            if turn.status == TurnStatus::Failed
+                && turn.failure_code.as_ref() == Some(&request.failure_code)
+                && turn.updated_at_ms == request.failed_at_ms
+            {
+                return Ok(turn.clone());
+            }
+            if turn.status != TurnStatus::Pending {
+                bail!("turn '{}' is not pending", request.turn_id);
+            }
+            if request.failed_at_ms < turn.created_at_ms {
+                bail!("failed_at_ms must not precede turn creation");
+            }
+
+            turn.status = TurnStatus::Failed;
+            turn.failure_code = Some(request.failure_code);
+            turn.updated_at_ms = request.failed_at_ms;
+            turn.version = turn
+                .version
+                .checked_add(1)
+                .context("turn version overflow")?;
+            turn.validate()?;
+            Ok(turn.clone())
+        }
+    }
+
     fn new_session(id: &str) -> NewSession {
         NewSession {
             id: SessionId::new(id).unwrap(),
@@ -515,6 +1012,291 @@ mod tests {
             created_at_ms: 1_001,
             execution: None,
         }
+    }
+
+
+
+    fn begin_request(turn_id: &str, session_id: &str, message_id: &str, content: &str) -> BeginTurnRequest {
+        BeginTurnRequest {
+            id: TurnId::new(turn_id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            agent_id: "assistant".into(),
+            user_message: user_message(message_id, session_id, content),
+        }
+    }
+
+    fn assistant_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
+        NewConversationMessage {
+            id: MessageId::new(id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            role: ConversationRole::Assistant,
+            content: content.into(),
+            created_at_ms: 1_200,
+            execution: Some(AssistantExecutionMetadata {
+                provider_id: "mock".into(),
+                model_id: "mock-model".into(),
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn validates_turn_ids_failure_codes_and_lifecycle_invariants() {
+        assert!(TurnId::new(" ").is_err());
+        assert!(TurnFailureCode::new("provider error with secret").is_err());
+        assert!(TurnFailureCode::new("x".repeat(65)).is_err());
+        assert!(TurnFailureCode::new("provider_timeout").is_ok());
+
+        let mut pending = ConversationTurn {
+            id: TurnId::new("turn-1").unwrap(),
+            session_id: SessionId::new("session-1").unwrap(),
+            agent_id: "assistant".into(),
+            user_message_id: MessageId::new("user-1").unwrap(),
+            assistant_message_id: None,
+            status: TurnStatus::Pending,
+            created_at_ms: 1_001,
+            updated_at_ms: 1_001,
+            failure_code: None,
+            version: 1,
+        };
+        assert!(pending.validate().is_ok());
+        pending.status = TurnStatus::Completed;
+        assert!(pending.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn begins_turn_and_persists_user_message_together() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let turn = store
+            .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
+            .await
+            .unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: turn.session_id.clone(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(turn.status, TurnStatus::Pending);
+        assert_eq!(turn.version, 1);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, turn.user_message_id);
+        assert_eq!(messages[0].role, ConversationRole::User);
+    }
+
+    #[tokio::test]
+    async fn begin_turn_is_idempotent_without_duplicate_user_message() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        let request = begin_request("turn-1", "session-1", "user-1", "Hello");
+
+        let first = store.begin_turn(request.clone()).await.unwrap();
+        let retry = store.begin_turn(request).await.unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: first.session_id.clone(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(first, retry);
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_second_pending_turn_and_agent_mismatch() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_request("turn-1", "session-1", "user-1", "First"))
+            .await
+            .unwrap();
+
+        assert!(store
+            .begin_turn(begin_request("turn-2", "session-1", "user-2", "Second"))
+            .await
+            .is_err());
+
+        let mut mismatch = begin_request("turn-3", "session-1", "user-3", "Wrong agent");
+        mismatch.agent_id = "another-agent".into();
+        assert!(store.begin_turn(mismatch).await.is_err());
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn completes_turn_and_assistant_message_together() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
+            .await
+            .unwrap();
+
+        let request = CompleteTurnRequest {
+            turn_id: TurnId::new("turn-1").unwrap(),
+            assistant_message: assistant_message("assistant-1", "session-1", "Hello back"),
+            completed_at_ms: 1_300,
+        };
+        let completed = store.complete_turn(request.clone()).await.unwrap();
+        let retry = store.complete_turn(request).await.unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(completed.status, TurnStatus::Completed);
+        assert_eq!(completed.assistant_message_id.as_ref().unwrap().as_str(), "assistant-1");
+        assert_eq!(completed.version, 2);
+        assert_eq!(completed, retry);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, ConversationRole::Assistant);
+    }
+
+    #[tokio::test]
+    async fn failed_turn_is_terminal_and_stores_only_safe_failure_code() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_request("turn-1", "session-1", "user-1", "Hello"))
+            .await
+            .unwrap();
+
+        let failure = FailTurnRequest {
+            turn_id: TurnId::new("turn-1").unwrap(),
+            failed_at_ms: 1_250,
+            failure_code: TurnFailureCode::new("provider_timeout").unwrap(),
+        };
+        let failed = store.fail_turn(failure.clone()).await.unwrap();
+        let retry = store.fail_turn(failure).await.unwrap();
+        assert_eq!(failed.status, TurnStatus::Failed);
+        assert_eq!(failed.failure_code.unwrap().as_str(), "provider_timeout");
+        assert_eq!(failed.version, 2);
+        assert_eq!(failed, retry);
+
+        assert!(store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-1").unwrap(),
+                assistant_message: assistant_message("assistant-1", "session-1", "Late"),
+                completed_at_ms: 1_300,
+            })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_turn_recovery_is_ordered_and_cursor_paginated() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_request("turn-a", "session-1", "user-a", "A"))
+            .await
+            .unwrap();
+
+        // Complete the first turn so a second pending turn can be created in the same session.
+        store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-a").unwrap(),
+                assistant_message: assistant_message("assistant-a", "session-1", "A done"),
+                completed_at_ms: 1_300,
+            })
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_request("turn-b", "session-1", "user-b", "B"))
+            .await
+            .unwrap();
+
+        let page = store
+            .list_pending_turns(PendingTurnQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id.as_str(), "turn-b");
+
+        let cursor = PendingTurnQuery {
+            after_created_at_ms: Some(page[0].created_at_ms),
+            after_turn_id: Some(page[0].id.clone()),
+            limit: 10,
+        };
+        assert!(store.list_pending_turns(cursor).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_begin_turn_allows_only_one_pending_turn() {
+        let store = Arc::new(MemorySessionStore::default());
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let first_store = Arc::clone(&store);
+        let second_store = Arc::clone(&store);
+        let first = tokio::spawn(async move {
+            first_store
+                .begin_turn(begin_request("turn-1", "session-1", "user-1", "First"))
+                .await
+        });
+        let second = tokio::spawn(async move {
+            second_store
+                .begin_turn(begin_request("turn-2", "session-1", "user-2", "Second"))
+                .await
+        });
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_turn_role_and_partial_recovery_cursor() {
+        let store = MemorySessionStore::default();
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let mut request = begin_request("turn-1", "session-1", "message-1", "Hello");
+        request.user_message.role = ConversationRole::Assistant;
+        assert!(request.validate().is_err());
+
+        let partial_cursor = PendingTurnQuery {
+            after_created_at_ms: Some(1_000),
+            after_turn_id: None,
+            limit: 10,
+        };
+        assert!(partial_cursor.validate().is_err());
+
+        assert!(store
+            .list_pending_turns(PendingTurnQuery {
+                after_created_at_ms: None,
+                after_turn_id: None,
+                limit: MAX_PAGE_SIZE + 1,
+            })
+            .await
+            .is_err());
     }
 
     #[test]
