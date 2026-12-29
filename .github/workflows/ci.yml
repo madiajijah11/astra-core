@@ -31,8 +31,8 @@ jobs:
           # requesting an API-created commit SHA as an unadvertised Git ref.
           ref: ${{ github.ref }}
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain matching local validation
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
