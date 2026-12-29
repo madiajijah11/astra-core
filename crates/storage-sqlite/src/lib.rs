@@ -352,14 +352,6 @@ fn role_from_db(role: &str) -> Result<ConversationRole> {
     }
 }
 
-fn turn_status_to_db(status: TurnStatus) -> &'static str {
-    match status {
-        TurnStatus::Pending => "pending",
-        TurnStatus::Completed => "completed",
-        TurnStatus::Failed => "failed",
-    }
-}
-
 fn turn_status_from_db(status: &str) -> Result<TurnStatus> {
     match status {
         "pending" => Ok(TurnStatus::Pending),
@@ -397,6 +389,33 @@ const TURN_COLUMNS: &str = "
     turn_id, session_id, agent_id, user_message_id, assistant_message_id,
     status, created_at_ms, updated_at_ms, failure_code, version
 ";
+
+async fn reserve_session_writer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE sessions SET version = version WHERE id = ?1")
+        .bind(session_id)
+        .execute(&mut **transaction)
+        .await
+        .context("failed to reserve SQLite session writer")?;
+    Ok(())
+}
+
+async fn reserve_turn_writer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    turn_id: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE sessions SET version = version
+         WHERE id = (SELECT session_id FROM conversation_turns WHERE turn_id = ?1)",
+    )
+    .bind(turn_id)
+    .execute(&mut **transaction)
+    .await
+    .context("failed to reserve SQLite turn writer")?;
+    Ok(())
+}
 
 fn same_persisted_message(
     saved: &ConversationMessage,
@@ -578,7 +597,10 @@ impl SessionStore for SqliteSessionStore {
 
         if update.rows_affected() == 0 && session.status == SessionStatus::Active {
             let has_pending_turn: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE session_id = ?1 AND status = 'pending')"
+                "SELECT EXISTS(
+                SELECT 1 FROM conversation_turns
+                WHERE session_id = ?1 AND status = 'pending'
+            )"
             )
             .bind(session_id.as_str())
             .fetch_one(&mut *transaction)
@@ -651,7 +673,10 @@ impl SessionStore for SqliteSessionStore {
                         bail!("session '{}' version cannot be incremented", input.session_id);
                     }
                     let has_pending_turn: bool = sqlx::query_scalar(
-                        "SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE session_id = ?1 AND status = 'pending')"
+                        "SELECT EXISTS(
+                            SELECT 1 FROM conversation_turns
+                            WHERE session_id = ?1 AND status = 'pending'
+                        )"
                     )
                     .bind(input.session_id.as_str())
                     .fetch_one(&mut *transaction)
@@ -665,7 +690,9 @@ impl SessionStore for SqliteSessionStore {
         }
 
         let last_sequence: Option<i64> =
-            sqlx::query_scalar("SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1")
+            sqlx::query_scalar(
+                "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1"
+            )
                 .bind(input.session_id.as_str())
                 .fetch_one(&mut *transaction)
                 .await
@@ -763,6 +790,7 @@ impl ConversationTurnStore for SqliteSessionStore {
     async fn begin_turn(&self, request: BeginTurnRequest) -> Result<ConversationTurn> {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
+        reserve_session_writer(&mut transaction, request.session_id.as_str()).await?;
 
         // An exact retry of the same pending turn is idempotent and does not
         // increment the owning session version or append a duplicate user message.
@@ -975,6 +1003,7 @@ impl ConversationTurnStore for SqliteSessionStore {
     async fn complete_turn(&self, request: CompleteTurnRequest) -> Result<ConversationTurn> {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
+        reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
         let turn_row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -1127,6 +1156,7 @@ impl ConversationTurnStore for SqliteSessionStore {
     async fn fail_turn(&self, request: FailTurnRequest) -> Result<ConversationTurn> {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
+        reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
         let row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -1277,7 +1307,10 @@ mod tests {
         }
     }
 
-    async fn create_v1_database(path: &std::path::Path, conflicting_turn_table: bool) -> SqlitePool {
+    async fn create_v1_database(
+        path: &std::path::Path,
+        conflicting_turn_table: bool,
+    ) -> SqlitePool {
         let connect_options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -1347,7 +1380,10 @@ mod tests {
         sqlx::query(
             "INSERT INTO conversation_messages
              (id, session_id, sequence, role, content, created_at_ms, execution_json)
-             VALUES ('legacy-message', 'legacy-session', 1, 'user', 'kept across migration', 1100, NULL)",
+             VALUES (
+                 'legacy-message', 'legacy-session', 1, 'user',
+                 'kept across migration', 1100, NULL
+             )",
         )
         .execute(&pool)
         .await
@@ -1682,7 +1718,10 @@ mod tests {
             .await
             .unwrap();
         let composite_index_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_id_session')",
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_messages_id_session'
+            )",
         )
         .fetch_one(&inspect_pool)
         .await
