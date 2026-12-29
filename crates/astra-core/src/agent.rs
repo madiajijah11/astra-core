@@ -167,7 +167,7 @@ pub struct ModelResponse {
     pub usage: Option<TokenUsage>,
 }
 
-/** One normalized event emitted during a streaming model generation. */
+/// One normalized event emitted during a streaming model generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelStreamEvent {
     /// A new piece of assistant text.

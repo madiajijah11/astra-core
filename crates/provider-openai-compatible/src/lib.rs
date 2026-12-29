@@ -380,9 +380,6 @@ struct SseDecoder {
 impl SseDecoder {
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>> {
         self.buffer.extend_from_slice(chunk);
-        if self.buffer.len() > MAX_SSE_EVENT_BYTES {
-            bail!("provider SSE line exceeded the maximum event size");
-        }
 
         let mut frames = Vec::new();
         while let Some(newline) = self.buffer.iter().position(|byte| *byte == b'\n') {
