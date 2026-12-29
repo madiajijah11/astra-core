@@ -13,10 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
@@ -804,6 +801,7 @@ fn elapsed_ms(started: Instant) -> u64 {
 mod dispatcher_tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::atomic::AtomicUsize;
 
     struct ControlledTool {
