@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     env, fs,
+    net::IpAddr,
     path::Path,
     time::Duration,
 };
@@ -261,8 +262,19 @@ fn endpoint_from_base_url(base_url: &str) -> Result<Url> {
     if url.query().is_some() || url.fragment().is_some() {
         bail!("provider base_url must not contain a query string or fragment");
     }
-    if url.host_str().is_none() {
-        bail!("provider base_url must include a host");
+    let host = url
+        .host_str()
+        .context("provider base_url must include a host")?;
+    if url.scheme() == "http" {
+        let is_loopback = host.eq_ignore_ascii_case("localhost")
+            || host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback());
+        if !is_loopback {
+            bail!(
+                "plain HTTP is only allowed for localhost or loopback provider URLs; use HTTPS remotely"
+            );
+        }
     }
 
     let path = url.path().trim_end_matches('/');
@@ -490,6 +502,12 @@ mod tests {
 
         provider_config = config("https://user:password@example.com/v1".into());
         assert!(provider_config.validate().is_err());
+
+        provider_config = config("http://example.com/v1".into());
+        assert!(provider_config.validate().is_err());
+
+        provider_config = config("http://127.0.0.1:8080/v1".into());
+        assert!(provider_config.validate().is_ok());
 
         provider_config = config("https://example.com/v1".into());
         provider_config.request_timeout_seconds = 0;
