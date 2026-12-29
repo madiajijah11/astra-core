@@ -1162,11 +1162,8 @@ mod dispatcher_tests {
         let engine = Arc::new(ToolEngine::new(registry, Arc::new(policy), audit.clone()));
 
         let task_engine = Arc::clone(&engine);
-        let task = tokio::spawn(async move {
-            task_engine
-                .execute(request("slow", "call-cancel"))
-                .await
-        });
+        let task =
+            tokio::spawn(async move { task_engine.execute(request("slow", "call-cancel")).await });
 
         tokio::time::timeout(Duration::from_secs(1), async {
             while calls.load(Ordering::SeqCst) == 0 {
@@ -1177,7 +1174,10 @@ mod dispatcher_tests {
         .expect("handler should start before cancellation");
 
         task.abort();
-        assert!(task.await.expect_err("task should be cancelled").is_cancelled());
+        assert!(task
+            .await
+            .expect_err("task should be cancelled")
+            .is_cancelled());
 
         let events = audit.events().await;
         assert_eq!(events.len(), 1);
