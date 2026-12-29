@@ -125,6 +125,30 @@ turn exclusivity, recovery pagination, and concurrent begin attempts.
 This closes the 2C.3.1 domain and storage-port slice. Durable SQLite turn
 operations and schema-v2 migration are the next slice.
 
+## 2C.3.2 implementation status
+
+Committed to `astra-storage-sqlite`:
+
+- Schema version 2 with an in-place, transactional migration from existing v1 databases.
+- Composite foreign keys bind both user and assistant message references to the
+  same session as the turn.
+- CHECK constraints enforce the pending/completed/failed data shape.
+- A partial unique index enforces at most one pending turn per session.
+- `ConversationTurnStore` implementation for begin, get, list pending, complete,
+  and fail operations.
+- Begin persists the user message and pending turn atomically.
+- Complete persists the assistant message and completed state atomically.
+- Fail records only a validated failure code; raw provider errors are not persisted.
+- Writer reservations serialize transitions before state reads across SQLite
+  pool connections.
+- Generic append and session archive operations reject sessions with pending turns.
+- Tests cover v1 data preservation, migration rollback, reopen/recovery, idempotency,
+  terminal transitions, unique-index enforcement, multi-connection begin, and
+  assistant-insert rollback.
+
+The SQLite adapter now implements `ConversationTurnStore`. Windows formatting,
+workspace tests, and Clippy validation for this slice are pending.
+
 ## 2C.3.1 implementation status
 
 Committed to `astra-core`:
@@ -153,15 +177,22 @@ Windows validation passed; see the 2C.3.1 validation record above.
 - In-memory contract tests for atomic lifecycle semantics, idempotency, terminal
   transitions, ownership checks, pending uniqueness, and recovery pagination.
 
-The SQLite adapter intentionally does not implement this extension in 2C.3.1;
-its version-2 schema and transactional methods are 2C.3.2.
+The SQLite adapter does not implement this extension in 2C.3.1; its version-2
+schema and transactional methods are implemented in the 2C.3.2 slice above.
 
 ### 2C.3.2 — SQLite schema v2
 
-- Versioned in-place migration from v1 to v2.
-- Pending-turn uniqueness constraint and foreign keys.
-- Atomic begin, complete, fail, and pending-turn listing operations.
-- Migration, rollback, recovery, and multi-connection concurrency tests.
+- Versioned in-place migration from v1 to v2 in one SQLite transaction.
+- `conversation_turns` table with session/message composite foreign keys,
+  lifecycle CHECK constraints, and a partial unique index for one pending turn
+  per session.
+- Atomic begin, complete, fail, get, and pending-turn listing operations.
+- SQLite writer reservation before turn-state reads to serialize concurrent
+  transitions across pooled connections.
+- Migration-preservation, migration-rollback, restart/reopen, idempotency,
+  atomicity, recovery-pagination, unique-index, and multi-connection tests.
+
+Implementation is committed; Windows local validation is pending.
 
 ### 2C.3.3 — Non-streaming ConversationService
 
