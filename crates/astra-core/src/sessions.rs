@@ -1113,7 +1113,9 @@ mod tests {
         assert!(pending.validate().is_err());
 
         let invalid_failure_code: TurnFailureCode =
-            serde_json::from_str(r#""provider error with secret""#).unwrap();
+            toml::Value::String("provider error with secret".into())
+                .try_into()
+                .unwrap();
         let mut failed = ConversationTurn {
             status: TurnStatus::Failed,
             failure_code: Some(invalid_failure_code),
