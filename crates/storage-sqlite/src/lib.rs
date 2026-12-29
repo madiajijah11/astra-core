@@ -472,7 +472,7 @@ impl SessionStore for SqliteSessionStore {
                     if status == "archived" {
                         bail!("session '{}' is archived", input.session_id);
                     }
-                    if version >= MAX_SQLITE_INTEGER {
+                    if version == MAX_SQLITE_INTEGER {
                         bail!("session '{}' version cannot be incremented", input.session_id);
                     }
                     bail!("session '{}' is not writable", input.session_id);
