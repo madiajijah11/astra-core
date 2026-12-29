@@ -5,6 +5,7 @@ use tokio::sync::broadcast;
 pub enum CoreEvent {
     RuntimeStarted,
     RuntimeStopping,
+    RuntimeStopped,
     TaskAccepted { task_id: String },
     TaskCompleted { task_id: String },
 }
@@ -20,9 +21,10 @@ impl EventBus {
         Self { tx }
     }
 
-    pub fn publish(&self, event: CoreEvent) {
-        // No subscribers is a normal condition during early startup.
-        let _ = self.tx.send(event);
+    /// Publish an event and return the number of active receivers.
+    /// Publishing with no subscribers is valid and returns zero.
+    pub fn publish(&self, event: CoreEvent) -> usize {
+        self.tx.send(event).unwrap_or_default()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
@@ -37,8 +39,16 @@ mod tests {
     #[tokio::test]
     async fn subscribers_receive_published_events() {
         let bus = EventBus::new(8);
-        let mut rx = bus.subscribe();
-        bus.publish(CoreEvent::RuntimeStarted);
-        assert_eq!(rx.recv().await.unwrap(), CoreEvent::RuntimeStarted);
+        let mut receiver = bus.subscribe();
+
+        assert_eq!(bus.publish(CoreEvent::RuntimeStarted), 1);
+        assert_eq!(receiver.recv().await.unwrap(), CoreEvent::RuntimeStarted);
+    }
+
+    #[test]
+    fn publishing_without_subscribers_is_not_an_error() {
+        let bus = EventBus::new(8);
+
+        assert_eq!(bus.publish(CoreEvent::RuntimeStarted), 0);
     }
 }

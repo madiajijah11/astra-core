@@ -6,4 +6,4 @@ pub mod runtime;
 
 pub use config::{AstraConfig, ApiConfig, ObservabilityConfig, RuntimeConfig};
 pub use events::{CoreEvent, EventBus};
-pub use runtime::AstraRuntime;
+pub use runtime::{AstraRuntime, RuntimeState};

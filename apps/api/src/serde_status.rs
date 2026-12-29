@@ -1,7 +1,8 @@
 use serde::Serialize;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct HealthResponse {
     pub status: &'static str,
-    pub service: &'static str,
+    pub service: String,
+    pub runtime_state: String,
 }
