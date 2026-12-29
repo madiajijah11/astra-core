@@ -485,15 +485,15 @@ mod tests {
 
     #[test]
     fn rejects_invalid_provider_configuration() {
-        let mut config = config("ftp://example.com/v1".into());
-        assert!(config.validate().is_err());
+        let mut provider_config = config("ftp://example.com/v1".into());
+        assert!(provider_config.validate().is_err());
 
-        config = config("https://user:password@example.com/v1".into());
-        assert!(config.validate().is_err());
+        provider_config = config("https://user:password@example.com/v1".into());
+        assert!(provider_config.validate().is_err());
 
-        config = config("https://example.com/v1".into());
-        config.request_timeout_seconds = 0;
-        assert!(config.validate().is_err());
+        provider_config = config("https://example.com/v1".into());
+        provider_config.request_timeout_seconds = 0;
+        assert!(provider_config.validate().is_err());
     }
 
     #[test]
