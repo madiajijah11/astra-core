@@ -327,9 +327,11 @@ Validated on Linux using Rust 1.100.1:
   - provider adapter: 7
   - SQLite adapter: 20
 - Clippy with warnings denied: passed.
-- Workflow run #81: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52545957073)
-  validated the previous dispatcher suite before the caller-cancellation test.
-- A fresh CI run including the caller-cancellation test is required before
-  this 99-test record can be treated as verified.
+- Caller-cancellation coverage verifies that cancelling after handler start
+  drops the handler future and leaves a `Started` audit event without a false
+  terminal success.
+- Workflow run #86: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52546423455)
+  passed formatting, all **99 workspace tests**, and Clippy with warnings
+  denied using Rust 1.100.1.
 
 Windows local validation is pending for 2C.4.1 and 2C.4.2.
