@@ -1212,7 +1212,10 @@ mod dispatcher_tests {
         });
         let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
 
-        let error = engine.execute(request("write", "call-audit-complete")).await.unwrap_err();
+        let error = engine
+            .execute(request("write", "call-audit-complete"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::AuditUnavailable);
         assert!(error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
