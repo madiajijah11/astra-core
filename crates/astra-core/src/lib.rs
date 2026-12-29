@@ -14,7 +14,8 @@ pub use agent::{
 };
 pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
 pub use conversation::{
-    ConversationRequest, ConversationResponse, ConversationService, ConversationServiceConfig,
+    ConversationEventStream, ConversationRequest, ConversationResponse, ConversationService,
+    ConversationServiceConfig, ConversationStreamEvent,
 };
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};

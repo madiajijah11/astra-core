@@ -334,6 +334,13 @@ impl AgentEngine {
         Ok((profile, provider))
     }
 
+    /// Return the provider-neutral model route for a registered, ready agent.
+    pub async fn agent_model_route(&self, agent_id: &str) -> Result<ModelRoute> {
+        self.resolve_agent(agent_id)
+            .await
+            .map(|(profile, _)| profile.model.clone())
+    }
+
     /// Verify that both the agent profile and its configured provider are registered.
     pub async fn ensure_agent_ready(&self, agent_id: &str) -> Result<()> {
         self.resolve_agent(agent_id).await.map(|_| ())
@@ -418,9 +425,23 @@ impl AgentEngine {
     /// The profile timeout covers both connection setup and consumption of the
     /// complete stream. Dropping the returned stream cancels the provider stream.
     pub async fn run_stream(&self, request: AgentRunRequest) -> Result<ModelEventStream> {
-        if request.input.trim().is_empty() {
-            bail!("agent input must not be empty");
-        }
+        self.run_stream_with_history(AgentRunHistoryRequest {
+            agent_id: request.agent_id,
+            history: Vec::new(),
+            input: request.input,
+        })
+        .await
+    }
+
+    /// Start a streaming execution with completed conversation history.
+    ///
+    /// The registered system prompt is first, followed by historical user/assistant
+    /// pairs and the current user input exactly once.
+    pub async fn run_stream_with_history(
+        &self,
+        request: AgentRunHistoryRequest,
+    ) -> Result<ModelEventStream> {
+        request.validate()?;
 
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
         let timeout_seconds = profile.timeout_seconds;
@@ -429,7 +450,15 @@ impl AgentEngine {
             profile.id, timeout_seconds
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-        let model_request = Self::build_model_request(&profile, request.input);
+        let mut model_request = Self::build_model_request(&profile, request.input);
+        if !request.history.is_empty() {
+            let current_input = model_request
+                .messages
+                .pop()
+                .context("agent request is missing its current user message")?;
+            model_request.messages.extend(request.history);
+            model_request.messages.push(current_input);
+        }
 
         let provider_stream = tokio::time::timeout_at(deadline, provider.stream(model_request))
             .await

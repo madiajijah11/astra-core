@@ -601,12 +601,16 @@ mod tests {
     use crate::{
         agent::{
             AgentEngine, AgentProfile, GenerationConfig, ModelProvider, ModelRequest,
-            ModelResponse, ModelRoute,
+            ModelResponse, ModelRoute, ModelStreamEvent,
         },
-        conversation::{ConversationRequest, ConversationService, ConversationServiceConfig},
+        conversation::{
+            ConversationRequest, ConversationService, ConversationServiceConfig,
+            ConversationStreamEvent,
+        },
     };
     use anyhow::Context;
     use async_trait::async_trait;
+    use futures_util::StreamExt;
     use std::{collections::BTreeMap, sync::Arc};
     use tokio::sync::{Mutex as AsyncMutex, RwLock};
 
@@ -1698,9 +1702,19 @@ mod tests {
             (1..=32).collect::<Vec<_>>()
         );
     }
+    #[derive(Debug, Clone, Copy, Default)]
+    enum ConversationMockStreamBehavior {
+        #[default]
+        Normal,
+        FailToStart,
+        StallAfterDelta,
+        EndWithoutCompletion,
+    }
+
     struct ConversationMockProvider {
         requests: AsyncMutex<Vec<crate::agent::ModelRequest>>,
         should_fail: bool,
+        stream_behavior: AsyncMutex<ConversationMockStreamBehavior>,
     }
 
     #[async_trait]
@@ -1723,9 +1737,45 @@ mod tests {
                 }),
             })
         }
+
+        async fn stream(
+            &self,
+            request: ModelRequest,
+        ) -> Result<crate::agent::ModelEventStream> {
+            self.requests.lock().await.push(request);
+            match *self.stream_behavior.lock().await {
+                ConversationMockStreamBehavior::Normal => Ok(Box::pin(
+                    futures_util::stream::iter(vec![
+                        Ok(ModelStreamEvent::TextDelta("Generated ".into())),
+                        Ok(ModelStreamEvent::TextDelta("streamed answer".into())),
+                        Ok(ModelStreamEvent::Completed {
+                            finish_reason: FinishReason::Stop,
+                            usage: Some(TokenUsage {
+                                input_tokens: 12,
+                                output_tokens: 5,
+                            }),
+                        }),
+                    ]),
+                )),
+                ConversationMockStreamBehavior::FailToStart => {
+                    bail!("mock stream failed with a private diagnostic")
+                }
+                ConversationMockStreamBehavior::StallAfterDelta => Ok(Box::pin(
+                    async_stream::stream! {
+                        yield Ok(ModelStreamEvent::TextDelta("partial".into()));
+                        std::future::pending::<()>().await;
+                    },
+                )),
+                ConversationMockStreamBehavior::EndWithoutCompletion => Ok(Box::pin(
+                    futures_util::stream::iter(vec![Ok(ModelStreamEvent::TextDelta(
+                        "partial".into(),
+                    ))]),
+                )),
+            }
+        }
     }
 
-    fn conversation_agent_profile() -> AgentProfile {
+    fn conversation_agent_profile(timeout_seconds: u64) -> AgentProfile {
         AgentProfile {
             id: "assistant".into(),
             name: "Conversation assistant".into(),
@@ -1739,7 +1789,7 @@ mod tests {
                 temperature: Some(0.1),
                 max_output_tokens: 128,
             },
-            timeout_seconds: 5,
+            timeout_seconds,
         }
     }
 
@@ -1748,14 +1798,24 @@ mod tests {
         should_fail: bool,
         history_turn_limit: u32,
     ) -> (ConversationService, Arc<ConversationMockProvider>) {
+        conversation_service_with_timeout(store, should_fail, history_turn_limit, 5).await
+    }
+
+    async fn conversation_service_with_timeout(
+        store: Arc<MemorySessionStore>,
+        should_fail: bool,
+        history_turn_limit: u32,
+        timeout_seconds: u64,
+    ) -> (ConversationService, Arc<ConversationMockProvider>) {
         let engine = Arc::new(AgentEngine::new());
         let provider = Arc::new(ConversationMockProvider {
             requests: AsyncMutex::new(Vec::new()),
             should_fail,
+            stream_behavior: AsyncMutex::new(ConversationMockStreamBehavior::Normal),
         });
         engine.register_provider(provider.clone()).await.unwrap();
         engine
-            .register_agent(conversation_agent_profile())
+            .register_agent(conversation_agent_profile(timeout_seconds))
             .await
             .unwrap();
         let store_port: Arc<dyn ConversationTurnStore> = store;
@@ -1964,4 +2024,310 @@ mod tests {
         assert_eq!(messages[1].id.as_str(), "assistant-resume");
         assert_eq!(provider.requests.lock().await.len(), 1);
     }
+    #[tokio::test]
+    async fn conversation_stream_persists_only_after_terminal_completion() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_request(
+                "turn-stream-history",
+                "session-1",
+                "user-stream-history",
+                "Earlier streaming context",
+            ))
+            .await
+            .unwrap();
+        store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-stream-history").unwrap(),
+                assistant_message: assistant_message(
+                    "assistant-stream-history",
+                    "session-1",
+                    "Earlier streaming answer",
+                ),
+                completed_at_ms: 1_300,
+            })
+            .await
+            .unwrap();
+
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        let request = conversation_request(
+            "turn-stream-success",
+            "user-stream-success",
+            "assistant-stream-success",
+            "Stream this answer",
+        );
+
+        let mut stream = service.run_stream(request).await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "Generated "
+        ));
+
+        let pending = store
+            .get_turn(TurnId::new("turn-stream-success").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, TurnStatus::Pending);
+        let before_completion = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(before_completion.len(), 3);
+        assert_eq!(before_completion[0].role, ConversationRole::User);
+        assert_eq!(before_completion[1].role, ConversationRole::Assistant);
+        assert_eq!(before_completion[2].role, ConversationRole::User);
+
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "streamed answer"
+        ));
+        let response = match stream.next().await.unwrap().unwrap() {
+            ConversationStreamEvent::Completed(response) => response,
+            ConversationStreamEvent::TextDelta(_) => panic!("expected terminal completion"),
+        };
+
+        assert_eq!(response.turn.status, TurnStatus::Completed);
+        assert_eq!(response.execution.output, "Generated streamed answer");
+        assert_eq!(response.execution.finish_reason, FinishReason::Stop);
+        assert_eq!(response.execution.usage.unwrap().output_tokens, 5);
+        assert!(stream.next().await.is_none());
+
+        let persisted = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(persisted.len(), 4);
+        assert_eq!(persisted[1].content, "Earlier streaming answer");
+        assert_eq!(persisted[3].content, "Generated streamed answer");
+        assert_eq!(persisted[3].role, ConversationRole::Assistant);
+        assert_eq!(
+            persisted[3]
+                .execution
+                .as_ref()
+                .unwrap()
+                .provider_id,
+            "conversation-mock"
+        );
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests[0].messages.len(), 4);
+        assert_eq!(requests[0].messages[0].role, crate::agent::MessageRole::System);
+        assert_eq!(requests[0].messages[1].content, "Earlier streaming context");
+        assert_eq!(requests[0].messages[2].content, "Earlier streaming answer");
+        assert_eq!(requests[0].messages[3].content, "Stream this answer");
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_leaves_pending_turn_and_resume_does_not_duplicate_user_message() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        *provider.stream_behavior.lock().await =
+            ConversationMockStreamBehavior::StallAfterDelta;
+        let request = conversation_request(
+            "turn-stream-resume",
+            "user-stream-resume",
+            "assistant-stream-resume",
+            "Resume interrupted stream",
+        );
+
+        let mut interrupted = service.run_stream(request.clone()).await.unwrap();
+        assert!(matches!(
+            interrupted.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "partial"
+        ));
+        drop(interrupted);
+
+        let pending = store
+            .get_turn(TurnId::new("turn-stream-resume").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.status, TurnStatus::Pending);
+        let after_drop = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(after_drop.len(), 1);
+        assert_eq!(after_drop[0].content, "Resume interrupted stream");
+
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::Normal;
+        let mut resumed = service.run_stream(request).await.unwrap();
+        let mut completed = false;
+        while let Some(event) = resumed.next().await {
+            if let ConversationStreamEvent::Completed(response) = event.unwrap() {
+                assert_eq!(response.turn.status, TurnStatus::Completed);
+                assert_eq!(response.execution.output, "Generated streamed answer");
+                completed = true;
+            }
+        }
+        assert!(completed);
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id.as_str(), "user-stream-resume");
+        assert_eq!(messages[1].id.as_str(), "assistant-stream-resume");
+        assert_eq!(provider.requests.lock().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_timeout_marks_turn_failed_without_persisting_partial_output() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider) =
+            conversation_service_with_timeout(Arc::clone(&store), false, 10, 1).await;
+        *provider.stream_behavior.lock().await =
+            ConversationMockStreamBehavior::StallAfterDelta;
+        let request = conversation_request(
+            "turn-stream-timeout",
+            "user-stream-timeout",
+            "assistant-stream-timeout",
+            "Timeout this stream",
+        );
+
+        let mut stream = service.run_stream(request).await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "partial"
+        ));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("execution timeout"));
+
+        let turn = store
+            .get_turn(TurnId::new("turn-stream-timeout").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(
+            turn.failure_code.as_ref().unwrap().as_str(),
+            "stream_execution_failed"
+        );
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, ConversationRole::User);
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_marks_turn_failed_without_persisting_partial_output() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        *provider.stream_behavior.lock().await =
+            ConversationMockStreamBehavior::EndWithoutCompletion;
+        let request = conversation_request(
+            "turn-stream-incomplete",
+            "user-stream-incomplete",
+            "assistant-stream-incomplete",
+            "Incomplete stream",
+        );
+
+        let mut stream = service.run_stream(request).await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "partial"
+        ));
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(format!("{error:#}").contains("without a terminal completion event"));
+
+        let turn = store
+            .get_turn(TurnId::new("turn-stream-incomplete").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(
+            turn.failure_code.as_ref().unwrap().as_str(),
+            "stream_incomplete"
+        );
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].role, ConversationRole::User);
+    }
+
+    #[tokio::test]
+    async fn stream_startup_error_marks_turn_failed_without_saving_assistant_message() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::FailToStart;
+        let request = conversation_request(
+            "turn-stream-startup",
+            "user-stream-startup",
+            "assistant-stream-startup",
+            "Fail while opening stream",
+        );
+
+        assert!(service.run_stream(request).await.is_err());
+        let turn = store
+            .get_turn(TurnId::new("turn-stream-startup").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(
+            turn.failure_code.as_ref().unwrap().as_str(),
+            "stream_execution_failed"
+        );
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(provider.requests.lock().await.len(), 1);
+    }
+
 }

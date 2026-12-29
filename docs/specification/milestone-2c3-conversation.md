@@ -90,13 +90,24 @@ excluded. The current pending user input is included exactly once.
 Streaming text deltas are transient events. They are not durable assistant messages.
 The conversation service emits deltas to its caller but calls `complete_turn` only
 after it receives the provider's terminal `Completed` event. A transport error,
-timeout, cancellation, or dropped consumer leaves the turn pending or marks it
-failed according to the explicit cancellation policy; it never stores partial
-assistant text as a completed answer.
+timeout, cancellation, or dropped consumer never stores partial assistant text as
+a completed answer.
 
-The first implementation should ship non-streaming execution and its full recovery
-tests before streaming is connected. Streaming integration is a separate sub-slice
-after the durable turn contract is stable.
+The 2C.3.4 cancellation policy is explicit:
+
+- Dropping the returned stream cancels the provider stream and leaves the durable
+  turn pending. The same request and stable IDs may be submitted again to resume.
+- Provider startup errors, stream errors, and execution timeouts mark the turn failed
+  with the safe code `stream_execution_failed`.
+- A provider stream that ends without a terminal completion event is failed with
+  `stream_incomplete`; an empty terminal response uses `empty_model_response`.
+- A failure to persist the final assistant message leaves the storage transaction
+  rolled back and the turn pending for recovery.
+- Only the terminal Completed event is emitted after the assistant message and
+  completed turn have committed. Partial text exists only in stream memory.
+
+The service holds its process-local per-session execution guard for the lifetime of
+the returned stream. Durable storage still enforces one pending turn across processes.
 
 ## Concurrency and idempotency
 
@@ -205,6 +216,30 @@ Validated on Linux by GitHub Actions using Rust 1.100.1:
 
 Windows local validation remains pending.
 
+## 2C.3.4 implementation status
+
+Implemented in `astra-core`:
+
+- `AgentEngine::run_stream_with_history` applies the same system prompt and
+  bounded user/assistant history contract as non-streaming execution.
+- `ConversationService::run_stream` returns an owned provider-neutral event stream.
+- Text deltas are forwarded immediately but kept transient; the service accumulates
+  them only in memory until terminal provider completion.
+- The assistant message, normalized execution metadata, and completed turn are
+  persisted atomically only after the provider emits its terminal completion event.
+- Provider startup errors, stream errors, and timeouts fail the turn using the safe
+  `stream_execution_failed` category; missing terminal completion uses
+  `stream_incomplete`; empty output uses `empty_model_response`.
+- Dropping/cancelling the returned stream drops provider transport state, releases
+  the process-local session guard, and leaves the durable turn pending.
+- The same stable request identifiers resume an interrupted stream without a second
+  user message. No partial assistant output is persisted.
+- Tests cover terminal-only persistence, drop and resume, timeout, premature EOF,
+  and provider stream startup failure.
+
+Windows formatting, workspace tests, and Clippy validation for 2C.3.4 are pending.
+The expected workspace count is 76 tests (1 API, 48 astra-core, 7 provider, 20 SQLite).
+
 ## 2C.3.1 implementation status
 
 Committed to `astra-core`:
@@ -262,9 +297,8 @@ Windows local validation remains pending.
 
 ### 2C.3.4 — Streaming ConversationService
 
-- Forward text deltas without persisting partial output.
-- Complete only after terminal provider completion event.
-- Cancellation, timeout, and interrupted-stream recovery tests.
+Implemented; Windows validation is pending. The cancellation policy and five
+streaming lifecycle tests are recorded in the implementation status above.
 
 ## Acceptance criteria
 

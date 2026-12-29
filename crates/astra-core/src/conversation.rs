@@ -6,15 +6,18 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AssistantExecutionMetadata,
     BeginTurnRequest, CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
-    ConversationTurnStore, FailTurnRequest, MessageId, MessageRole, ModelMessage,
+    ConversationTurnStore, FailTurnRequest, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
     NewConversationMessage, SessionId, SessionStatus, TurnFailureCode, TurnId, TurnStatus,
     MAX_PAGE_SIZE,
 };
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use futures_core::Stream;
+use futures_util::StreamExt;
 use std::{
     collections::HashSet,
+    pin::Pin,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// Settings for bounded conversation context assembly.
@@ -77,6 +80,20 @@ pub struct ConversationResponse {
     pub turn: ConversationTurn,
     pub execution: AgentRunResult,
 }
+
+/// Event emitted by a durable streaming conversation execution.
+///
+/// Text deltas are transient. Only Completed represents a response whose
+/// assistant message and completed turn have been committed to storage.
+#[derive(Debug, Clone)]
+pub enum ConversationStreamEvent {
+    TextDelta(String),
+    Completed(ConversationResponse),
+}
+
+/// Owned stream returned by ConversationService::run_stream.
+pub type ConversationEventStream =
+    Pin<Box<dyn Stream<Item = Result<ConversationStreamEvent>> + Send + 'static>>;
 
 /// Core-owned conversation coordinator.
 ///
@@ -259,6 +276,240 @@ impl ConversationService {
         })
     }
 
+    /// Stream a durable conversation turn.
+    ///
+    /// Text deltas are forwarded immediately but remain transient. The assistant
+    /// message is committed only after the provider emits its terminal Completed
+    /// event. Dropping this stream cancels the provider stream and deliberately
+    /// leaves the turn pending so the same request can resume it later.
+    ///
+    /// Provider errors and timeouts mark the turn failed using a safe failure code.
+    /// A stream that ends without a terminal completion event is also failed.
+    pub async fn run_stream(
+        &self,
+        request: ConversationRequest,
+    ) -> Result<ConversationEventStream> {
+        request.validate()?;
+        let active_session = self.reserve_session(&request.session_id)?;
+
+        let session = self
+            .store
+            .get_session(request.session_id.clone())
+            .await?
+            .with_context(|| format!("session '{}' does not exist", request.session_id))?;
+        session.validate()?;
+        if session.status != SessionStatus::Active {
+            bail!("session '{}' is archived", session.id);
+        }
+
+        // Resolving the route also verifies the registered provider before creating
+        // the durable pending turn.
+        let route = self.engine.agent_model_route(&session.agent_id).await?;
+
+        if let Some(existing) = self.store.get_turn(request.turn_id.clone()).await? {
+            if existing.status != TurnStatus::Pending {
+                bail!(
+                    "turn '{}' is terminal ({:?}) and cannot be streamed again",
+                    existing.id,
+                    existing.status
+                );
+            }
+            if existing.session_id != session.id || existing.agent_id != session.agent_id {
+                bail!("pending turn ownership does not match the session");
+            }
+        }
+
+        let turn = self
+            .store
+            .begin_turn(BeginTurnRequest {
+                id: request.turn_id.clone(),
+                session_id: session.id.clone(),
+                agent_id: session.agent_id.clone(),
+                user_message: NewConversationMessage {
+                    id: request.user_message_id.clone(),
+                    session_id: session.id.clone(),
+                    role: ConversationRole::User,
+                    content: request.input.clone(),
+                    created_at_ms: request.created_at_ms,
+                    execution: None,
+                },
+            })
+            .await
+            .context("failed to begin or resume durable streaming conversation turn")?;
+
+        let completed_messages = self
+            .store
+            .list_completed_turn_messages(
+                session.id.clone(),
+                self.config.history_turn_limit,
+            )
+            .await
+            .context("failed to load completed conversation history")?;
+        let history = history_to_model_messages(completed_messages)?;
+
+        let started = Instant::now();
+        let provider_events = match self
+            .engine
+            .run_stream_with_history(AgentRunHistoryRequest {
+                agent_id: session.agent_id.clone(),
+                history,
+                input: request.input,
+            })
+            .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                self.fail_pending_turn(&turn, "stream_execution_failed")
+                    .await
+                    .context("stream startup failed and its turn could not be marked failed")?;
+                return Err(error).context("conversation stream startup failed");
+            }
+        };
+
+        let store = Arc::clone(&self.store);
+        let turn_for_stream = turn.clone();
+        let session_id = session.id;
+        let agent_id = session.agent_id;
+        let assistant_message_id = request.assistant_message_id;
+        let provider_id = route.provider;
+        let model_id = route.model;
+
+        let stream = async_stream::stream! {
+            // Keep the per-service session guard for the full lifetime of the stream.
+            // Dropping the stream releases the guard and leaves the turn pending.
+            let _active_session = active_session;
+            let mut provider_events = provider_events;
+            let mut output = String::new();
+
+            while let Some(event) = provider_events.next().await {
+                match event {
+                    Ok(ModelStreamEvent::TextDelta(delta)) => {
+                        if !delta.is_empty() {
+                            output.push_str(&delta);
+                            yield Ok(ConversationStreamEvent::TextDelta(delta));
+                        }
+                    }
+                    Ok(ModelStreamEvent::Completed {
+                        finish_reason,
+                        usage,
+                    }) => {
+                        if output.trim().is_empty() {
+                            let error = anyhow!("agent returned an empty streamed response");
+                            match fail_pending_turn_in_store(
+                                store.as_ref(),
+                                &turn_for_stream,
+                                "empty_model_response",
+                            )
+                            .await
+                            {
+                                Ok(()) => yield Err(error),
+                                Err(storage_error) => yield Err(storage_error.context(
+                                    "empty model response and its turn could not be marked failed",
+                                )),
+                            }
+                            return;
+                        }
+
+                        let completed_at_ms = match unix_timestamp_ms() {
+                            Ok(timestamp) => timestamp.max(turn_for_stream.created_at_ms),
+                            Err(error) => {
+                                yield Err(error.context(
+                                    "failed to timestamp completed streaming response",
+                                ));
+                                return;
+                            }
+                        };
+                        let execution = AgentRunResult {
+                            agent_id: agent_id.clone(),
+                            provider: provider_id.clone(),
+                            model: model_id.clone(),
+                            output: output.clone(),
+                            finish_reason,
+                            usage,
+                            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        };
+                        let completion = store
+                            .complete_turn(CompleteTurnRequest {
+                                turn_id: turn_for_stream.id.clone(),
+                                assistant_message: NewConversationMessage {
+                                    id: assistant_message_id.clone(),
+                                    session_id: session_id.clone(),
+                                    role: ConversationRole::Assistant,
+                                    content: output,
+                                    created_at_ms: completed_at_ms,
+                                    execution: Some(AssistantExecutionMetadata {
+                                        provider_id: provider_id.clone(),
+                                        model_id: model_id.clone(),
+                                        finish_reason,
+                                        usage,
+                                    }),
+                                },
+                                completed_at_ms,
+                            })
+                            .await;
+
+                        match completion {
+                            Ok(completed) if completed.status == TurnStatus::Completed => {
+                                yield Ok(ConversationStreamEvent::Completed(
+                                    ConversationResponse {
+                                        turn: completed,
+                                        execution,
+                                    },
+                                ));
+                            }
+                            Ok(_) => {
+                                yield Err(anyhow!(
+                                    "storage returned a non-completed turn after stream completion"
+                                ));
+                            }
+                            Err(error) => {
+                                // The storage transaction is atomic. On failure the turn
+                                // remains pending and can be resumed with the same IDs.
+                                yield Err(error.context(
+                                    "failed to atomically persist streamed response and complete turn",
+                                ));
+                            }
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        match fail_pending_turn_in_store(
+                            store.as_ref(),
+                            &turn_for_stream,
+                            "stream_execution_failed",
+                        )
+                        .await
+                        {
+                            Ok(()) => yield Err(error.context(
+                                "conversation stream failed; no partial assistant response was saved",
+                            )),
+                            Err(storage_error) => yield Err(storage_error.context(format!(
+                                "conversation stream failed ({error:#}) and its turn could not be marked failed"
+                            ))),
+                        }
+                        return;
+                    }
+                }
+            }
+
+            let error = anyhow!("provider stream ended without a terminal completion event");
+            match fail_pending_turn_in_store(
+                store.as_ref(),
+                &turn_for_stream,
+                "stream_incomplete",
+            )
+            .await
+            {
+                Ok(()) => yield Err(error),
+                Err(storage_error) => yield Err(storage_error.context(
+                    "incomplete stream and its turn could not be marked failed",
+                )),
+            }
+        };
+
+        Ok(Box::pin(stream))
+    }
+
     async fn fail_pending_turn(&self, turn: &ConversationTurn, code: &str) -> Result<()> {
         self.store
             .fail_turn(FailTurnRequest {
@@ -269,6 +520,21 @@ impl ConversationService {
             .await?;
         Ok(())
     }
+}
+
+async fn fail_pending_turn_in_store(
+    store: &dyn ConversationTurnStore,
+    turn: &ConversationTurn,
+    code: &str,
+) -> Result<()> {
+    store
+        .fail_turn(FailTurnRequest {
+            turn_id: turn.id.clone(),
+            failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
+            failure_code: TurnFailureCode::new(code)?,
+        })
+        .await?;
+    Ok(())
 }
 
 fn history_to_model_messages(messages: Vec<ConversationMessage>) -> Result<Vec<ModelMessage>> {
