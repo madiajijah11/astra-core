@@ -79,3 +79,11 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - Durable queues and multi-node execution.
 
 These are separate milestones, not implied capabilities of the first slices.
+
+## Native Tool Engine boundary
+
+Milestone 2C.4.1 adds Astra-owned tool definitions, JSON Schema input validation,
+and an in-memory registry in `astra-core`. The registry exposes definitions
+and input validation but not direct handler invocation. Policy-gated dispatch,
+execution limits, and audit recording are implemented as the next Tool Engine
+slice; provider adapters and ConversationService do not grant tool permissions.

@@ -101,3 +101,18 @@ Optional environment variables:
 
 Astra Core is an independent implementation. It does not embed, fork, wrap,
 or require Moltis, Hermes Agent, Mnemosyne, or Obsidian.
+
+## Native Tool Engine — Milestone 2C.4.1
+
+The first native Tool Engine slice provides:
+
+- Validated tool and tool-call identifiers.
+- Provider-neutral tool definitions and an asynchronous handler contract.
+- An in-memory registry with duplicate-registration protection.
+- JSON Schema Draft 2020-12 validation with input-size limits.
+- Local schema references while blocking external file and network references.
+
+This slice registers, discovers, and validates tools but does not execute them.
+The governed dispatcher, authorization policy, timeout enforcement, and audit
+boundary are separate implementation work. Tool registration never grants
+execution permission.

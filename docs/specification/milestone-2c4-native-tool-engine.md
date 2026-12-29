@@ -252,3 +252,39 @@ Run the repository validation script on Windows:
 CI must also pass formatting, the complete workspace test suite, and Clippy with
 warnings denied on the pinned Rust toolchain.
 
+## 2C.4.1 implementation status
+
+Implemented in `crates/astra-core/src/tools.rs`:
+
+- Validated `ToolId` and `ToolCallId` values with bounded ASCII identifiers.
+- Immutable `ToolDefinition` metadata and `ToolExecutionClass` classification.
+- JSON Schema Draft 2020-12 compilation and validation using the `boon` validator.
+- Schema compilation uses an in-memory resource and a loader with no external
+  schemes registered. In-document references are supported; file and network
+  references are rejected.
+- The schema is compiled at registration and reused for input validation.
+- `ToolExecutionContext` and the async `ToolHandler` contract are provider-neutral.
+- `ToolRegistry` stores definition, compiled schema, and handler as one
+  registration; duplicate IDs are rejected.
+- Registry discovery returns cloned definitions only. It does not expose handlers
+  for direct execution.
+- Input must be a JSON object, match the declared schema, and stay within the
+  definition's byte limit.
+
+The registry does not dispatch handler calls. Policy authorization, output-size
+enforcement, timeout, concurrency permits, and audit events remain in 2C.4.2.
+
+### 2C.4.1 GitHub Actions validation record
+
+Validated on Linux using Rust 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, **87 tests total**:
+  - API: 1
+  - astra-core: 59
+  - provider adapter: 7
+  - SQLite adapter: 20
+- Clippy with warnings denied: passed.
+- Workflow run #75: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52543753136).
+
+Windows local validation is pending for this slice.
