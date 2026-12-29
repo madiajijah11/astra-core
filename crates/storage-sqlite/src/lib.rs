@@ -1243,6 +1243,129 @@ mod tests {
         }
     }
 
+
+    fn begin_turn_request(
+        turn_id: &str,
+        session_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> BeginTurnRequest {
+        BeginTurnRequest {
+            id: TurnId::new(turn_id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            agent_id: "assistant".into(),
+            user_message: user_message(message_id, session_id, content),
+        }
+    }
+
+    fn assistant_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
+        NewConversationMessage {
+            id: MessageId::new(id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            role: ConversationRole::Assistant,
+            content: content.into(),
+            created_at_ms: 1_200,
+            execution: Some(AssistantExecutionMetadata {
+                provider_id: "mock".into(),
+                model_id: "mock-model".into(),
+                finish_reason: FinishReason::Stop,
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 4,
+                }),
+            }),
+        }
+    }
+
+    async fn create_v1_database(path: &std::path::Path, conflicting_turn_table: bool) -> SqlitePool {
+        let connect_options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(connect_options)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY NOT NULL,
+                agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) > 0),
+                title TEXT CHECK(title IS NULL OR length(title) <= 200),
+                status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
+                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+                updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms),
+                version INTEGER NOT NULL CHECK(version > 0)
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE INDEX idx_sessions_agent_status_created
+             ON sessions(agent_id, status, created_at_ms, id)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE conversation_messages (
+                id TEXT PRIMARY KEY NOT NULL,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL CHECK(sequence > 0),
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                content TEXT NOT NULL CHECK(length(trim(content)) > 0),
+                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+                execution_json TEXT,
+                UNIQUE(session_id, sequence),
+                CHECK(role = 'assistant' OR execution_json IS NULL)
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE INDEX idx_messages_session_sequence
+             ON conversation_messages(session_id, sequence)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions
+             (id, agent_id, title, status, created_at_ms, updated_at_ms, version)
+             VALUES ('legacy-session', 'assistant', 'Legacy', 'active', 1000, 1100, 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO conversation_messages
+             (id, session_id, sequence, role, content, created_at_ms, execution_json)
+             VALUES ('legacy-message', 'legacy-session', 1, 'user', 'kept across migration', 1100, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        if conflicting_turn_table {
+            sqlx::query("CREATE TABLE conversation_turns (conflict_marker TEXT)")
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("PRAGMA user_version = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        pool
+    }
+
     #[tokio::test]
     async fn persists_sessions_and_messages_after_reopen() {
         let directory = TempDir::new().unwrap();
@@ -1494,6 +1617,372 @@ mod tests {
             messages.iter().map(|message| message.sequence).collect::<Vec<_>>(),
             (1..=32).collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn migrates_v1_database_without_losing_sessions_or_messages() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("legacy.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let old_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(old_version, 1);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let session = store
+            .get_session(SessionId::new("legacy-session").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: session.id.clone(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(version, 2);
+        assert_eq!(session.title.as_deref(), Some("Legacy"));
+        assert_eq!(session.version, 2);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id.as_str(), "legacy-message");
+        assert_eq!(messages[0].content, "kept across migration");
+    }
+
+    #[tokio::test]
+    async fn failed_v1_migration_rolls_back_schema_changes_and_version() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("migration-rollback.sqlite");
+        let legacy = create_v1_database(&path, true).await;
+        legacy.close().await;
+
+        assert!(SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .is_err());
+
+        let inspect_options = SqliteConnectOptions::new().filename(&path).foreign_keys(true);
+        let inspect_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(inspect_options)
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&inspect_pool)
+            .await
+            .unwrap();
+        let composite_index_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_messages_id_session')",
+        )
+        .fetch_one(&inspect_pool)
+        .await
+        .unwrap();
+
+        assert_eq!(version, 1);
+        assert!(!composite_index_exists);
+        inspect_pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn persists_turn_and_user_message_after_reopen() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("turn-reopen.sqlite");
+        let options = SqliteStoreOptions::new(&path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+        store.create_session(new_session("session-1")).await.unwrap();
+        let created = store
+            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Persist me"))
+            .await
+            .unwrap();
+        store.close().await;
+
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let turn = reopened
+            .get_turn(TurnId::new("turn-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let messages = reopened
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created, turn);
+        assert_eq!(turn.status, TurnStatus::Pending);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "Persist me");
+        assert_eq!(messages[0].id, turn.user_message_id);
+    }
+
+    #[tokio::test]
+    async fn begins_turn_idempotently_and_blocks_other_writes_while_pending() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        let request = begin_turn_request("turn-1", "session-1", "user-1", "Hello");
+
+        let first = store.begin_turn(request.clone()).await.unwrap();
+        let retry = store.begin_turn(request).await.unwrap();
+        assert_eq!(first, retry);
+
+        assert!(store
+            .begin_turn(begin_turn_request("turn-2", "session-1", "user-2", "Another"))
+            .await
+            .is_err());
+        assert!(store
+            .append_message(user_message("free-message", "session-1", "Not allowed"))
+            .await
+            .is_err());
+        assert!(store
+            .archive_session(SessionId::new("session-1").unwrap(), 1_500)
+            .await
+            .is_err());
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, first.user_message_id);
+    }
+
+    #[tokio::test]
+    async fn completes_turn_atomically_and_is_idempotent_for_same_result() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .await
+            .unwrap();
+
+        let request = CompleteTurnRequest {
+            turn_id: TurnId::new("turn-1").unwrap(),
+            assistant_message: assistant_message("assistant-1", "session-1", "Answer"),
+            completed_at_ms: 1_300,
+        };
+        let completed = store.complete_turn(request.clone()).await.unwrap();
+        let retry = store.complete_turn(request).await.unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(completed, retry);
+        assert_eq!(completed.status, TurnStatus::Completed);
+        assert_eq!(completed.version, 2);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1].role, ConversationRole::Assistant);
+        assert_eq!(messages[1].content, "Answer");
+        assert_eq!(
+            messages[1].execution.as_ref().unwrap().usage.unwrap().output_tokens,
+            4
+        );
+        assert!(store
+            .fail_turn(FailTurnRequest {
+                turn_id: TurnId::new("turn-1").unwrap(),
+                failed_at_ms: 1_400,
+                failure_code: TurnFailureCode::new("late_failure").unwrap(),
+            })
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_turn_persists_safe_code_and_allows_next_turn() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .await
+            .unwrap();
+
+        let failure = FailTurnRequest {
+            turn_id: TurnId::new("turn-1").unwrap(),
+            failed_at_ms: 1_250,
+            failure_code: TurnFailureCode::new("provider_timeout").unwrap(),
+        };
+        let failed = store.fail_turn(failure.clone()).await.unwrap();
+        let retry = store.fail_turn(failure).await.unwrap();
+        assert_eq!(failed, retry);
+        assert_eq!(failed.status, TurnStatus::Failed);
+        assert_eq!(failed.failure_code.as_ref().unwrap().as_str(), "provider_timeout");
+
+        let pending = store
+            .list_pending_turns(PendingTurnQuery::default())
+            .await
+            .unwrap();
+        assert!(pending.is_empty());
+
+        let next = store
+            .begin_turn(begin_turn_request("turn-2", "session-1", "user-2", "Retry"))
+            .await
+            .unwrap();
+        assert_eq!(next.status, TurnStatus::Pending);
+        assert_eq!(next.version, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_turn_recovery_uses_stable_cursor_order() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        store.create_session(new_session("session-2")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-b", "session-2", "user-b", "B"))
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-a", "session-1", "user-a", "A"))
+            .await
+            .unwrap();
+
+        let first_page = store
+            .list_pending_turns(PendingTurnQuery {
+                after_created_at_ms: None,
+                after_turn_id: None,
+                limit: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(first_page.len(), 1);
+        assert_eq!(first_page[0].id.as_str(), "turn-a");
+
+        let next_page = store
+            .list_pending_turns(PendingTurnQuery {
+                after_created_at_ms: Some(first_page[0].created_at_ms),
+                after_turn_id: Some(first_page[0].id.clone()),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(next_page.len(), 1);
+        assert_eq!(next_page[0].id.as_str(), "turn-b");
+    }
+
+    #[tokio::test]
+    async fn concurrent_begin_turns_across_pool_connections_allow_one_pending_turn() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(
+            SqliteSessionStore::open(
+                SqliteStoreOptions::new(directory.path().join("concurrent-turns.sqlite"))
+                    .with_max_connections(8)
+                    .with_busy_timeout(Duration::from_secs(20)),
+            )
+            .await
+            .unwrap(),
+        );
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let tasks = (0..12).map(|index| {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .begin_turn(begin_turn_request(
+                        &format!("turn-{index}"),
+                        "session-1",
+                        &format!("user-{index}"),
+                        "Concurrent begin",
+                    ))
+                    .await
+            })
+        });
+        let mut successful = 0;
+        for task in tasks {
+            if task.await.unwrap().is_ok() {
+                successful += 1;
+            }
+        }
+
+        assert_eq!(successful, 1);
+        let pending = store
+            .list_pending_turns(PendingTurnQuery::default())
+            .await
+            .unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_assistant_insert_does_not_complete_turn_or_increment_session() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        // Create a pre-existing message ID before the turn begins.
+        store
+            .append_message(NewConversationMessage {
+                created_at_ms: 1_050,
+                ..user_message("assistant-collision", "session-1", "Existing")
+            })
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "Question"))
+            .await
+            .unwrap();
+        let before = store
+            .get_session(SessionId::new("session-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let result = store
+            .complete_turn(CompleteTurnRequest {
+                turn_id: TurnId::new("turn-1").unwrap(),
+                assistant_message: assistant_message(
+                    "assistant-collision",
+                    "session-1",
+                    "Would collide",
+                ),
+                completed_at_ms: 1_300,
+            })
+            .await;
+        assert!(result.is_err());
+
+        let after = store
+            .get_session(SessionId::new("session-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let turn = store
+            .get_turn(TurnId::new("turn-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.version, before.version);
+        assert_eq!(turn.status, TurnStatus::Pending);
+        assert!(turn.assistant_message_id.is_none());
     }
 
     #[tokio::test]
