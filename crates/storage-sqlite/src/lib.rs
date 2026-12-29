@@ -1922,6 +1922,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_unique_index_rejects_second_pending_turn_directly() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request("turn-1", "session-1", "user-1", "First"))
+            .await
+            .unwrap();
+
+        let mut transaction = store.pool.begin().await.unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO conversation_messages (
+                id, session_id, sequence, role, content, created_at_ms, execution_json
+            ) VALUES ('user-2', 'session-1', 2, 'user', 'Second', 1200, NULL)
+            "#,
+        )
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+
+        let duplicate_pending = sqlx::query(
+            r#"
+            INSERT INTO conversation_turns (
+                turn_id, session_id, agent_id, user_message_id, assistant_message_id,
+                status, created_at_ms, updated_at_ms, failure_code, version
+            ) VALUES (
+                'turn-2', 'session-1', 'assistant', 'user-2', NULL,
+                'pending', 1200, 1200, NULL, 1
+            )
+            "#,
+        )
+        .execute(&mut *transaction)
+        .await;
+        assert!(duplicate_pending.is_err());
+        transaction.rollback().await.unwrap();
+
+        let pending = store
+            .list_pending_turns(PendingTurnQuery::default())
+            .await
+            .unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id.as_str(), "turn-1");
+        assert_eq!(messages.len(), 1);
+    }
+
+    #[tokio::test]
     async fn concurrent_begin_turns_across_pool_connections_allow_one_pending_turn() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(
