@@ -741,8 +741,6 @@ mod tests {
         }
     }
 
-
-
     fn same_user_message(saved: &ConversationMessage, input: &NewConversationMessage) -> bool {
         saved.id == input.id
             && saved.session_id == input.session_id
@@ -1048,8 +1046,6 @@ mod tests {
             execution: None,
         }
     }
-
-
 
     fn begin_request(
         turn_id: &str,
