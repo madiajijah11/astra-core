@@ -643,6 +643,15 @@ mod tests {
                 bail!("archived_at_ms must not be negative");
             }
             let mut sessions = self.sessions.write().await;
+            if self
+                .turns
+                .read()
+                .await
+                .values()
+                .any(|turn| turn.session_id == session_id && turn.status == TurnStatus::Pending)
+            {
+                bail!("session '{session_id}' has a pending turn and cannot be archived");
+            }
             let session = sessions
                 .get_mut(&session_id)
                 .with_context(|| format!("session '{session_id}' does not exist"))?;
@@ -790,9 +799,6 @@ mod tests {
                 bail!("session '{}' already has a pending turn", request.session_id);
             }
 
-            let session_messages = messages
-                .get_mut(&request.session_id)
-                .context("session message index is missing")?;
             if messages
                 .values()
                 .flatten()
@@ -800,6 +806,9 @@ mod tests {
             {
                 bail!("message '{}' already exists", request.user_message.id);
             }
+            let session_messages = messages
+                .get_mut(&request.session_id)
+                .context("session message index is missing")?;
 
             let sequence = session_messages
                 .last()
@@ -893,7 +902,9 @@ mod tests {
                                 .find(|item| item.id == request.assistant_message.id)
                         })
                         .context("completed turn assistant message is missing")?;
-                    if same_assistant_message(saved, &request.assistant_message) {
+                    if same_assistant_message(saved, &request.assistant_message)
+                        && turn.updated_at_ms == request.completed_at_ms
+                    {
                         return Ok(turn);
                     }
                 }
@@ -905,8 +916,11 @@ mod tests {
             if request.assistant_message.session_id != turn.session_id {
                 bail!("assistant message session_id does not match turn session_id");
             }
-            if request.completed_at_ms < turn.created_at_ms {
-                bail!("completed_at_ms must not precede turn creation");
+            if request.completed_at_ms < turn.created_at_ms
+                || request.assistant_message.created_at_ms < turn.created_at_ms
+                || request.assistant_message.created_at_ms > request.completed_at_ms
+            {
+                bail!("assistant message and completion timestamps must follow turn creation");
             }
 
             let session = sessions
@@ -915,9 +929,6 @@ mod tests {
             if session.status != SessionStatus::Active {
                 bail!("session '{}' is archived", turn.session_id);
             }
-            let session_messages = messages
-                .get_mut(&turn.session_id)
-                .context("session message index is missing")?;
             if messages
                 .values()
                 .flatten()
@@ -925,6 +936,9 @@ mod tests {
             {
                 bail!("message '{}' already exists", request.assistant_message.id);
             }
+            let session_messages = messages
+                .get_mut(&turn.session_id)
+                .context("session message index is missing")?;
 
             let sequence = session_messages
                 .last()
