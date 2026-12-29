@@ -481,9 +481,7 @@ impl SessionStore for SqliteSessionStore {
         }
 
         let last_sequence: Option<i64> =
-            sqlx::query_scalar(
-                "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1"
-            )
+            sqlx::query_scalar("SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1")
                 .bind(input.session_id.as_str())
                 .fetch_one(&mut *transaction)
                 .await
@@ -578,6 +576,7 @@ impl SessionStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astra_core::{FinishReason, TokenUsage};
     use std::sync::Arc;
     use tempfile::TempDir;
 
