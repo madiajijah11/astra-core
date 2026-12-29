@@ -5,8 +5,8 @@
 //! specific API protocol.
 
 use anyhow::{bail, Context, Result};
-use async_trait::async_trait;
 use astra_core::{FinishReason, ModelProvider, ModelRequest, ModelResponse, TokenUsage};
+use async_trait::async_trait;
 use reqwest::{header::AUTHORIZATION, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -296,8 +296,8 @@ fn redact_and_limit(message: &str, api_key: &str) -> String {
 mod tests {
     use super::*;
     use astra_core::{
-        AgentEngine, AgentProfile, AgentRunRequest, GenerationConfig, MessageRole,
-        ModelMessage, ModelRoute,
+        AgentEngine, AgentProfile, AgentRunRequest, GenerationConfig, MessageRole, ModelMessage,
+        ModelRoute,
     };
     use axum::{
         extract::State,
@@ -406,11 +406,9 @@ mod tests {
         });
         let (base_url, state, server) = start_mock_server(StatusCode::OK, response_body).await;
 
-        let provider = OpenAiCompatibleProvider::with_api_key(
-            config(base_url),
-            "secret-test-api-key",
-        )
-        .unwrap();
+        let provider =
+            OpenAiCompatibleProvider::with_api_key(config(base_url), "secret-test-api-key")
+                .unwrap();
         let engine = AgentEngine::new();
         engine.register_provider(Arc::new(provider)).await.unwrap();
         engine.register_agent(assistant_profile()).await.unwrap();
@@ -435,10 +433,7 @@ mod tests {
         assert_eq!(captured.body["model"], "test-model");
         assert_eq!(captured.body["max_tokens"], 128);
         assert_eq!(captured.body["messages"][0]["role"], "system");
-        assert_eq!(
-            captured.body["messages"][1]["content"],
-            "Hello from Astra"
-        );
+        assert_eq!(captured.body["messages"][1]["content"], "Hello from Astra");
 
         server.abort();
     }
@@ -452,11 +447,9 @@ mod tests {
         });
         let (base_url, _state, server) =
             start_mock_server(StatusCode::UNAUTHORIZED, response_body).await;
-        let provider = OpenAiCompatibleProvider::with_api_key(
-            config(base_url),
-            "secret-test-api-key",
-        )
-        .unwrap();
+        let provider =
+            OpenAiCompatibleProvider::with_api_key(config(base_url), "secret-test-api-key")
+                .unwrap();
 
         let error = provider
             .generate(ModelRequest {
@@ -516,12 +509,18 @@ request_timeout_seconds = 90
     #[test]
     fn maps_finish_reasons_to_neutral_values() {
         assert_eq!(normalize_finish_reason(Some("stop")), FinishReason::Stop);
-        assert_eq!(normalize_finish_reason(Some("length")), FinishReason::Length);
+        assert_eq!(
+            normalize_finish_reason(Some("length")),
+            FinishReason::Length
+        );
         assert_eq!(
             normalize_finish_reason(Some("content_filter")),
             FinishReason::ContentFilter
         );
-        assert_eq!(normalize_finish_reason(Some("tool_calls")), FinishReason::Other);
+        assert_eq!(
+            normalize_finish_reason(Some("tool_calls")),
+            FinishReason::Other
+        );
         assert_eq!(normalize_finish_reason(None), FinishReason::Other);
     }
 }
