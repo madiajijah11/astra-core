@@ -125,9 +125,8 @@ mod tests {
 
     #[test]
     fn rejects_unknown_configuration_keys() {
-        let result: std::result::Result<AstraConfig, _> = toml::from_str(
-            "[runtime]\nname = 'test-core'\nshutown_timeout_seconds = 10",
-        );
+        let result: std::result::Result<AstraConfig, _> =
+            toml::from_str("[runtime]\nname = 'test-core'\nshutown_timeout_seconds = 10");
 
         assert!(result.is_err());
     }

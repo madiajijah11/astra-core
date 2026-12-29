@@ -29,16 +29,14 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from("config/astra.example.toml"));
     let config = AstraConfig::load(&config_path)?;
 
-    let log_filter = std::env::var("RUST_LOG")
-        .unwrap_or_else(|_| config.observability.log_filter.clone());
+    let log_filter =
+        std::env::var("RUST_LOG").unwrap_or_else(|_| config.observability.log_filter.clone());
     let log_filter = tracing_subscriber::EnvFilter::try_new(log_filter)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(log_filter)
-        .init();
+    tracing_subscriber::fmt().with_env_filter(log_filter).init();
 
-    let bind_addr = std::env::var("ASTRA_BIND_ADDR")
-        .unwrap_or_else(|_| config.api.bind_addr.clone());
+    let bind_addr =
+        std::env::var("ASTRA_BIND_ADDR").unwrap_or_else(|_| config.api.bind_addr.clone());
     let addr: SocketAddr = bind_addr
         .parse()
         .map_err(|error| anyhow::anyhow!("invalid ASTRA_BIND_ADDR '{bind_addr}': {error}"))?;
@@ -56,8 +54,13 @@ async fn main() -> anyhow::Result<()> {
             tracing::debug!("shutdown observer is no longer waiting");
         }
     };
-    let server = axum::serve(listener, app(runtime.clone()))
-        .with_graceful_shutdown(shutdown);
+
+    let server_runtime = runtime.clone();
+    let server = async move {
+        axum::serve(listener, app(server_runtime))
+            .with_graceful_shutdown(shutdown)
+            .await
+    };
     tokio::pin!(server);
 
     tokio::select! {
