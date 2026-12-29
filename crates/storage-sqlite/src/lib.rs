@@ -880,7 +880,10 @@ impl ConversationTurnStore for SqliteSessionStore {
         }
 
         let pending_exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM conversation_turns WHERE session_id = ?1 AND status = 'pending')"
+            "SELECT EXISTS(
+                SELECT 1 FROM conversation_turns
+                WHERE session_id = ?1 AND status = 'pending'
+            )"
         )
         .bind(request.session_id.as_str())
         .fetch_one(&mut *transaction)
