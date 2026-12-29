@@ -51,6 +51,7 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - Credentials do not belong in AgentProfile or ModelRequest.
 - The HTTP adapter reads its API key from an explicitly configured environment variable.
 - Provider configuration stores only the environment variable name, never the secret.
+- Automatic HTTP redirects are disabled so bearer credentials are never forwarded to a redirect target.
 - HTTPS should be used for remote providers; plain HTTP is appropriate only for
   trusted local development endpoints.
 - Prompts and outputs are not logged by the engine or adapter.

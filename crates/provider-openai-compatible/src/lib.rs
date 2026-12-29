@@ -6,18 +6,11 @@
 
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use astra_core::{
-    FinishReason, ModelProvider, ModelRequest, ModelResponse, TokenUsage,
-};
+use astra_core::{FinishReason, ModelProvider, ModelRequest, ModelResponse, TokenUsage};
 use reqwest::{header::AUTHORIZATION, Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    env, fs,
-    net::IpAddr,
-    path::Path,
-    time::Duration,
-};
+use std::{env, fs, net::IpAddr, path::Path, time::Duration};
 
 /// Non-secret configuration for an OpenAI Chat Completions-compatible endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +98,7 @@ impl OpenAiCompatibleProvider {
         let timeout = Duration::from_secs(config.request_timeout_seconds);
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("failed to build provider HTTP client")?;
 
@@ -318,11 +312,7 @@ mod tests {
     };
     use serde_json::{json, Value};
     use std::sync::Arc;
-    use tokio::{
-        net::TcpListener,
-        sync::Mutex,
-        task::JoinHandle,
-    };
+    use tokio::{net::TcpListener, sync::Mutex, task::JoinHandle};
 
     #[derive(Clone)]
     struct MockState {

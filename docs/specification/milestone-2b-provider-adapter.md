@@ -21,7 +21,8 @@ reqwest or any concrete provider protocol.
 
 - No API key is stored in source control or provider TOML.
 - Provider configuration contains only the environment variable name.
-- Remote provider URLs should use HTTPS.
+- Remote provider URLs should use HTTPS; plaintext HTTP is accepted only for localhost or loopback IPs.
+- HTTP redirects are disabled to prevent forwarding bearer credentials to another host.
 - HTTP and transport failures are returned to the caller; no automatic retries occur.
 - Per-agent timeouts remain owned by AgentEngine, while the HTTP client also enforces
   a request timeout.
