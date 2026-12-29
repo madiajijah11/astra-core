@@ -1813,8 +1813,10 @@ mod tests {
             "assistant-current"
         );
 
-        let requests = provider.requests.lock().await;
-        let messages = &requests[0].messages;
+        let messages = {
+            let requests = provider.requests.lock().await;
+            requests[0].messages.clone()
+        };
         assert_eq!(messages.len(), 4);
         assert_eq!(messages[0].role, crate::agent::MessageRole::System);
         assert_eq!(messages[0].content, "You are Astra.");
