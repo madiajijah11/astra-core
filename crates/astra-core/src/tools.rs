@@ -1155,7 +1155,10 @@ mod dispatcher_tests {
         assert!(error.execution_started());
         assert!(!error.to_string().contains("private handler diagnostic"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(audit.events().await.last().unwrap().failure_code, Some(ToolErrorCode::ExecutionFailed));
+        assert_eq!(
+            audit.events().await.last().unwrap().failure_code,
+            Some(ToolErrorCode::ExecutionFailed)
+        );
     }
 
     #[tokio::test]
