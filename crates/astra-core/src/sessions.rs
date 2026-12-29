@@ -264,13 +264,24 @@ impl NewConversationMessage {
 }
 
 /// Bounded, deterministic page of sessions.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListQuery {
     pub agent_id: Option<AgentId>,
     pub status: Option<SessionStatus>,
     pub offset: u64,
     /// Must be between 1 and MAX_PAGE_SIZE.
     pub limit: u32,
+}
+
+impl Default for SessionListQuery {
+    fn default() -> Self {
+        Self {
+            agent_id: None,
+            status: None,
+            offset: 0,
+            limit: 50,
+        }
+    }
 }
 
 impl SessionListQuery {
@@ -383,8 +394,8 @@ mod tests {
                     query
                         .agent_id
                         .as_ref()
-                        .is_none_or(|agent_id| &session.agent_id == agent_id)
-                        && query.status.is_none_or(|status| session.status == status)
+                        .map_or(true, |agent_id| &session.agent_id == agent_id)
+                        && query.status.map_or(true, |status| session.status == status)
                 })
                 .cloned()
                 .collect();
@@ -445,9 +456,13 @@ mod tests {
             let session_messages = messages
                 .get_mut(&input.session_id)
                 .context("session message index is missing")?;
-            let sequence = session_messages
-                .last()
-                .map_or(Ok(1), |message| message.sequence.checked_add(1).context("message sequence overflow"))?;
+            let sequence = match session_messages.last() {
+                Some(message) => message
+                    .sequence
+                    .checked_add(1)
+                    .context("message sequence overflow")?,
+                None => 1,
+            };
             let message = ConversationMessage {
                 id: input.id,
                 session_id: input.session_id,
@@ -482,7 +497,7 @@ mod tests {
                 .filter(|message| {
                     query
                         .after_sequence
-                        .is_none_or(|sequence| message.sequence > sequence)
+                        .map_or(true, |sequence| message.sequence > sequence)
                 })
                 .take(query.limit as usize)
                 .cloned()
