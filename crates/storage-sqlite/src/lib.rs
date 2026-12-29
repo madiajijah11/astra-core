@@ -5,9 +5,10 @@
 
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    AssistantExecutionMetadata, ConversationMessage, ConversationRole, MessageId,
-    MessageListQuery, NewConversationMessage, NewSession, Session, SessionId, SessionListQuery,
-    SessionStatus, SessionStore,
+    AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
+    ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
+    MessageListQuery, NewConversationMessage, NewSession, PendingTurnQuery, Session, SessionId,
+    SessionListQuery, SessionStatus, SessionStore, TurnFailureCode, TurnId, TurnStatus,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -18,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -133,12 +134,13 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         .await
         .context("failed to read SQLite schema version")?;
 
-    match current_version {
-        SCHEMA_VERSION => return Ok(()),
-        0 => {}
-        version => bail!(
-            "SQLite session database schema version {version} is newer than supported version {SCHEMA_VERSION}"
-        ),
+    if current_version > SCHEMA_VERSION {
+        bail!(
+            "SQLite session database schema version {current_version} is newer than supported version {SCHEMA_VERSION}"
+        );
+    }
+    if current_version == SCHEMA_VERSION {
+        return Ok(());
     }
 
     let mut transaction = pool
@@ -152,77 +154,171 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         .await
         .context("failed to read SQLite schema version in migration transaction")?;
 
-    if transaction_version == 0 {
-        sqlx::query(
-            r#"
-            CREATE TABLE sessions (
-                id TEXT PRIMARY KEY NOT NULL,
-                agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) > 0),
-                title TEXT CHECK(title IS NULL OR length(title) <= 200),
-                status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
-                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
-                updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms),
-                version INTEGER NOT NULL CHECK(version > 0)
-            )
-            "#,
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("failed to create sessions table")?;
-
-        sqlx::query(
-            r#"
-            CREATE INDEX idx_sessions_agent_status_created
-            ON sessions(agent_id, status, created_at_ms, id)
-            "#,
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("failed to create session listing index")?;
-
-        sqlx::query(
-            r#"
-            CREATE TABLE conversation_messages (
-                id TEXT PRIMARY KEY NOT NULL,
-                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-                sequence INTEGER NOT NULL CHECK(sequence > 0),
-                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-                content TEXT NOT NULL CHECK(length(trim(content)) > 0),
-                created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
-                execution_json TEXT,
-                UNIQUE(session_id, sequence),
-                CHECK(role = 'assistant' OR execution_json IS NULL)
-            )
-            "#,
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("failed to create conversation_messages table")?;
-
-        sqlx::query(
-            r#"
-            CREATE INDEX idx_messages_session_sequence
-            ON conversation_messages(session_id, sequence)
-            "#,
-        )
-        .execute(&mut *transaction)
-        .await
-        .context("failed to create message history index")?;
-
-        sqlx::query("PRAGMA user_version = 1")
-            .execute(&mut *transaction)
-            .await
-            .context("failed to set SQLite schema version")?;
-    } else if transaction_version != SCHEMA_VERSION {
-        bail!(
-            "SQLite session database schema version {transaction_version} is unsupported; expected {SCHEMA_VERSION}"
-        );
+    match transaction_version {
+        0 => {
+            create_schema_v1(&mut transaction).await?;
+            create_schema_v2(&mut transaction).await?;
+        }
+        1 => create_schema_v2(&mut transaction).await?,
+        SCHEMA_VERSION => {}
+        version => {
+            bail!(
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, or {SCHEMA_VERSION}"
+            );
+        }
     }
 
     transaction
         .commit()
         .await
         .context("failed to commit SQLite schema migration")?;
+    Ok(())
+}
+
+async fn create_schema_v1(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE sessions (
+            id TEXT PRIMARY KEY NOT NULL,
+            agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) > 0),
+            title TEXT CHECK(title IS NULL OR length(title) <= 200),
+            status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms),
+            version INTEGER NOT NULL CHECK(version > 0)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create sessions table")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_sessions_agent_status_created
+        ON sessions(agent_id, status, created_at_ms, id)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create session listing index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE conversation_messages (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL CHECK(sequence > 0),
+            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+            content TEXT NOT NULL CHECK(length(trim(content)) > 0),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            execution_json TEXT,
+            UNIQUE(session_id, sequence),
+            CHECK(role = 'assistant' OR execution_json IS NULL)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create conversation_messages table")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_messages_session_sequence
+        ON conversation_messages(session_id, sequence)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create message history index")?;
+
+    sqlx::query("PRAGMA user_version = 1")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 1")?;
+
+    Ok(())
+}
+
+async fn create_schema_v2(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+) -> Result<()> {
+    // Composite parent key is required to guarantee that turn message references
+    // belong to the same session as the turn.
+    sqlx::query(
+        r#"
+        CREATE UNIQUE INDEX idx_messages_id_session
+        ON conversation_messages(id, session_id)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create composite message/session key")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE conversation_turns (
+            turn_id TEXT PRIMARY KEY NOT NULL,
+            session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) > 0),
+            user_message_id TEXT NOT NULL UNIQUE,
+            assistant_message_id TEXT UNIQUE,
+            status TEXT NOT NULL CHECK(status IN ('pending', 'completed', 'failed')),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms),
+            failure_code TEXT CHECK(
+                failure_code IS NULL OR (
+                    length(failure_code) BETWEEN 1 AND 64
+                    AND failure_code NOT GLOB '*[^A-Za-z0-9_.-]*'
+                )
+            ),
+            version INTEGER NOT NULL CHECK(version > 0),
+            FOREIGN KEY(user_message_id, session_id)
+                REFERENCES conversation_messages(id, session_id),
+            FOREIGN KEY(assistant_message_id, session_id)
+                REFERENCES conversation_messages(id, session_id),
+            CHECK(
+                (status = 'pending' AND assistant_message_id IS NULL AND failure_code IS NULL)
+                OR
+                (status = 'completed' AND assistant_message_id IS NOT NULL AND failure_code IS NULL)
+                OR
+                (status = 'failed' AND assistant_message_id IS NULL AND failure_code IS NOT NULL)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create conversation_turns table")?;
+
+    sqlx::query(
+        r#"
+        CREATE UNIQUE INDEX idx_one_pending_turn_per_session
+        ON conversation_turns(session_id)
+        WHERE status = 'pending'
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create pending-turn uniqueness index")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_pending_turns_recovery
+        ON conversation_turns(status, created_at_ms, turn_id)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create pending-turn recovery index")?;
+
+    sqlx::query("PRAGMA user_version = 2")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 2")?;
+
     Ok(())
 }
 
