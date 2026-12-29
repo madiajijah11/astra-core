@@ -237,8 +237,17 @@ Implemented in `astra-core`:
 - Tests cover terminal-only persistence, drop and resume, timeout, premature EOF,
   and provider stream startup failure.
 
-Windows formatting, workspace tests, and Clippy validation for 2C.3.4 are pending.
-The expected workspace count is 76 tests (1 API, 48 astra-core, 7 provider, 20 SQLite).
+### 2C.3.4 GitHub Actions validation record
+
+Validated on Linux by GitHub Actions using Rust 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 76 tests total (1 API, 48 astra-core,
+  7 provider adapter, 20 SQLite adapter).
+- Clippy with warnings denied: passed.
+- Workflow run #70: [CI run](https://github.com/madiajijah11/astra-core/actions/runs/52540897396).
+
+Windows local validation remains pending.
 
 ## 2C.3.1 implementation status
 
@@ -297,8 +306,8 @@ Windows local validation remains pending.
 
 ### 2C.3.4 — Streaming ConversationService
 
-Implemented; Windows validation is pending. The cancellation policy and five
-streaming lifecycle tests are recorded in the implementation status above.
+Implemented; Linux GitHub Actions validation passed with 76 tests.
+Windows local validation remains pending.
 
 ## Acceptance criteria
 
