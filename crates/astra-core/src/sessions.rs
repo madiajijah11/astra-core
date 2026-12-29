@@ -369,21 +369,30 @@ pub struct TurnFailureCode(String);
 impl TurnFailureCode {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        if value.is_empty() || value.len() > 64 {
-            bail!("turn failure code must contain 1 to 64 ASCII characters");
-        }
-        if !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-        {
-            bail!("turn failure code may contain only ASCII letters, digits, '.', '_' and '-'");
-        }
+        validate_failure_code(&value)?;
         Ok(Self(value))
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_failure_code(&self.0)
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn validate_failure_code(value: &str) -> Result<()> {
+    if value.is_empty() || value.len() > 64 {
+        bail!("turn failure code must contain 1 to 64 ASCII characters");
+    }
+    if !value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        bail!("turn failure code may contain only ASCII letters, digits, '.', '_' and '-'");
+    }
+    Ok(())
 }
 
 /// Durable lifecycle state of one user-to-assistant interaction.
@@ -421,6 +430,9 @@ impl ConversationTurn {
         validate_identifier(self.user_message_id.as_str(), "user_message_id")?;
         if let Some(message_id) = &self.assistant_message_id {
             validate_identifier(message_id.as_str(), "assistant_message_id")?;
+            if message_id == &self.user_message_id {
+                bail!("user and assistant message IDs must be different");
+            }
         }
         if self.created_at_ms < 0 || self.updated_at_ms < self.created_at_ms {
             bail!("conversation turn timestamps are invalid");
@@ -431,8 +443,8 @@ impl ConversationTurn {
 
         match (self.status, &self.assistant_message_id, &self.failure_code) {
             (TurnStatus::Pending, None, None)
-            | (TurnStatus::Completed, Some(_), None)
-            | (TurnStatus::Failed, None, Some(_)) => Ok(()),
+            | (TurnStatus::Completed, Some(_), None) => Ok(()),
+            (TurnStatus::Failed, None, Some(failure_code)) => failure_code.validate(),
             _ => bail!("conversation turn fields do not match its lifecycle status"),
         }
     }
@@ -509,7 +521,7 @@ impl FailTurnRequest {
         if self.failed_at_ms < 0 {
             bail!("failed_at_ms must not be negative");
         }
-        TurnFailureCode::new(self.failure_code.as_str())?;
+        self.failure_code.validate()?;
         Ok(())
     }
 }
@@ -1271,7 +1283,10 @@ mod tests {
         let failed = store.fail_turn(failure.clone()).await.unwrap();
         let retry = store.fail_turn(failure).await.unwrap();
         assert_eq!(failed.status, TurnStatus::Failed);
-        assert_eq!(failed.failure_code.unwrap().as_str(), "provider_timeout");
+        assert_eq!(
+            failed.failure_code.as_ref().unwrap().as_str(),
+            "provider_timeout"
+        );
         assert_eq!(failed.version, 2);
         assert_eq!(failed, retry);
 
