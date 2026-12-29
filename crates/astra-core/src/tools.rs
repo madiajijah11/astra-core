@@ -149,12 +149,8 @@ impl ToolDefinition {
         if self.max_output_bytes == 0 || self.max_output_bytes > MAX_TOOL_OUTPUT_BYTES {
             bail!("tool.max_output_bytes must be between 1 and {MAX_TOOL_OUTPUT_BYTES}");
         }
-        if self.max_concurrent_calls == 0
-            || self.max_concurrent_calls > MAX_TOOL_CONCURRENT_CALLS
-        {
-            bail!(
-                "tool.max_concurrent_calls must be between 1 and {MAX_TOOL_CONCURRENT_CALLS}"
-            );
+        if self.max_concurrent_calls == 0 || self.max_concurrent_calls > MAX_TOOL_CONCURRENT_CALLS {
+            bail!("tool.max_concurrent_calls must be between 1 and {MAX_TOOL_CONCURRENT_CALLS}");
         }
         if self.input_schema.get("type").and_then(Value::as_str) != Some("object") {
             bail!("tool.input_schema root type must be object");
@@ -312,7 +308,6 @@ impl ToolRegistry {
         self.tools.read().await.is_empty()
     }
 }
-
 
 fn validate_registered_input(tool: &RegisteredTool, input: &Value) -> Result<()> {
     if !input.is_object() {
@@ -550,9 +545,8 @@ impl ToolEngine {
             .await
             .ok_or_else(|| ToolExecutionError::new(ToolErrorCode::ToolNotFound, false))?;
 
-        validate_registered_input(&tool, &request.input).map_err(|_| {
-            ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false)
-        })?;
+        validate_registered_input(&tool, &request.input)
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
 
         let started = Instant::now();
         let deadline =
@@ -566,38 +560,34 @@ impl ToolEngine {
             execution_class: tool.definition.execution_class,
         };
 
-        let decision = match tokio::time::timeout_at(
-            deadline,
-            self.policy.authorize(&policy_request),
-        )
-        .await
-        {
-            Ok(Ok(decision)) => decision,
-            Ok(Err(_)) => {
-                let error = ToolExecutionError::new(ToolErrorCode::PolicyUnavailable, false);
-                self.record_failure(
-                    &request.context,
-                    &request.tool_id,
-                    error.code(),
-                    None,
-                    false,
-                )
-                .await?;
-                return Err(error);
-            }
-            Err(_) => {
-                let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
-                self.record_failure(
-                    &request.context,
-                    &request.tool_id,
-                    error.code(),
-                    Some(elapsed_ms(started)),
-                    false,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+        let decision =
+            match tokio::time::timeout_at(deadline, self.policy.authorize(&policy_request)).await {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(_)) => {
+                    let error = ToolExecutionError::new(ToolErrorCode::PolicyUnavailable, false);
+                    self.record_failure(
+                        &request.context,
+                        &request.tool_id,
+                        error.code(),
+                        None,
+                        false,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+                Err(_) => {
+                    let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
+                    self.record_failure(
+                        &request.context,
+                        &request.tool_id,
+                        error.code(),
+                        Some(elapsed_ms(started)),
+                        false,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
 
         match decision {
             ToolPolicyDecision::Allow => {}
@@ -633,39 +623,37 @@ impl ToolEngine {
             }
         }
 
-        let _permit = match tokio::time::timeout_at(
-            deadline,
-            Arc::clone(&tool.semaphore).acquire_owned(),
-        )
-        .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                let error =
-                    ToolExecutionError::new(ToolErrorCode::ConcurrencyUnavailable, false);
-                self.record_failure(
-                    &request.context,
-                    &request.tool_id,
-                    error.code(),
-                    Some(elapsed_ms(started)),
-                    false,
-                )
-                .await?;
-                return Err(error);
-            }
-            Err(_) => {
-                let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
-                self.record_failure(
-                    &request.context,
-                    &request.tool_id,
-                    error.code(),
-                    Some(elapsed_ms(started)),
-                    false,
-                )
-                .await?;
-                return Err(error);
-            }
-        };
+        let _permit =
+            match tokio::time::timeout_at(deadline, Arc::clone(&tool.semaphore).acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    let error =
+                        ToolExecutionError::new(ToolErrorCode::ConcurrencyUnavailable, false);
+                    self.record_failure(
+                        &request.context,
+                        &request.tool_id,
+                        error.code(),
+                        Some(elapsed_ms(started)),
+                        false,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+                Err(_) => {
+                    let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false);
+                    self.record_failure(
+                        &request.context,
+                        &request.tool_id,
+                        error.code(),
+                        Some(elapsed_ms(started)),
+                        false,
+                    )
+                    .await?;
+                    return Err(error);
+                }
+            };
 
         self.record_event(
             audit_event(
@@ -681,8 +669,7 @@ impl ToolEngine {
 
         let handler_result = tokio::time::timeout_at(
             deadline,
-            tool.handler
-                .execute(request.context.clone(), request.input),
+            tool.handler.execute(request.context.clone(), request.input),
         )
         .await;
 
@@ -714,9 +701,8 @@ impl ToolEngine {
             }
         };
 
-        let output_bytes = serde_json::to_vec(&output).map_err(|_| {
-            ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true)
-        })?;
+        let output_bytes = serde_json::to_vec(&output)
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true))?;
         if output_bytes.len() > tool.definition.max_output_bytes {
             let error = ToolExecutionError::new(ToolErrorCode::OutputTooLarge, true);
             self.record_failure(
@@ -813,7 +799,6 @@ fn audit_event(
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
-
 
 #[cfg(test)]
 mod dispatcher_tests {
@@ -969,13 +954,12 @@ mod dispatcher_tests {
         );
         registry.register(handler).await.expect("register tool");
         let audit = Arc::new(InMemoryToolAuditSink::new());
-        let engine = ToolEngine::new(
-            registry,
-            Arc::new(DefaultDenyToolPolicy),
-            audit.clone(),
-        );
+        let engine = ToolEngine::new(registry, Arc::new(DefaultDenyToolPolicy), audit.clone());
 
-        let error = engine.execute(request("lookup", "call-deny")).await.unwrap_err();
+        let error = engine
+            .execute(request("lookup", "call-deny"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::PolicyDenied);
         assert!(!error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1002,7 +986,10 @@ mod dispatcher_tests {
         let audit = Arc::new(InMemoryToolAuditSink::new());
         let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
 
-        let result = engine.execute(request("lookup", "call-allow")).await.unwrap();
+        let result = engine
+            .execute(request("lookup", "call-allow"))
+            .await
+            .unwrap();
         assert_eq!(result.output, json!({"answer": 42}));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(result.call_id.as_str(), "call-allow");
@@ -1031,11 +1018,17 @@ mod dispatcher_tests {
             audit.clone(),
         );
 
-        let error = engine.execute(request("write", "call-approval")).await.unwrap_err();
+        let error = engine
+            .execute(request("write", "call-approval"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::ApprovalRequired);
         assert!(!error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(audit.events().await[0].failure_code, Some(ToolErrorCode::ApprovalRequired));
+        assert_eq!(
+            audit.events().await[0].failure_code,
+            Some(ToolErrorCode::ApprovalRequired)
+        );
     }
 
     #[tokio::test]
@@ -1051,12 +1044,18 @@ mod dispatcher_tests {
         let audit = Arc::new(InMemoryToolAuditSink::new());
         let engine = ToolEngine::new(registry, Arc::new(FailingPolicy), audit.clone());
 
-        let error = engine.execute(request("lookup", "call-policy-error")).await.unwrap_err();
+        let error = engine
+            .execute(request("lookup", "call-policy-error"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::PolicyUnavailable);
         assert!(!error.execution_started());
         assert!(!error.to_string().contains("private"));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(audit.events().await[0].failure_code, Some(ToolErrorCode::PolicyUnavailable));
+        assert_eq!(
+            audit.events().await[0].failure_code,
+            Some(ToolErrorCode::PolicyUnavailable)
+        );
     }
 
     #[tokio::test]
@@ -1075,7 +1074,10 @@ mod dispatcher_tests {
         )]);
         let engine = ToolEngine::new(registry, Arc::new(policy), Arc::new(FailingAudit));
 
-        let error = engine.execute(request("lookup", "call-audit-start")).await.unwrap_err();
+        let error = engine
+            .execute(request("lookup", "call-audit-start"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::AuditUnavailable);
         assert!(!error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1100,11 +1102,17 @@ mod dispatcher_tests {
         let audit = Arc::new(InMemoryToolAuditSink::new());
         let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
 
-        let error = engine.execute(request("lookup", "call-output-limit")).await.unwrap_err();
+        let error = engine
+            .execute(request("lookup", "call-output-limit"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::OutputTooLarge);
         assert!(error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(audit.events().await.last().unwrap().failure_code, Some(ToolErrorCode::OutputTooLarge));
+        assert_eq!(
+            audit.events().await.last().unwrap().failure_code,
+            Some(ToolErrorCode::OutputTooLarge)
+        );
     }
 
     #[tokio::test]
@@ -1126,22 +1134,24 @@ mod dispatcher_tests {
         let audit = Arc::new(InMemoryToolAuditSink::new());
         let engine = ToolEngine::new(registry, Arc::new(policy), audit.clone());
 
-        let error = engine.execute(request("slow", "call-timeout")).await.unwrap_err();
+        let error = engine
+            .execute(request("slow", "call-timeout"))
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), ToolErrorCode::DeadlineExceeded);
         assert!(error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(audit.events().await.last().unwrap().kind, ToolAuditEventKind::Failed);
+        assert_eq!(
+            audit.events().await.last().unwrap().kind,
+            ToolAuditEventKind::Failed
+        );
     }
 
     #[tokio::test]
     async fn handler_errors_are_normalized_and_not_exposed() {
         let registry = ToolRegistry::new();
-        let (handler, calls, _) = controlled_tool(
-            definition("broken"),
-            Duration::ZERO,
-            json!(null),
-            true,
-        );
+        let (handler, calls, _) =
+            controlled_tool(definition("broken"), Duration::ZERO, json!(null), true);
         registry.register(handler).await.expect("register tool");
         let policy = ToolAllowlistPolicy::new([(
             "agent-a".to_owned(),
