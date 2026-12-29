@@ -21,6 +21,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # Fetch the event ref (branch or pull-request merge ref) instead of
+          # requesting an API-created commit SHA as an unadvertised Git ref.
+          ref: ${{ github.ref }}
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
