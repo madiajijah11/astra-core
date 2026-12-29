@@ -12,6 +12,8 @@ research, but they are not runtime dependencies.
   native Agent Engine, and provider-neutral model contracts.
 - `crates/provider-openai-compatible`: separate HTTP adapter implementing the
   core ModelProvider contract for Chat Completions-compatible endpoints.
+- `crates/storage-sqlite`: SQLx-backed durable SQLite adapter for the core
+  SessionStore contract.
 - `apps/cli`: runtime status and configuration validation.
 - `apps/api`: HTTP health endpoint backed by the core runtime.
 - `.github/workflows/ci.yml`: format, test, and Clippy checks.

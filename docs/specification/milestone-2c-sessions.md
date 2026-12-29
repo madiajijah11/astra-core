@@ -155,10 +155,14 @@ Windows local validation passed; see the 2C.1 validation record above.
 
 ### 2C.2 — SQLite persistence adapter
 
-- Separate `astra-storage-sqlite` crate.
-- Versioned migrations and transactional message sequencing.
-- Persistence/reopen, foreign-key, pagination, and concurrent-append tests.
-- Configuration example and storage documentation.
+- Separate `astra-storage-sqlite` crate using SQLx 0.8.6 to preserve the workspace Rust 1.78 MSRV.
+- Versioned schema migration and SQLite WAL configuration.
+- Foreign-key enforcement on every pooled connection and configurable busy timeout.
+- Transactional message sequencing: reserve the active session row before reading the next sequence and inserting the message.
+- Persistence/reopen, metadata round-trip, foreign-key, pagination, archive, and concurrent-append tests.
+- File-backed database paths with automatic parent-directory creation.
+
+Implementation is committed but Windows validation is pending.
 
 ### 2C.3 — Conversation-aware execution
 
