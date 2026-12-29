@@ -495,7 +495,7 @@ impl SessionStore for SqliteSessionStore {
             None => 1,
         };
 
-        let inserted = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO conversation_messages (
                 id, session_id, sequence, role, content, created_at_ms, execution_json
