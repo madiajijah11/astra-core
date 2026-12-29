@@ -782,7 +782,10 @@ mod tests {
                         return Ok(existing.clone());
                     }
                 }
-                bail!("turn '{}' already exists with a conflicting request or terminal status", request.id);
+                bail!(
+                    "turn '{}' already exists with a conflicting request or terminal status",
+                    request.id
+                );
             }
 
             let session = sessions
@@ -856,7 +859,10 @@ mod tests {
             Ok(self.turns.read().await.get(&turn_id).cloned())
         }
 
-        async fn list_pending_turns(&self, query: PendingTurnQuery) -> Result<Vec<ConversationTurn>> {
+        async fn list_pending_turns(
+            &self,
+            query: PendingTurnQuery,
+        ) -> Result<Vec<ConversationTurn>> {
             query.validate()?;
             let turns = self.turns.read().await;
             let mut pending: Vec<_> = turns
@@ -981,6 +987,7 @@ mod tests {
 
         async fn fail_turn(&self, request: FailTurnRequest) -> Result<ConversationTurn> {
             request.validate()?;
+            let mut sessions = self.sessions.write().await;
             let mut turns = self.turns.write().await;
             let turn = turns
                 .get_mut(&request.turn_id)
@@ -999,14 +1006,24 @@ mod tests {
                 bail!("failed_at_ms must not precede turn creation");
             }
 
-            let next_version = turn
+            let session = sessions
+                .get_mut(&turn.session_id)
+                .with_context(|| format!("session '{}' does not exist", turn.session_id))?;
+            let next_session_version = session
+                .version
+                .checked_add(1)
+                .context("session version overflow")?;
+            let next_turn_version = turn
                 .version
                 .checked_add(1)
                 .context("turn version overflow")?;
+
+            session.updated_at_ms = session.updated_at_ms.max(request.failed_at_ms);
+            session.version = next_session_version;
             turn.status = TurnStatus::Failed;
             turn.failure_code = Some(request.failure_code);
             turn.updated_at_ms = request.failed_at_ms;
-            turn.version = next_version;
+            turn.version = next_turn_version;
             turn.validate()?;
             Ok(turn.clone())
         }
@@ -1034,7 +1051,12 @@ mod tests {
 
 
 
-    fn begin_request(turn_id: &str, session_id: &str, message_id: &str, content: &str) -> BeginTurnRequest {
+    fn begin_request(
+        turn_id: &str,
+        session_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> BeginTurnRequest {
         BeginTurnRequest {
             id: TurnId::new(turn_id).unwrap(),
             session_id: SessionId::new(session_id).unwrap(),
