@@ -1738,14 +1738,11 @@ mod tests {
             })
         }
 
-        async fn stream(
-            &self,
-            request: ModelRequest,
-        ) -> Result<crate::agent::ModelEventStream> {
+        async fn stream(&self, request: ModelRequest) -> Result<crate::agent::ModelEventStream> {
             self.requests.lock().await.push(request);
             match *self.stream_behavior.lock().await {
-                ConversationMockStreamBehavior::Normal => Ok(Box::pin(
-                    futures_util::stream::iter(vec![
+                ConversationMockStreamBehavior::Normal => {
+                    Ok(Box::pin(futures_util::stream::iter(vec![
                         Ok(ModelStreamEvent::TextDelta("Generated ".into())),
                         Ok(ModelStreamEvent::TextDelta("streamed answer".into())),
                         Ok(ModelStreamEvent::Completed {
@@ -1755,22 +1752,22 @@ mod tests {
                                 output_tokens: 5,
                             }),
                         }),
-                    ]),
-                )),
+                    ])))
+                }
                 ConversationMockStreamBehavior::FailToStart => {
                     bail!("mock stream failed with a private diagnostic")
                 }
-                ConversationMockStreamBehavior::StallAfterDelta => Ok(Box::pin(
-                    async_stream::stream! {
+                ConversationMockStreamBehavior::StallAfterDelta => {
+                    Ok(Box::pin(async_stream::stream! {
                         yield Ok(ModelStreamEvent::TextDelta("partial".into()));
                         std::future::pending::<()>().await;
-                    },
-                )),
-                ConversationMockStreamBehavior::EndWithoutCompletion => Ok(Box::pin(
-                    futures_util::stream::iter(vec![Ok(ModelStreamEvent::TextDelta(
-                        "partial".into(),
-                    ))]),
-                )),
+                    }))
+                }
+                ConversationMockStreamBehavior::EndWithoutCompletion => {
+                    Ok(Box::pin(futures_util::stream::iter(vec![Ok(
+                        ModelStreamEvent::TextDelta("partial".into()),
+                    )])))
+                }
             }
         }
     }
@@ -2114,16 +2111,15 @@ mod tests {
         assert_eq!(persisted[3].content, "Generated streamed answer");
         assert_eq!(persisted[3].role, ConversationRole::Assistant);
         assert_eq!(
-            persisted[3]
-                .execution
-                .as_ref()
-                .unwrap()
-                .provider_id,
+            persisted[3].execution.as_ref().unwrap().provider_id,
             "conversation-mock"
         );
         let requests = provider.requests.lock().await;
         assert_eq!(requests[0].messages.len(), 4);
-        assert_eq!(requests[0].messages[0].role, crate::agent::MessageRole::System);
+        assert_eq!(
+            requests[0].messages[0].role,
+            crate::agent::MessageRole::System
+        );
         assert_eq!(requests[0].messages[1].content, "Earlier streaming context");
         assert_eq!(requests[0].messages[2].content, "Earlier streaming answer");
         assert_eq!(requests[0].messages[3].content, "Stream this answer");
@@ -2137,8 +2133,7 @@ mod tests {
             .await
             .unwrap();
         let (service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
-        *provider.stream_behavior.lock().await =
-            ConversationMockStreamBehavior::StallAfterDelta;
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::StallAfterDelta;
         let request = conversation_request(
             "turn-stream-resume",
             "user-stream-resume",
@@ -2205,8 +2200,7 @@ mod tests {
             .unwrap();
         let (service, provider) =
             conversation_service_with_timeout(Arc::clone(&store), false, 10, 1).await;
-        *provider.stream_behavior.lock().await =
-            ConversationMockStreamBehavior::StallAfterDelta;
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::StallAfterDelta;
         let request = conversation_request(
             "turn-stream-timeout",
             "user-stream-timeout",
@@ -2329,5 +2323,4 @@ mod tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(provider.requests.lock().await.len(), 1);
     }
-
 }

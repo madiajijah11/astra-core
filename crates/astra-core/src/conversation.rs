@@ -88,7 +88,7 @@ pub struct ConversationResponse {
 #[derive(Debug, Clone)]
 pub enum ConversationStreamEvent {
     TextDelta(String),
-    Completed(ConversationResponse),
+    Completed(Box<ConversationResponse>),
 }
 
 /// Owned stream returned by ConversationService::run_stream.
@@ -339,10 +339,7 @@ impl ConversationService {
 
         let completed_messages = self
             .store
-            .list_completed_turn_messages(
-                session.id.clone(),
-                self.config.history_turn_limit,
-            )
+            .list_completed_turn_messages(session.id.clone(), self.config.history_turn_limit)
             .await
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
@@ -451,10 +448,10 @@ impl ConversationService {
                         match completion {
                             Ok(completed) if completed.status == TurnStatus::Completed => {
                                 yield Ok(ConversationStreamEvent::Completed(
-                                    ConversationResponse {
+                                    Box::new(ConversationResponse {
                                         turn: completed,
                                         execution,
-                                    },
+                                    }),
                                 ));
                             }
                             Ok(_) => {
