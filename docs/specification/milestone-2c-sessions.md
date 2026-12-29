@@ -110,6 +110,25 @@ blindly send an unlimited session transcript to a model. A simple configurable
 message window is acceptable for this milestone; advanced token-budgeting and
 summarization belong to the future Context/Memory Engine.
 
+## 2C.1 implementation status
+
+The initial provider-neutral domain and storage port are committed in
+`crates/astra-core/src/sessions.rs`:
+
+- Validated `SessionId` and `MessageId` value types.
+- Active/archived session metadata with timestamps and a version counter.
+- Persistable user/assistant message roles and normalized assistant execution metadata.
+- Append inputs with store-assigned, one-based message sequence numbers.
+- Bounded session and message pagination (maximum 100 records per page).
+- An asynchronous `SessionStore` contract with create, get, list, archive,
+  append, and ordered history operations.
+- Unit tests using a test-only in-memory implementation, including concurrent
+  appends and archival behavior.
+
+This is the storage contract only. No SQLite backend, conversation execution
+service, streaming turn recovery, or session HTTP API is implemented yet.
+Windows local validation is pending for this initial 2C.1 code.
+
 ## Suggested implementation slices
 
 ### 2C.1 — Domain and storage contract

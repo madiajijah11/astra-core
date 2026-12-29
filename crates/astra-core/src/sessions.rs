@@ -286,12 +286,8 @@ impl Default for SessionListQuery {
 
 impl SessionListQuery {
     pub fn validate(&self) -> Result<()> {
-        if self
-            .agent_id
-            .as_ref()
-            .is_some_and(|agent_id| agent_id.trim().is_empty())
-        {
-            bail!("session query agent_id must not be empty");
+        if let Some(agent_id) = &self.agent_id {
+            validate_identifier(agent_id, "agent_id")?;
         }
         validate_page_size(self.limit)
     }
@@ -322,8 +318,10 @@ fn validate_page_size(limit: u32) -> Result<()> {
 
 /// Persistence port owned by Astra Core.
 ///
-/// Implementations must allocate message sequence numbers and append the message
-/// atomically. Messages are append-only; session archival prevents later appends.
+/// Implementations must validate all inputs, allocate message sequence numbers,
+/// and append the message atomically. Session listings are ordered by
+/// (created_at_ms, id); message listings are ordered by ascending sequence.
+/// Messages are append-only; session archival prevents later appends.
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn create_session(&self, session: NewSession) -> Result<Session>;
