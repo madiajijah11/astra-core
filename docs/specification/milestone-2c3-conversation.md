@@ -193,7 +193,17 @@ Implemented in `astra-core` and `astra-storage-sqlite`:
 - Tests cover bounded recent history, successful persistence, failure persistence
   without assistant output, and pending-turn resume.
 
-Windows formatting, workspace tests, and Clippy validation for 2C.3.3 are pending.
+### 2C.3.3 GitHub Actions validation record
+
+Validated on Linux by GitHub Actions using Rust 1.100.1:
+
+- Formatting: passed.
+- Workspace tests: passed, 71 tests total (1 API, 43 astra-core,
+  7 provider adapter, 20 SQLite adapter).
+- Clippy with warnings denied: passed.
+- Workflow run: [CI run #66](https://github.com/madiajijah11/astra-core/actions/runs/52538876517).
+
+Windows local validation remains pending.
 
 ## 2C.3.1 implementation status
 
@@ -247,8 +257,8 @@ Implementation is committed; Windows local validation is pending.
 - AgentEngine execution with the registered system prompt and historical messages.
 - Persisted success/failure and exact-request restart/resume behavior.
 
-Implementation is committed; Windows validation is pending. The new service and
-history-query tests raise the expected workspace total to 71 tests.
+Implementation is committed; Linux GitHub Actions validation passed with 71 tests.
+Windows local validation remains pending.
 
 ### 2C.3.4 — Streaming ConversationService
 
