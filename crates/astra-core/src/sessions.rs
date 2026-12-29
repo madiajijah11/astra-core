@@ -346,6 +346,7 @@ pub fn compare_sessions(left: &Session, right: &Session) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use std::{collections::BTreeMap, sync::Arc};
     use tokio::sync::RwLock;
 
