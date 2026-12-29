@@ -321,7 +321,7 @@ impl SessionStore for SqliteSessionStore {
         )
         .bind(session.id.as_str())
         .bind(&session.agent_id)
-.bind(session.title.as_deref())
+        .bind(session.title.as_deref())
         .bind(session.created_at_ms)
         .execute(&self.pool)
         .await
