@@ -332,3 +332,31 @@ Windows local validation remains pending.
 - Semantic memory, retrieval, and summarization.
 - WebSocket/API exposure.
 - End-user identity and multi-tenant authorization.
+
+## 2C.3.3–2C.3.4 Windows local validation record
+
+The earlier statements that Windows validation was pending are superseded by this
+completed local validation record. The full workspace, including both the
+non-streaming and streaming ConversationService slices, was validated locally on
+Windows 11 with Rust/Cargo 1.100.1.
+
+- Formatting: passed.
+- Workspace tests: passed, **76 tests total**:
+  - API: 1
+  - astra-core: 48
+  - provider adapter: 7
+  - SQLite adapter: 20
+- Clippy with warnings denied: passed.
+- CLI status: passed; configuration reported valid and runtime state was
+  `not started`, as expected for the status command.
+- Example configuration validation: passed.
+- Validation script: `All local validation commands passed.`
+
+This closes Windows validation for 2C.3.3 and 2C.3.4. The workspace test run
+includes the durable-turn lifecycle, history-aware non-streaming execution,
+stream completion persistence, timeout, premature EOF, drop/cancellation, and
+pending-turn resume coverage described above.
+
+The latest full Linux CI run is [workflow run #71](https://github.com/madiajijah11/astra-core/actions/runs/52541082786),
+which also passed formatting, all 76 workspace tests, and Clippy with warnings
+denied using Rust 1.100.1.
