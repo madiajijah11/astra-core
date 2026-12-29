@@ -142,12 +142,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .json(&body)
             .send()
             .await
-            .with_context(|| {
-                format!(
-                    "provider '{}' HTTP request failed",
-                    self.provider_id
-                )
-            })?;
+            .with_context(|| format!("provider '{}' HTTP request failed", self.provider_id))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -409,8 +404,7 @@ mod tests {
                 "total_tokens": 28
             }
         });
-        let (base_url, state, server) =
-            start_mock_server(StatusCode::OK, response_body).await;
+        let (base_url, state, server) = start_mock_server(StatusCode::OK, response_body).await;
 
         let provider = OpenAiCompatibleProvider::with_api_key(
             config(base_url),
