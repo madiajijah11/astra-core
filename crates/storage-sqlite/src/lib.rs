@@ -743,6 +743,24 @@ async fn verify_turn_fencing_token_in_transaction(
     Ok(())
 }
 
+async fn verify_tool_event_fence_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    event: &ToolAuditEvent,
+) -> Result<()> {
+    event.validate_fence()?;
+    if let (Some(turn_id), Some(fencing_token)) = (&event.turn_id, event.fencing_token) {
+        reserve_turn_writer(transaction, turn_id.as_str()).await?;
+        verify_turn_fencing_token_in_transaction(
+            transaction,
+            turn_id,
+            fencing_token,
+            sqlite_integer(event.occurred_at_ms, "tool event timestamp")?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn verify_turn_lease_in_transaction(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     lease: &ConversationTurnLease,
@@ -2015,6 +2033,7 @@ impl SqliteSessionStore {
         event: &ToolAuditEvent,
         status: ToolExecutionLedgerStatus,
     ) -> Result<()> {
+        event.validate_fence()?;
         let first_seen_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
         let duration_ms = event
             .duration_ms
@@ -2023,6 +2042,8 @@ impl SqliteSessionStore {
         let failure_code = event.failure_code.map(tool_error_code_to_db);
         let resolution: Option<&str> = None;
 
+        let mut transaction = self.pool.begin().await?;
+        verify_tool_event_fence_in_transaction(&mut transaction, event).await?;
         sqlx::query(
             r#"
             INSERT INTO tool_execution_ledger (
@@ -2041,9 +2062,13 @@ impl SqliteSessionStore {
         .bind(failure_code)
         .bind(i64::from(event.execution_started))
         .bind(resolution)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .context("tool call ID is already present in the durable execution ledger")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit durable tool execution start")?;
         Ok(())
     }
 
@@ -2052,12 +2077,16 @@ impl SqliteSessionStore {
         event: &ToolAuditEvent,
         status: ToolExecutionLedgerStatus,
     ) -> Result<()> {
+        event.validate_fence()?;
         let updated_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
         let duration_ms = event
             .duration_ms
             .map(|value| sqlite_integer(value, "tool execution duration"))
             .transpose()?;
         let failure_code = event.failure_code.map(tool_error_code_to_db);
+
+        let mut transaction = self.pool.begin().await?;
+        verify_tool_event_fence_in_transaction(&mut transaction, event).await?;
         let result = sqlx::query(
             r#"
             UPDATE tool_execution_ledger
@@ -2077,19 +2106,30 @@ impl SqliteSessionStore {
         .bind(updated_at_ms)
         .bind(duration_ms)
         .bind(failure_code)
-        .execute(&self.pool)
+        .execute(&mut *transaction)
         .await
         .context("failed to finalize durable tool execution")?;
 
         if result.rows_affected() == 1 {
+            transaction
+                .commit()
+                .await
+                .context("failed to commit durable tool execution transition")?;
             return Ok(());
         }
 
-        // A terminal write can be retried after an uncertain database response.
-        // Accept only the exact same terminal record; never overwrite another state.
-        let existing = self.read_tool_execution(&event.call_id).await?;
+        // Exact retries are accepted only while the same worker fence remains current.
+        let existing = sqlx::query(&format!(
+            "SELECT {TOOL_EXECUTION_LEDGER_COLUMNS}
+             FROM tool_execution_ledger WHERE call_id = ?1"
+        ))
+        .bind(event.call_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to verify existing durable tool execution")?
+        .map(tool_execution_ledger_record_from_row)
+        .transpose()?;
         if let Some(record) = existing {
-            let expected_resolution = None;
             if record.tool_id == event.tool_id
                 && record.agent_id == event.agent_id
                 && record.session_id == event.session_id
@@ -2098,13 +2138,15 @@ impl SqliteSessionStore {
                 && record.duration_ms == event.duration_ms
                 && record.failure_code == event.failure_code
                 && record.execution_started == event.execution_started
-                && record.resolution == expected_resolution
+                && record.resolution.is_none()
             {
+                transaction.commit().await?;
                 return Ok(());
             }
         }
         bail!("tool execution has no matching Started record or has a different terminal state")
     }
+
 }
 
 impl SqliteSessionStore {
@@ -2658,6 +2700,13 @@ impl ToolAuditSink for SqliteSessionStore {
         {
             bail!("atomic result checkpoint requires a valid Completed event");
         }
+        event.validate_fence()?;
+        match (&event.turn_id, event.fencing_token, checkpoint.fencing_token) {
+            (None, None, None) => {}
+            (Some(event_turn_id), Some(event_token), Some(checkpoint_token))
+                if event_turn_id == &checkpoint.turn_id && event_token == checkpoint_token => {}
+            _ => bail!("Completed event fence does not match its tool result checkpoint"),
+        }
         let updated_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
         let duration_ms = sqlite_integer(
             event
@@ -2784,6 +2833,7 @@ impl ToolAuditSink for SqliteSessionStore {
         if let Some(session_id) = &event.session_id {
             SessionId::new(session_id.as_str())?;
         }
+        event.validate_fence()?;
         sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
 
         match event.kind {
@@ -2894,6 +2944,59 @@ impl ToolExecutionLedger for SqliteSessionStore {
         if result.rows_affected() == 0 && record.status != ToolExecutionLedgerStatus::Unknown {
             bail!("only Started tool executions can be marked interrupted");
         }
+        Ok(record)
+    }
+
+    async fn mark_interrupted_with_lease(
+        &self,
+        call_id: ToolCallId,
+        interrupted_at_ms: u64,
+        lease: ConversationTurnLease,
+    ) -> Result<ToolExecutionLedgerRecord> {
+        lease.validate()?;
+        let interrupted_at_ms = sqlite_integer(interrupted_at_ms, "interrupted_at_ms")?;
+        let expected_prefix = format!("{}-tool-", lease.turn_id.as_str());
+        if !call_id.as_str().starts_with(&expected_prefix) {
+            bail!("tool execution call ID is not bound to the supplied conversation turn");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        reserve_turn_writer(&mut transaction, lease.turn_id.as_str()).await?;
+        verify_turn_lease_in_transaction(&mut transaction, &lease, interrupted_at_ms).await?;
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE tool_execution_ledger
+            SET status = 'unknown', updated_at_ms = ?2
+            WHERE call_id = ?1 AND status = 'started' AND ?2 >= first_seen_at_ms
+            "#,
+        )
+        .bind(call_id.as_str())
+        .bind(interrupted_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to mark fenced interrupted tool execution")?;
+
+        let row = sqlx::query(&format!(
+            "SELECT {TOOL_EXECUTION_LEDGER_COLUMNS}
+             FROM tool_execution_ledger WHERE call_id = ?1"
+        ))
+        .bind(call_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to read fenced interrupted tool execution")?
+        .with_context(|| format!("tool execution '{}' does not exist", call_id))?;
+        let record = tool_execution_ledger_record_from_row(row)?;
+        if updated.rows_affected() == 0
+            && (record.status != ToolExecutionLedgerStatus::Unknown
+                || record.updated_at_ms != interrupted_at_ms as u64)
+        {
+            bail!("only the matching Started tool execution can be marked Unknown");
+        }
+        transaction
+            .commit()
+            .await
+            .context("failed to commit fenced interrupted tool execution")?;
         Ok(record)
     }
 

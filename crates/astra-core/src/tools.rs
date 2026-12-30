@@ -895,6 +895,18 @@ pub trait ToolExecutionLedger: ToolAuditSink {
         interrupted_at_ms: u64,
     ) -> Result<ToolExecutionLedgerRecord>;
 
+    /// Atomically mark an interrupted call Unknown only while the supplied
+    /// conversation lease fence is still current. Durable adapters must override
+    /// this; the default rejects recovery rather than performing an unfenced write.
+    async fn mark_interrupted_with_lease(
+        &self,
+        _call_id: ToolCallId,
+        _interrupted_at_ms: u64,
+        _lease: ConversationTurnLease,
+    ) -> Result<ToolExecutionLedgerRecord> {
+        bail!("execution ledger does not support lease-fenced interruption")
+    }
+
     async fn reconcile_unknown(
         &self,
         call_id: ToolCallId,
@@ -2054,6 +2066,9 @@ impl ToolEngine {
         event: ToolAuditEvent,
         execution_started: bool,
     ) -> std::result::Result<(), ToolExecutionError> {
+        event
+            .validate_fence()
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, execution_started))?;
         match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, self.audit.record(event)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(ToolExecutionError::new(

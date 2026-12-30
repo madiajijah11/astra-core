@@ -148,7 +148,11 @@ impl ConversationRecoveryCoordinator {
             let interrupted_at_ms =
                 u64::try_from(now_ms).context("recovery timestamp exceeds ledger range")?;
             self.ledger
-                .mark_interrupted(record.call_id.clone(), interrupted_at_ms)
+                .mark_interrupted_with_lease(
+                    record.call_id.clone(),
+                    interrupted_at_ms,
+                    lease.clone(),
+                )
                 .await
                 .with_context(|| {
                     format!(
