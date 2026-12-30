@@ -166,3 +166,26 @@ Every push and pull request to `main` runs the workspace checks on:
 Both runners use Rust 1.100.1 and run formatting, the complete workspace test
 suite, and Clippy with warnings denied. A local Windows validation run remains
 useful at milestone boundaries, but is no longer required for every commit.
+
+## Durable Tool Execution & Recovery — Milestone 2C.6
+
+The SQLite adapter now implements Astra's durable tool-execution ledger and
+sanitized audit sink:
+
+- A call ID is a single-use execution identity. SQLite rejects any second
+  Started event with the same ID before the handler is invoked.
+- Started is committed before handler execution. Completed and Failed are
+  recorded as terminal transitions.
+- A Started row left after a process interruption is unresolved, not presumed
+  failed. It can be marked Unknown and explicitly reconciled by an operator.
+- Conversation tool-use call IDs are scoped to the durable TurnId and ordinal,
+  so retries of the same logical turn do not receive fresh execution identities.
+- Ledger storage contains no raw input, output, credentials, or handler
+  diagnostics. It stores only call/tool/agent/session identity, state, timestamps,
+  duration, and safe failure or reconciliation codes.
+
+This is at-most-once admission per call ID, not exactly-once execution of an
+external side effect. The ledger never automatically retries or replays an
+Unknown execution. Before marking a record interrupted, the owner must ensure
+the old worker is no longer active. Human approval and model exposure of
+side-effecting tools remain separate milestones.

@@ -68,3 +68,22 @@ The complete loop is bounded by the agent profile timeout and hard ceilings for
 tool rounds, calls per response, total calls, and exposed definitions. ConversationService
 integrates this only through an explicit opt-in constructor; existing text-only
 and streaming paths retain their current behavior.
+
+## ADR-008: Durable tool execution ledger and explicit recovery
+
+Status: Accepted for Milestone 2C.6
+
+Tool execution audit must be durable before the handler is invoked. The durable
+ledger uses a globally unique, stable ToolCallId as a single-use execution
+identity. A duplicate Started record is rejected before handler execution.
+
+The ledger persists only sanitized execution metadata and state; it does not
+store raw inputs, outputs, credentials, or handler diagnostics. A Started record
+left by a process interruption is ambiguous and must not be retried automatically.
+Recovery requires confirming that the previous worker is inactive, marking the
+record Unknown, and recording an explicit external reconciliation. A reconciled
+call ID remains consumed.
+
+This design guarantees at-most-once admission per call ID, not exactly-once
+external effects. Model-mediated side-effecting tools remain disabled pending
+a separate approval/exposure design.

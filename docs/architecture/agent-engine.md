@@ -139,3 +139,33 @@ The streaming `run_stream()` path remains text-only. Side-effecting tools are
 excluded from model discovery, even when the policy allowlist contains them.
 This avoids introducing model-driven external side effects before a durable
 execution ledger and recovery/idempotency design exist.
+
+## Durable native-tool execution ledger
+
+Milestone 2C.6 adds a durable ledger through the existing ToolAuditSink boundary.
+The SQLite session store implements both ToolAuditSink and ToolExecutionLedger,
+so an application can share the same database pool for conversation state and
+tool execution records.
+
+The Tool Engine persists Started before invoking a handler. A durable sink uses
+ToolCallId as a unique, single-use execution identity. A duplicate Started event
+is rejected; ToolEngine therefore does not invoke the handler a second time for
+the same identity. Completed, Failed, and Denied events create terminal states
+or transition an existing Started record.
+
+If a process stops after Started, the durable record remains Started. This is
+deliberately ambiguous: the handler may not have begun, may have completed an
+external effect, or may have stopped partway through. Recovery never retries
+automatically. After confirming the prior worker is no longer active, a recovery
+operator can mark the record Unknown and reconcile it as confirmed completed,
+failed, or not executed. The call ID remains consumed after reconciliation.
+
+Conversation tool-use call IDs are derived from the durable conversation TurnId
+and call ordinal, not provider-generated call IDs. Repeating a request for the
+same pending turn therefore reuses the same execution identities. A different
+logical operation must receive a new scope.
+
+This ledger provides at-most-once admission for one call ID, not exactly-once
+external effects. It stores no tool input/output payloads, secrets, or raw
+handler diagnostics. Side-effecting tools remain filtered from model discovery
+until a separate approval and safe exposure milestone.

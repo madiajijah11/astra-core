@@ -3017,4 +3017,99 @@ mod tests {
         assert!(!record.execution_started);
         assert_eq!(record.failure_code, Some(ToolErrorCode::PolicyDenied));
     }
+
+    struct CountingLedgerTool {
+        definition: astra_core::ToolDefinition,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl astra_core::ToolHandler for CountingLedgerTool {
+        fn definition(&self) -> &astra_core::ToolDefinition {
+            &self.definition
+        }
+
+        async fn execute(
+            &self,
+            _context: astra_core::ToolExecutionContext,
+            _input: serde_json::Value,
+        ) -> anyhow::Result<serde_json::Value> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::json!({"captured": true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_engine_rejects_replayed_call_id_before_handler_runs_again() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(open_store(&directory).await);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let tool_id = ToolId::new("payments.capture").unwrap();
+        let definition = astra_core::ToolDefinition {
+            id: tool_id.clone(),
+            name: "Payment capture".into(),
+            description: "Capture a test payment.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "amount": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["amount"],
+                "additionalProperties": false
+            }),
+            execution_class: astra_core::ToolExecutionClass::SideEffecting,
+            timeout_ms: 5_000,
+            max_input_bytes: 1_024,
+            max_output_bytes: 1_024,
+            max_concurrent_calls: 1,
+        };
+        let registry = astra_core::ToolRegistry::new();
+        registry
+            .register(Arc::new(CountingLedgerTool {
+                definition,
+                calls: Arc::clone(&calls),
+            }))
+            .await
+            .unwrap();
+
+        let policy: Arc<dyn astra_core::ToolPolicy> =
+            Arc::new(astra_core::ToolAllowlistPolicy::new([(
+                "assistant".into(),
+                tool_id.clone(),
+            )]));
+        let audit: Arc<dyn astra_core::ToolAuditSink> = store.clone();
+        let engine = astra_core::ToolEngine::new(registry, policy, audit);
+
+        let request = || astra_core::ToolExecutionRequest {
+            tool_id: tool_id.clone(),
+            context: astra_core::ToolExecutionContext {
+                call_id: ToolCallId::new("turn-payment-tool-1").unwrap(),
+                agent_id: "assistant".into(),
+                session_id: None,
+            },
+            input: serde_json::json!({"amount": 25}),
+        };
+
+        let first = engine.execute(request()).await.unwrap();
+        assert_eq!(first.output, serde_json::json!({"captured": true}));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let replay = engine.execute(request()).await.unwrap_err();
+        assert_eq!(replay.code(), astra_core::ToolErrorCode::AuditUnavailable);
+        assert!(!replay.execution_started());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let record = astra_core::ToolExecutionLedger::get_execution(
+            store.as_ref(),
+            ToolCallId::new("turn-payment-tool-1").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            record.status,
+            astra_core::ToolExecutionLedgerStatus::Completed
+        );
+    }
+
 }
