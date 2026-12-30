@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     FinishReason, ModelEventStream, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent,
-    TokenUsage,
+    ModelToolCall, TokenUsage,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -135,12 +135,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
             bail!("max_output_tokens must be greater than zero");
         }
 
+        let messages = build_chat_messages(&request);
+        let tool_definitions = build_chat_tools(&request);
         let body = ChatCompletionRequest {
             model: &request.model,
-            messages: &request.messages,
+            messages: &messages,
             temperature: request.temperature,
             max_tokens: request.max_output_tokens,
             stream: false,
+            tools: (!tool_definitions.is_empty()).then_some(tool_definitions.as_slice()),
         };
 
         let response = self
@@ -186,22 +189,51 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .into_iter()
             .next()
             .context("provider response did not contain any choices")?;
-        let content = choice
+        let message = choice
             .message
-            .and_then(|message| message.content)
-            .context("provider response did not contain text message content")?;
+            .context("provider response did not contain an assistant message")?;
+        let tool_calls = message
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|call| {
+                if call.call_type != "function" {
+                    bail!("provider returned an unsupported tool-call type");
+                }
+                let arguments: Value = serde_json::from_str(&call.function.arguments)
+                    .context("provider returned invalid JSON tool-call arguments")?;
+                if !arguments.is_object() {
+                    bail!("provider tool-call arguments must be a JSON object");
+                }
+                Ok(ModelToolCall {
+                    id: call.id,
+                    name: call.function.name,
+                    arguments,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        if message.content.as_deref().unwrap_or_default().trim().is_empty()
+            && tool_calls.is_empty()
+        {
+            bail!("provider response did not contain text or tool calls");
+        }
 
         Ok(ModelResponse {
-            content,
+            content: message.content.unwrap_or_default(),
             finish_reason: normalize_finish_reason(choice.finish_reason.as_deref()),
             usage: payload.usage.map(|usage| TokenUsage {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: usage.completion_tokens,
             }),
+            tool_calls,
         })
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelEventStream> {
+        if !request.tools.is_empty() || !request.tool_exchanges.is_empty() {
+            bail!("streaming tool calls are not supported by this provider adapter yet");
+        }
         if request.model.trim().is_empty() {
             bail!("model name must not be empty");
         }
@@ -212,12 +244,14 @@ impl ModelProvider for OpenAiCompatibleProvider {
             bail!("max_output_tokens must be greater than zero");
         }
 
+        let messages = build_chat_messages(&request);
         let body = ChatCompletionRequest {
             model: &request.model,
-            messages: &request.messages,
+            messages: &messages,
             temperature: request.temperature,
             max_tokens: request.max_output_tokens,
             stream: true,
+            tools: None,
         };
 
         let response = self
@@ -334,11 +368,86 @@ impl ModelProvider for OpenAiCompatibleProvider {
 #[derive(Serialize)]
 struct ChatCompletionRequest<'a> {
     model: &'a str,
-    messages: &'a [astra_core::ModelMessage],
+    messages: &'a [Value],
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
     max_tokens: u32,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [Value]>,
+}
+
+fn build_chat_messages(request: &ModelRequest) -> Vec<Value> {
+    let mut messages = request
+        .messages
+        .iter()
+        .map(|message| {
+            let role = match message.role {
+                astra_core::MessageRole::System => "system",
+                astra_core::MessageRole::User => "user",
+                astra_core::MessageRole::Assistant => "assistant",
+            };
+            json!({
+                "role": role,
+                "content": message.content
+            })
+        })
+        .collect::<Vec<_>>();
+
+    for exchange in &request.tool_exchanges {
+        let tool_calls = exchange
+            .tool_calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": serde_json::to_string(&call.arguments)
+                            .unwrap_or_else(|_| "{}".to_owned())
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        messages.push(json!({
+            "role": "assistant",
+            "content": if exchange.assistant_content.is_empty() {
+                Value::Null
+            } else {
+                json!(exchange.assistant_content)
+            },
+            "tool_calls": tool_calls
+        }));
+
+        for result in &exchange.results {
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": result.tool_call_id,
+                "name": result.name,
+                "content": result.content
+            }));
+        }
+    }
+
+    messages
+}
+
+fn build_chat_tools(request: &ModelRequest) -> Vec<Value> {
+    request
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters
+                }
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -357,6 +466,22 @@ struct ChatCompletionChoice {
 #[derive(Deserialize)]
 struct ChatCompletionMessage {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ChatCompletionToolCall>>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionToolCall {
+    id: String,
+    #[serde(rename = "type")]
+    call_type: String,
+    function: ChatCompletionToolFunction,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionToolFunction {
+    name: String,
+    arguments: String,
 }
 
 #[derive(Deserialize)]
@@ -772,6 +897,8 @@ mod tests {
                 }],
                 temperature: None,
                 max_output_tokens: 32,
+                tools: Vec::new(),
+                tool_exchanges: Vec::new(),
             })
             .await
             .unwrap_err()
