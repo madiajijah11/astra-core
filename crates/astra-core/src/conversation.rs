@@ -7,7 +7,8 @@ use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
     CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
-    ConversationTurnStore, FailTurnRequest, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
+    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, MessageId, MessageRole,
+    ModelMessage, ModelStreamEvent,
     NewConversationMessage, SessionId, SessionStatus, ToolEngine, ToolErrorCode, ToolId,
     TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
@@ -17,7 +18,10 @@ use futures_util::StreamExt;
 use std::{
     collections::HashSet,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -130,6 +134,7 @@ pub struct ConversationService {
     store: Arc<dyn ConversationTurnStore>,
     config: ConversationServiceConfig,
     active_sessions: Arc<Mutex<HashSet<SessionId>>>,
+    worker_id: String,
 }
 
 struct ActiveSessionGuard {
@@ -163,6 +168,7 @@ impl ConversationService {
             store,
             config,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
+            worker_id: new_conversation_worker_id(),
         })
     }
 
@@ -202,6 +208,41 @@ impl ConversationService {
             session_id: session_id.clone(),
         })
     }
+
+    async fn claim_turn_lease(&self, turn: &ConversationTurn) -> Result<ConversationTurnLease> {
+        let timeout_seconds = self
+            .engine
+            .agent_timeout_seconds(&turn.agent_id)
+            .await
+            .context("failed to resolve conversation worker lease duration")?;
+        let ttl_ms = timeout_seconds
+            .checked_mul(1_000)
+            .and_then(|value| value.checked_add(30_000))
+            .context("conversation worker lease duration overflow")?;
+        if ttl_ms > 86_400_000 {
+            bail!("agent timeout exceeds the maximum 24-hour conversation worker lease");
+        }
+        let now_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
+        self.store
+            .claim_turn_lease(
+                turn.id.clone(),
+                self.worker_id.clone(),
+                now_ms,
+                i64::try_from(ttl_ms).context("conversation lease TTL exceeds storage range")?,
+            )
+            .await
+            .context("failed to claim durable conversation worker lease")
+    }
+
+    async fn release_turn_lease(&self, lease: &ConversationTurnLease) -> Result<()> {
+        let released_at_ms = unix_timestamp_ms()?.max(lease.acquired_at_ms);
+        self.store
+            .release_turn_lease(lease.clone(), released_at_ms)
+            .await
+            .context("failed to release durable conversation worker lease")?;
+        Ok(())
+    }
+
 
     /// Execute a conversation turn, persisting the user input before model execution
     /// and the assistant result atomically with the completed turn.
@@ -256,6 +297,8 @@ impl ConversationService {
             .await
             .context("failed to begin or resume durable conversation turn")?;
 
+        let lease = self.claim_turn_lease(&turn).await?;
+
         // This query returns only message pairs attached to completed turns.
         // Pending and failed user inputs never enter model context.
         let completed_messages = self
@@ -289,7 +332,7 @@ impl ConversationService {
         let execution = match execution_result {
             Ok(result) => result,
             Err(error) => {
-                self.fail_pending_turn(&turn, "agent_execution_failed")
+                self.fail_pending_turn(&turn, &lease, "agent_execution_failed")
                     .await
                     .context("agent execution failed and its turn could not be marked failed")?;
                 return Err(error).context("conversation agent execution failed");
@@ -297,7 +340,7 @@ impl ConversationService {
         };
 
         if execution.output.trim().is_empty() {
-            self.fail_pending_turn(&turn, "empty_model_response")
+            self.fail_pending_turn(&turn, &lease, "empty_model_response")
                 .await
                 .context("empty model response and its turn could not be marked failed")?;
             bail!("agent returned an empty assistant response");
@@ -306,7 +349,7 @@ impl ConversationService {
         let completed_at_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
         let completed = self
             .store
-            .complete_turn(CompleteTurnRequest {
+            .complete_turn_with_lease(CompleteTurnRequest {
                 turn_id: turn.id.clone(),
                 assistant_message: NewConversationMessage {
                     id: request.assistant_message_id,
@@ -322,13 +365,14 @@ impl ConversationService {
                     }),
                 },
                 completed_at_ms,
-            })
+            }, lease.clone())
             .await
             .context("failed to atomically persist assistant response and complete turn")?;
 
         if completed.status != TurnStatus::Completed {
             bail!("storage returned a non-completed turn after successful completion");
         }
+        let _ = self.release_turn_lease(&lease).await;
 
         Ok(ConversationResponse {
             turn: completed,
@@ -407,6 +451,8 @@ impl ConversationService {
             .await
             .context("failed to begin or resume durable streaming conversation turn")?;
 
+        let lease = self.claim_turn_lease(&turn).await?;
+
         let completed_messages = self
             .store
             .list_completed_turn_messages(session.id.clone(), self.config.history_turn_limit)
@@ -435,7 +481,7 @@ impl ConversationService {
                     } else {
                         "stream_execution_failed"
                     };
-                    self.fail_pending_turn(&turn, failure_code).await.context(
+                    self.fail_pending_turn(&turn, &lease, failure_code).await.context(
                         "tool stream startup failed and its turn could not be marked failed",
                     )?;
                     return Err(error).context("conversation tool stream startup failed");
@@ -454,7 +500,7 @@ impl ConversationService {
             {
                 Ok(stream) => stream,
                 Err(error) => {
-                    self.fail_pending_turn(&turn, "stream_execution_failed")
+                    self.fail_pending_turn(&turn, &lease, "stream_execution_failed")
                         .await
                         .context("stream startup failed and its turn could not be marked failed")?;
                     return Err(error).context("conversation stream startup failed");
@@ -465,6 +511,7 @@ impl ConversationService {
 
         let store = Arc::clone(&self.store);
         let turn_for_stream = turn.clone();
+        let lease_for_stream = lease.clone();
         let session_id = session.id;
         let assistant_message_id = request.assistant_message_id;
         let agent_id = session.agent_id;
@@ -486,6 +533,7 @@ impl ConversationService {
                         match fail_pending_turn_in_store(
                             store.as_ref(),
                             &turn_for_stream,
+                            &lease_for_stream,
                             "stream_execution_failed",
                         )
                         .await
@@ -513,6 +561,7 @@ impl ConversationService {
                         match fail_pending_turn_in_store(
                             store.as_ref(),
                             &turn_for_stream,
+                            &lease_for_stream,
                             "stream_execution_failed",
                         )
                         .await
@@ -589,6 +638,7 @@ impl ConversationService {
                         match complete_streamed_turn(
                             store.as_ref(),
                             &turn_for_stream,
+                            &lease_for_stream,
                             &session_id,
                             &assistant_message_id,
                             execution,
@@ -622,6 +672,7 @@ impl ConversationService {
                         match complete_streamed_turn(
                             store.as_ref(),
                             &turn_for_stream,
+                            &lease_for_stream,
                             &session_id,
                             &assistant_message_id,
                             execution,
@@ -641,6 +692,7 @@ impl ConversationService {
             match fail_pending_turn_in_store(
                 store.as_ref(),
                 &turn_for_stream,
+                &lease_for_stream,
                 "stream_incomplete",
             )
             .await
@@ -655,14 +707,20 @@ impl ConversationService {
         Ok(Box::pin(stream))
     }
 
-    async fn fail_pending_turn(&self, turn: &ConversationTurn, code: &str) -> Result<()> {
+    async fn fail_pending_turn(
+        &self,
+        turn: &ConversationTurn,
+        lease: &ConversationTurnLease,
+        code: &str,
+    ) -> Result<()> {
         self.store
-            .fail_turn(FailTurnRequest {
+            .fail_turn_with_lease(FailTurnRequest {
                 turn_id: turn.id.clone(),
                 failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
                 failure_code: TurnFailureCode::new(code)?,
-            })
+            }, lease.clone())
             .await?;
+        let _ = self.release_turn_lease(lease).await;
         Ok(())
     }
 }
@@ -670,21 +728,27 @@ impl ConversationService {
 async fn fail_pending_turn_in_store(
     store: &dyn ConversationTurnStore,
     turn: &ConversationTurn,
+    lease: &ConversationTurnLease,
     code: &str,
 ) -> Result<()> {
     store
-        .fail_turn(FailTurnRequest {
+        .fail_turn_with_lease(FailTurnRequest {
             turn_id: turn.id.clone(),
             failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
             failure_code: TurnFailureCode::new(code)?,
-        })
+        }, lease.clone())
         .await?;
+    let _ = store.release_turn_lease(
+        lease.clone(),
+        unix_timestamp_ms()?.max(lease.acquired_at_ms),
+    ).await?;
     Ok(())
 }
 
 async fn complete_streamed_turn(
     store: &dyn ConversationTurnStore,
     turn: &ConversationTurn,
+    lease: &ConversationTurnLease,
     session_id: &SessionId,
     assistant_message_id: &MessageId,
     execution: AgentRunResult,
@@ -694,7 +758,7 @@ async fn complete_streamed_turn(
     }
     let completed_at_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
     let completed = store
-        .complete_turn(CompleteTurnRequest {
+        .complete_turn_with_lease(CompleteTurnRequest {
             turn_id: turn.id.clone(),
             assistant_message: NewConversationMessage {
                 id: assistant_message_id.clone(),
@@ -710,9 +774,13 @@ async fn complete_streamed_turn(
                 }),
             },
             completed_at_ms,
-        })
+        }, lease.clone())
         .await
         .context("failed to atomically persist assistant response and complete turn")?;
+    let _ = store.release_turn_lease(
+        lease.clone(),
+        unix_timestamp_ms()?.max(lease.acquired_at_ms),
+    ).await?;
     if completed.status != TurnStatus::Completed {
         bail!("storage returned a non-completed turn after successful completion");
     }
@@ -746,6 +814,17 @@ fn history_to_model_messages(messages: Vec<ConversationMessage>) -> Result<Vec<M
         });
     }
     Ok(history)
+}
+
+static NEXT_CONVERSATION_WORKER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn new_conversation_worker_id() -> String {
+    let sequence = NEXT_CONVERSATION_WORKER_ID.fetch_add(1, Ordering::Relaxed);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("worker-{}-{nonce}-{sequence}", std::process::id())
 }
 
 fn unix_timestamp_ms() -> Result<i64> {
