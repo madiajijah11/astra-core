@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod conversation;
 pub mod events;
+pub mod recovery;
 pub mod runtime;
 pub mod sessions;
 pub mod tool_use;
@@ -21,6 +22,10 @@ pub use conversation::{
     ConversationServiceConfig, ConversationStreamEvent,
 };
 pub use events::{CoreEvent, EventBus};
+pub use recovery::{
+    ConversationRecoveryCandidate, ConversationRecoveryCoordinator, ConversationRecoveryReport,
+    MAX_TOOL_CALLS_PER_TURN,
+};
 pub use runtime::{AstraRuntime, RuntimeState};
 pub use tool_use::{
     AgentToolUseConfig, AgentToolUseEventStream, AgentToolUseRequest, AgentToolUseResponse,
