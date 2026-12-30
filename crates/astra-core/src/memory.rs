@@ -376,7 +376,7 @@ impl MemorySearchQuery {
         }
         if let Some(text) = &self.text {
             validate_bounded_text(text, "memory_search.text", MAX_MEMORY_QUERY_CHARS, false)?;
-            if query_terms(text).is_empty() {
+            if memory_query_terms(text).is_empty() {
                 bail!("memory_search.text must contain at least one searchable term");
             }
         }
@@ -613,13 +613,13 @@ impl MemoryStore for InMemoryMemoryStore {
             });
         }
 
-        sort_memory_results(&mut results);
+        sort_memory_search_results(&mut results);
         results.truncate(query.limit as usize);
         Ok(results)
     }
 }
 
-fn sort_memory_results(results: &mut [MemorySearchResult]) {
+pub fn sort_memory_search_results(results: &mut [MemorySearchResult]) {
     results.sort_by(|left, right| {
         right
             .score
@@ -635,7 +635,7 @@ fn sort_memory_results(results: &mut [MemorySearchResult]) {
 /// Every query term must occur in title, content, or tags. Exact title phrase
 /// and matches in title/tags receive deterministic boosts over content matches.
 pub fn memory_relevance_score(memory: &MemoryRecord, query: &str) -> Option<u32> {
-    let terms = query_terms(query);
+    let terms = memory_query_terms(query);
     if terms.is_empty() {
         return None;
     }
@@ -671,7 +671,7 @@ pub fn memory_relevance_score(memory: &MemoryRecord, query: &str) -> Option<u32>
     Some(score)
 }
 
-fn query_terms(query: &str) -> Vec<String> {
+pub fn memory_query_terms(query: &str) -> Vec<String> {
     let mut terms = BTreeSet::new();
     for term in query
         .split(|character: char| !character.is_alphanumeric())
