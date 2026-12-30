@@ -1129,7 +1129,7 @@ mod tests {
                 vec![
                     streamed_call_start(0, "provider-call-1", "astra_tool_0", "{\"query\":"),
                     streamed_call_arguments(0, "\"Astra\"}"),
-                    stream_completed(FinishReason::ToolCalls),
+                    stream_completed(FinishReason::Other),
                 ],
                 vec![
                     ModelStreamEvent::TextDelta("Found Astra Core.".into()),
@@ -1214,7 +1214,7 @@ mod tests {
                 vec![
                     streamed_call_start(0, "provider-call-cancel", "astra_tool_0", "{\"query\":"),
                     streamed_call_arguments(0, "\"Astra\"}"),
-                    stream_completed(FinishReason::ToolCalls),
+                    stream_completed(FinishReason::Other),
                 ],
                 vec![
                     ModelStreamEvent::TextDelta("This response must not be reached.".into()),
