@@ -82,17 +82,17 @@ enum RecoveryCommands {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum RecoveryResolutionArg {
-    ConfirmedCompleted,
-    ConfirmedFailed,
-    ConfirmedNotExecuted,
+    Completed,
+    Failed,
+    NotExecuted,
 }
 
 impl From<RecoveryResolutionArg> for ToolExecutionResolution {
     fn from(value: RecoveryResolutionArg) -> Self {
         match value {
-            RecoveryResolutionArg::ConfirmedCompleted => Self::ConfirmedCompleted,
-            RecoveryResolutionArg::ConfirmedFailed => Self::ConfirmedFailed,
-            RecoveryResolutionArg::ConfirmedNotExecuted => Self::ConfirmedNotExecuted,
+            RecoveryResolutionArg::Completed => Self::Completed,
+            RecoveryResolutionArg::Failed => Self::Failed,
+            RecoveryResolutionArg::NotExecuted => Self::NotExecuted,
         }
     }
 }
