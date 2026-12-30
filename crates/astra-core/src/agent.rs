@@ -876,6 +876,9 @@ mod tests {
         while let Some(event) = stream.next().await {
             match event.unwrap() {
                 ModelStreamEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelStreamEvent::ToolCallDelta(_) => {
+                    panic!("text-only stream test must not receive tool-call fragments");
+                }
                 ModelStreamEvent::Completed {
                     finish_reason,
                     usage,

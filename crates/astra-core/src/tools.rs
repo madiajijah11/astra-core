@@ -1032,7 +1032,7 @@ impl ToolAuditSink for InMemoryToolAuditSink {
                         record.failure_code = event.failure_code;
                     }
                 }
-                ToolAuditEventKind::Started | ToolAuditEventKind::Denied => {}
+                ToolAuditEventKind::Denied => {}
             }
         }
         if let Some(record) = &record {

@@ -426,6 +426,22 @@ impl ConversationService {
                             yield Ok(ConversationStreamEvent::TextDelta(delta));
                         }
                     }
+                    Ok(ModelStreamEvent::ToolCallDelta(_)) => {
+                        let error = anyhow!("provider streamed a tool call into a text-only conversation path");
+                        match fail_pending_turn_in_store(
+                            store.as_ref(),
+                            &turn_for_stream,
+                            "stream_execution_failed",
+                        )
+                        .await
+                        {
+                            Ok(()) => yield Err(error),
+                            Err(storage_error) => yield Err(storage_error.context(
+                                "unexpected tool-call stream and its turn could not be marked failed",
+                            )),
+                        }
+                        return;
+                    }
                     Ok(ModelStreamEvent::Completed {
                         finish_reason,
                         usage,
