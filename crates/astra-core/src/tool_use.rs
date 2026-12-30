@@ -257,11 +257,9 @@ impl AgentToolUseService {
                     .cloned()
                     .ok_or_else(|| anyhow!("model requested an unavailable tool"))?;
                 let ordinal = tool_calls_requested.saturating_add(call_index as u32 + 1);
-                let call_id = ToolCallId::new(format!(
-                    "{}-tool-{ordinal}",
-                    request.execution_scope
-                ))
-                .context("could not construct a stable scoped tool-call identifier")?;
+                let call_id =
+                    ToolCallId::new(format!("{}-tool-{ordinal}", request.execution_scope))
+                        .context("could not construct a stable scoped tool-call identifier")?;
                 let context = ToolExecutionContext {
                     call_id: call_id.clone(),
                     agent_id: request.agent_id.clone(),
