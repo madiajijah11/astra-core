@@ -6,7 +6,8 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConsumeToolApprovalRequest,
-    ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnStore,
+    ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
+    ConversationTurnStore,
     FailTurnRequest, MessageId, MessageListQuery, NewConversationMessage, NewSession,
     PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
     ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
@@ -2113,7 +2114,12 @@ impl SqliteSessionStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<ConversationTurnLease> {
-        validate_identifier(&owner_id, "lease_owner_id")?;
+        if owner_id.trim().is_empty()
+            || owner_id.len() > 128
+            || owner_id.chars().any(char::is_control)
+        {
+            bail!("conversation lease owner_id is invalid");
+        }
         if now_ms < 0 || ttl_ms <= 0 || ttl_ms > 86_400_000 {
             bail!("conversation lease timestamp or TTL is invalid");
         }
