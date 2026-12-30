@@ -335,3 +335,93 @@ Validated on Linux using Rust 1.100.1:
   denied using Rust 1.100.1.
 
 Windows local validation is pending for 2C.4.1 and 2C.4.2.
+
+## 2C.5 — Bounded Agent Tool-Use Orchestration
+
+### Objective
+
+Connect the provider-neutral Agent Engine to the governed Tool Engine through a
+bounded, sequential, non-streaming model/tool/model loop. The orchestration layer
+must not bypass tool discovery or execution policy, and must not enable
+model-directed side effects before durable execution recovery is designed.
+
+### Implemented contracts
+
+- `ModelToolDefinition`, `ModelToolCall`, `ModelToolResult`, and
+  `ModelToolExchange` are provider-neutral model protocol types.
+- `ModelRequest` carries the offered tool definitions and completed tool
+  exchanges. `ModelResponse` carries normalized function calls.
+- `ToolPolicy::discover` defaults to deny. The allowlist policy exposes a tool
+  only when the requesting agent/tool pair is explicitly permitted.
+- `ToolEngine::available_read_only_definitions` returns only policy-approved
+  read-only definitions. Execution authorization is re-evaluated for every call.
+- `AgentToolUseService` assigns provider-safe aliases and maps them to the
+  original registered ToolIds internally.
+- The complete model call batch is validated before the first dispatch. Call IDs
+  must be valid and unique, tool names must be advertised aliases, and arguments
+  must be JSON objects.
+- Calls are executed sequentially through ToolEngine. Results are serialized as
+  JSON and returned to the model as a provider-neutral tool exchange.
+- The service aggregates token usage and reports tool rounds/requested/executed
+  call counts with the final assistant execution.
+- The OpenAI-compatible adapter maps function definitions, assistant tool-call
+  messages, and tool result messages to non-streaming Chat Completions. It parses
+  function arguments as JSON objects and rejects unsupported tool-call types.
+- Streaming tool calls are explicitly rejected by this adapter in this milestone.
+
+### Bounded execution policy
+
+Default configuration:
+
+| Bound | Default | Hard ceiling |
+|---|---:|---:|
+| Tool rounds | 4 | 8 |
+| Total tool calls | 8 | 32 |
+| Calls per model response | 4 | 8 |
+| Exposed tool definitions | 32 | 32 |
+
+The complete orchestration loop is bounded by the registered agent profile timeout.
+The Tool Engine enforces its own per-tool timeout, input/output byte limits,
+per-tool concurrency limit, authorization, and audit requirements.
+
+### ConversationService integration
+
+The original ConversationService constructor remains unchanged and text-only.
+The opt-in `ConversationService::with_tool_engine` constructor installs an
+`AgentToolUseService` for the non-streaming `run()` path. On success, only the
+final assistant answer and normalized model execution metadata are persisted by
+the existing atomic turn completion operation. A tool/model orchestration failure
+uses the existing pending-turn failure path.
+
+The existing `run_stream()` path remains text-only. Tool definitions classified
+as `SideEffecting` are never offered to the model by this orchestration service,
+even when the tool is registered and its execution allowlist includes the agent.
+
+### Failure and security behavior
+
+- Tool discovery is fail-closed: a policy discovery error hides that tool.
+- The Tool Engine performs a fresh authorization check at execution time.
+- Invalid or duplicate call IDs, unadvertised aliases, malformed arguments,
+  excessive rounds/calls, and empty final responses terminate orchestration.
+- Safe pre-execution denials may be returned to the model as normalized JSON
+  error results. Policy/audit infrastructure failures and errors after execution
+  has started stop the loop.
+- No provider credentials, raw handler errors, or tool audit payloads are
+  inserted into model-visible error messages.
+- No automatic tool retry or parallel execution is performed.
+- Side-effecting tools remain unavailable to the model until a durable execution
+  ledger, idempotency/recovery semantics, and human approval workflow are designed.
+
+### 2C.5 GitHub Actions validation record
+
+Validated on both Ubuntu latest and Windows Server 2022 using Rust 1.100.1:
+
+- Formatting: passed on both platforms.
+- Workspace tests: **105 total** on each platform:
+  - API: 1
+  - astra-core: 76
+  - provider adapter: 8
+  - SQLite adapter: 20
+- Clippy with warnings denied: passed on both platforms.
+- Workflow run #101: [Linux + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52650462271).
+

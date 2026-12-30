@@ -16,7 +16,7 @@ research, but they are not runtime dependencies.
   SessionStore contract.
 - `apps/cli`: runtime status and configuration validation.
 - `apps/api`: HTTP health endpoint backed by the core runtime.
-- `.github/workflows/ci.yml`: format, test, and Clippy checks.
+- `.github/workflows/ci.yml`: Linux and Windows format, test, and Clippy checks.
 
 ## Native Agent Engine — Milestone 2A
 
@@ -53,8 +53,9 @@ The adapter supports both non-streaming and streaming Chat Completions requests.
 Streaming emits normalized text deltas followed by completion metadata. The Agent
 Engine enforces one deadline across connection setup and stream consumption. The
 SSE parser handles split transport chunks and CRLF/LF framing, with a 1 MiB limit
-per event. Provider-specific request variants, retries, persistent sessions, memory,
-tool-use loops, and multi-agent orchestration remain separate milestones.
+per event. Milestone 2C.5 adds non-streaming function tool calls through the
+provider-neutral model contract. Streaming tool calls, retries, persistent memory,
+and multi-agent orchestration remain separate milestones.
 
 ## Requirements
 
@@ -132,3 +133,36 @@ The Tool Engine now includes policy-gated execution with:
 
 Handler cancellation drops the in-process future. A `Started` event without a
 terminal event records an interrupted or unknown outcome, not a success.
+
+## Bounded Agent Tool Use — Milestone 2C.5
+
+Astra now supports a bounded, provider-neutral model/tool/model loop:
+
+- The Tool Engine exposes only policy-approved **read-only** tool definitions to
+  the model. Discovery is not an execution grant; every call is authorized again
+  by the Tool Engine.
+- Provider-facing function names are stable aliases mapped to registered Astra
+  ToolIds. Model-returned call IDs and JSON object arguments are validated before
+  dispatch.
+- Tool calls execute sequentially through the governed Tool Engine.
+- The loop has explicit limits for rounds, total calls, calls per round, exposed
+  definitions, and total execution time.
+- Tool results return to the model as structured tool exchanges. Only the final
+  assistant response is returned to ConversationService for durable completion.
+- `ConversationService::with_tool_engine` enables the non-streaming tool-use
+  path without changing the existing text-only constructor or streaming path.
+
+Side-effecting tools are deliberately not offered to the model. Human approval,
+streaming tool calls, durable execution ledger/idempotency, automatic retries,
+and multi-agent delegation remain later work.
+
+## Cross-platform CI
+
+Every push and pull request to `main` runs the workspace checks on:
+
+- Ubuntu latest.
+- Windows Server 2022.
+
+Both runners use Rust 1.100.1 and run formatting, the complete workspace test
+suite, and Clippy with warnings denied. A local Windows validation run remains
+useful at milestone boundaries, but is no longer required for every commit.

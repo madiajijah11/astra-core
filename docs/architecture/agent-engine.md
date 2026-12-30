@@ -65,13 +65,12 @@ The initial registry is in-memory. Persistence and hot reload are deferred.
 - Prompts and outputs are not logged by the engine or adapter.
 - SSE event payloads are bounded to 1 MiB per event.
 - There is no shell, browser, MCP, or arbitrary tool execution in this slice.
-- Tool calls must later pass through a separate policy and approval engine.
+- Every tool discovery and invocation must pass through the separate Tool Engine policy boundary.
 
 ## Explicitly deferred
 
 - Additional provider-specific request/response variants.
 - Retry policy, rate limits, and admission control.
-- Multi-turn tool-use loop.
 - Session persistence and conversation history (Milestone 2C).
 - Memory retrieval and context assembly.
 - Provider discovery and automatic model routing.
@@ -101,3 +100,42 @@ external side effect. A `Started` audit record without a terminal record means
 the outcome is interrupted or unknown. The in-memory audit sink is suitable
 for tests and local development; durable cross-process audit is not part of
 this slice.
+
+## Bounded model/tool/model orchestration
+
+Milestone 2C.5 adds `AgentToolUseService` as an orchestration layer above the
+Agent Engine and governed Tool Engine. The Agent Engine remains responsible for
+one provider call at a time; the orchestration service owns the bounded loop.
+
+1. Discover registered definitions through the Tool Engine's policy discovery
+   method. Only explicitly discoverable read-only tools are offered to the model.
+2. Assign provider-safe aliases and retain the alias-to-ToolId mapping inside the
+   orchestration boundary.
+3. Execute one non-streaming model step through the provider-neutral contract.
+4. Validate the complete returned call batch: call IDs must be valid and unique,
+   names must be advertised aliases, and arguments must be JSON objects.
+5. Dispatch each call sequentially through ToolEngine, which rechecks execution
+   policy, input schema, deadline, concurrency, and audit preconditions.
+6. Return the normalized tool exchange to the model for the next step.
+7. Stop at the first final text response or when a configured bound/failure is hit.
+
+The default loop limits are four tool rounds, eight tool calls in total, and four
+calls in one model response. Hard ceilings prevent configuration from expanding
+these bounds without review. The profile timeout also bounds the entire loop.
+
+The OpenAI-compatible adapter maps the neutral contracts to non-streaming Chat
+Completions function tools. Other provider adapters may implement the same neutral
+contract. Streaming tool calls are explicitly unsupported in this milestone.
+
+## Conversation persistence integration
+
+The existing `ConversationService` constructor retains its original text-only
+behavior. `ConversationService::with_tool_engine` opts into bounded tool use for
+the non-streaming `run()` path. The final assistant answer is persisted using
+the existing atomic durable-turn completion operation. Tool-use failures mark
+the pending turn failed through the existing safe failure-code path.
+
+The streaming `run_stream()` path remains text-only. Side-effecting tools are
+excluded from model discovery, even when the policy allowlist contains them.
+This avoids introducing model-driven external side effects before a durable
+execution ledger and recovery/idempotency design exist.

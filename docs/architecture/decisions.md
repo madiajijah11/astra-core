@@ -49,3 +49,22 @@ The Tool Engine is independent of Agent Engine provider protocols, Conversation
 storage adapters, and external agent frameworks. Model-mediated tool-call loops,
 human approval workflows, durable execution ledgers, and multi-agent delegation
 remain separate milestones.
+
+## ADR-007: Bounded read-only model-mediated tool use
+
+Status: Accepted for Milestone 2C.5
+
+Astra implements a provider-neutral, sequential model/tool/model loop above the
+Agent Engine and governed Tool Engine. Tool discovery and execution remain
+separate policy decisions; every invocation is re-authorized at execution time.
+
+Only explicitly discoverable read-only tools are offered to the model. Side-effecting
+tools remain unavailable to model orchestration until Astra has a durable execution
+ledger, clear retry/idempotency and recovery semantics, and a human approval workflow.
+Streaming tool calls, parallel tool execution, automatic retries, and multi-agent
+delegation are not included in this milestone.
+
+The complete loop is bounded by the agent profile timeout and hard ceilings for
+tool rounds, calls per response, total calls, and exposed definitions. ConversationService
+integrates this only through an explicit opt-in constructor; existing text-only
+and streaming paths retain their current behavior.
