@@ -998,9 +998,135 @@ impl ToolEngine {
         available
     }
 
+    /// Create a durable approval request for one side-effecting invocation.
+    ///
+    /// The host must authenticate the eventual approver before calling
+    /// decide_approval. A model-generated identity is never an approver identity.
+    pub async fn request_approval(
+        &self,
+        request: ToolExecutionRequest,
+        approval_id: ToolApprovalId,
+        requested_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> std::result::Result<ToolApprovalRecord, ToolExecutionError> {
+        if ToolId::new(request.tool_id.as_str()).is_err()
+            || ToolCallId::new(request.context.call_id.as_str()).is_err()
+            || validate_tool_identifier(&request.context.agent_id, "agent_id").is_err()
+            || ToolApprovalId::new(approval_id.as_str()).is_err()
+            || expires_at_ms <= requested_at_ms
+            || expires_at_ms - requested_at_ms > MAX_TOOL_APPROVAL_TTL_MS
+        {
+            return Err(ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false));
+        }
+
+        let tool = self.registry.resolve(&request.tool_id).await
+            .ok_or_else(|| ToolExecutionError::new(ToolErrorCode::ToolNotFound, false))?;
+        if tool.definition.execution_class != ToolExecutionClass::SideEffecting {
+            return Err(ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false));
+        }
+        validate_registered_input(&tool, &request.input)
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
+
+        let approvals = self.approvals.as_ref()
+            .ok_or_else(|| ToolExecutionError::new(ToolErrorCode::ApprovalUnavailable, false))?;
+
+        let policy_request = ToolPolicyRequest {
+            call_id: request.context.call_id.clone(),
+            tool_id: request.tool_id.clone(),
+            agent_id: request.context.agent_id.clone(),
+            session_id: request.context.session_id.clone(),
+            execution_class: tool.definition.execution_class,
+        };
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(tool.definition.timeout_ms);
+        let decision = match tokio::time::timeout_at(deadline, self.policy.authorize(&policy_request)).await {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(_)) => return Err(ToolExecutionError::new(ToolErrorCode::PolicyUnavailable, false)),
+            Err(_) => return Err(ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, false)),
+        };
+        if decision == ToolPolicyDecision::Deny {
+            return Err(ToolExecutionError::new(ToolErrorCode::PolicyDenied, false));
+        }
+
+        let input_sha256 = tool_input_sha256(&request.input)
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
+        let record = ToolApprovalRecord {
+            id: approval_id,
+            call_id: request.context.call_id,
+            tool_id: request.tool_id,
+            agent_id: request.context.agent_id,
+            session_id: request.context.session_id,
+            input_sha256,
+            status: ToolApprovalStatus::Pending,
+            requested_at_ms,
+            expires_at_ms,
+            updated_at_ms: requested_at_ms,
+            decision: None,
+            approver_id: None,
+            decided_at_ms: None,
+            consumed_at_ms: None,
+        };
+        if record.validate().is_err() {
+            return Err(ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false));
+        }
+        approvals.create_approval(record).await
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::ApprovalUnavailable, false))
+    }
+
+    /// Record the decision supplied by a trusted host after authenticating the
+    /// human approver. This method does not authenticate the supplied identity.
+    pub async fn decide_approval(
+        &self,
+        request: ToolApprovalDecisionRequest,
+    ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError> {
+        let store = self.approvals.as_ref().ok_or_else(|| {
+            ToolApprovalStoreError::new(ToolApprovalStoreErrorCode::StorageUnavailable)
+        })?;
+        store.decide_approval(request).await
+    }
+
+    pub async fn get_approval(
+        &self,
+        approval_id: ToolApprovalId,
+    ) -> Result<Option<ToolApprovalRecord>> {
+        let store = self.approvals.as_ref()
+            .ok_or_else(|| anyhow!("tool approval store is unavailable"))?;
+        store.get_approval(approval_id).await
+    }
+
+    pub async fn list_pending_approvals(
+        &self,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<ToolApprovalRecord>> {
+        let store = self.approvals.as_ref()
+            .ok_or_else(|| anyhow!("tool approval store is unavailable"))?;
+        store.list_pending_approvals(now_ms, limit).await
+    }
+
     pub async fn execute(
         &self,
         request: ToolExecutionRequest,
+    ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
+        self.execute_internal(request, None).await
+    }
+
+    /// Execute a side-effecting tool after consuming one matching, unexpired,
+    /// human-approved request. The approval is consumed before Started is written;
+    /// any interruption between those writes fails closed without calling a handler.
+    pub async fn execute_approved(
+        &self,
+        request: ToolExecutionRequest,
+        approval_id: ToolApprovalId,
+        consumed_at_ms: u64,
+    ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
+        self.execute_internal(request, Some((approval_id, consumed_at_ms))).await
+    }
+
+    async fn execute_internal(
+        &self,
+        request: ToolExecutionRequest,
+        approval: Option<(ToolApprovalId, u64)>,
     ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
         if ToolId::new(request.tool_id.as_str()).is_err()
             || ToolCallId::new(request.context.call_id.as_str()).is_err()
@@ -1020,6 +1146,23 @@ impl ToolEngine {
 
         validate_registered_input(&tool, &request.input)
             .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
+
+        let approval_context = match (tool.definition.execution_class, approval) {
+            (ToolExecutionClass::ReadOnly, None) => None,
+            (ToolExecutionClass::ReadOnly, Some(_)) => {
+                return Err(ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false));
+            }
+            (ToolExecutionClass::SideEffecting, None) => {
+                return Err(ToolExecutionError::new(ToolErrorCode::ApprovalRequired, false));
+            }
+            (ToolExecutionClass::SideEffecting, Some((approval_id, consumed_at_ms))) => {
+                let store = self.approvals.as_ref()
+                    .ok_or_else(|| ToolExecutionError::new(ToolErrorCode::ApprovalUnavailable, false))?;
+                let input_sha256 = tool_input_sha256(&request.input)
+                    .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
+                Some((Arc::clone(store), approval_id, consumed_at_ms, input_sha256))
+            }
+        };
 
         let started = Instant::now();
         let deadline =
@@ -1080,7 +1223,7 @@ impl ToolEngine {
                 .await?;
                 return Err(error);
             }
-            ToolPolicyDecision::RequireApproval => {
+            ToolPolicyDecision::RequireApproval if approval_context.is_none() => {
                 let error = ToolExecutionError::new(ToolErrorCode::ApprovalRequired, false);
                 self.record_event(
                     audit_event(
@@ -1096,6 +1239,7 @@ impl ToolEngine {
                 .await?;
                 return Err(error);
             }
+            ToolPolicyDecision::RequireApproval => {}
         }
 
         let _permit =
@@ -1129,6 +1273,34 @@ impl ToolEngine {
                     return Err(error);
                 }
             };
+
+        if let Some((store, approval_id, consumed_at_ms, input_sha256)) = approval_context {
+            let consume = ConsumeToolApprovalRequest {
+                approval_id,
+                call_id: request.context.call_id.clone(),
+                tool_id: request.tool_id.clone(),
+                agent_id: request.context.agent_id.clone(),
+                session_id: request.context.session_id.clone(),
+                input_sha256,
+                consumed_at_ms,
+            };
+            if consume.validate().is_err() {
+                return Err(ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false));
+            }
+            if let Err(error) = store.consume_approval(consume).await {
+                let code = match error.code() {
+                    ToolApprovalStoreErrorCode::Expired => ToolErrorCode::ApprovalExpired,
+                    ToolApprovalStoreErrorCode::Rejected => ToolErrorCode::ApprovalRejected,
+                    ToolApprovalStoreErrorCode::AlreadyConsumed => ToolErrorCode::ApprovalAlreadyConsumed,
+                    ToolApprovalStoreErrorCode::NotFound
+                    | ToolApprovalStoreErrorCode::NotApproved
+                    | ToolApprovalStoreErrorCode::BindingMismatch
+                    | ToolApprovalStoreErrorCode::InvalidTransition => ToolErrorCode::ApprovalMismatch,
+                    ToolApprovalStoreErrorCode::StorageUnavailable => ToolErrorCode::ApprovalUnavailable,
+                };
+                return Err(ToolExecutionError::new(code, false));
+            }
+        }
 
         self.record_event(
             audit_event(
