@@ -1916,8 +1916,7 @@ mod tests {
             "assistant".into(),
             tool_id,
         )]));
-        let audit: Arc<dyn crate::ToolAuditSink> =
-            Arc::new(crate::InMemoryToolAuditSink::new());
+        let audit: Arc<dyn crate::ToolAuditSink> = Arc::new(crate::InMemoryToolAuditSink::new());
         let tool_engine = Arc::new(crate::ToolEngine::new(registry, policy, audit));
         let store_port: Arc<dyn ConversationTurnStore> = store;
         let service = ConversationService::with_tool_engine(
@@ -2171,8 +2170,7 @@ mod tests {
             .create_session(new_session("session-1"))
             .await
             .unwrap();
-        let (service, provider, calls) =
-            conversation_tool_stream_service(Arc::clone(&store)).await;
+        let (service, provider, calls) = conversation_tool_stream_service(Arc::clone(&store)).await;
 
         let mut stream = service
             .run_stream(conversation_request(
@@ -2207,7 +2205,10 @@ mod tests {
 
         let response = terminal.expect("conversation should complete after the tool round");
         assert_eq!(response.turn.status, TurnStatus::Completed);
-        assert_eq!(response.execution.output, "Astra found the requested record.");
+        assert_eq!(
+            response.execution.output,
+            "Astra found the requested record."
+        );
         assert_eq!(output, "Astra found the requested record.");
         assert_eq!(started, 1);
         assert_eq!(completed_tool, 1);
@@ -2245,8 +2246,7 @@ mod tests {
             .create_session(new_session("session-1"))
             .await
             .unwrap();
-        let (service, provider, calls) =
-            conversation_tool_stream_service(Arc::clone(&store)).await;
+        let (service, provider, calls) = conversation_tool_stream_service(Arc::clone(&store)).await;
         let request = conversation_request(
             "turn-stream-tool-cancel",
             "user-stream-tool-cancel",
