@@ -155,3 +155,31 @@ dependencies.
 9. Provenance and confidence are preserved without being treated as truth.
 10. Formatting, workspace tests, and Clippy with warnings denied pass on
     Ubuntu and Windows.
+
+
+## Validation record — 2D.1 and SQLite adapter 2D.2 foundation
+
+Validated by GitHub Actions on Ubuntu latest and Windows Server 2022 using
+Rust 1.100.1.
+
+- Formatting: passed on both platforms.
+- Workspace tests: **143 passed, 0 failed** on each platform:
+  - API: 1
+  - astra-core: 94
+  - provider adapter: 9
+  - SQLite adapter: 39
+- Clippy with warnings denied: passed on both platforms.
+- GitHub Actions run #52751528250:
+  [Ubuntu + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52751528250).
+
+The durable adapter validation includes:
+- v6-to-v7 migration while preserving existing session/message records.
+- Memory record, tags, and provenance round-trip after database reopen.
+- Shared/agent namespace isolation and explicit Shared inclusion.
+- Concurrent optimistic updates with exactly one successful writer.
+- Idempotent archive and exclusion of archived/expired memories from retrieval.
+- Read transaction consistency between memory rows and associated tag rows.
+
+This validates the first SQLite-backed MemoryStore implementation. It does not
+yet claim semantic/vector retrieval, automatic extraction, consolidation,
+cross-device synchronization, or import tooling.
