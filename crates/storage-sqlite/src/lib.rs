@@ -3638,8 +3638,8 @@ mod tests {
             astra_core::ToolAllowlistPolicy::new([("assistant".into(), tool_id.clone())]),
         );
         let audit: Arc<dyn astra_core::ToolAuditSink> = store.clone();
-        let engine = astra_core::ToolEngine::new(registry, policy, audit)
-            .with_approval_store(store.clone());
+        let engine =
+            astra_core::ToolEngine::new(registry, policy, audit).with_approval_store(store.clone());
 
         let request = || astra_core::ToolExecutionRequest {
             tool_id: tool_id.clone(),
@@ -3686,10 +3686,7 @@ mod tests {
             .execute_approved(altered, approval.id.clone())
             .await
             .unwrap_err();
-        assert_eq!(
-            mismatch.code(),
-            astra_core::ToolErrorCode::ApprovalMismatch
-        );
+        assert_eq!(mismatch.code(), astra_core::ToolErrorCode::ApprovalMismatch);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
         let first = engine
@@ -3709,11 +3706,10 @@ mod tests {
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        let stored_approval =
-            ToolApprovalStore::get_approval(store.as_ref(), approval.id.clone())
-                .await
-                .unwrap()
-                .unwrap();
+        let stored_approval = ToolApprovalStore::get_approval(store.as_ref(), approval.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored_approval.status, ToolApprovalStatus::Consumed);
 
         let execution = ToolExecutionLedger::get_execution(
@@ -3723,10 +3719,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(
-            execution.status,
-            ToolExecutionLedgerStatus::Completed
-        );
+        assert_eq!(execution.status, ToolExecutionLedgerStatus::Completed);
     }
 
     #[tokio::test]
