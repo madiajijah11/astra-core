@@ -1178,7 +1178,6 @@ mod tests {
             turn.validate()?;
             Ok(turn.clone())
         }
-    }
         async fn claim_turn_lease(
             &self,
             turn_id: TurnId,
