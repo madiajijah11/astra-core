@@ -23,7 +23,8 @@ pub use conversation::{
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
 pub use tool_use::{
-    AgentToolUseConfig, AgentToolUseRequest, AgentToolUseResponse, AgentToolUseService,
+    AgentToolUseConfig, AgentToolUseEventStream, AgentToolUseRequest, AgentToolUseResponse,
+    AgentToolUseService, AgentToolUseStreamEvent,
 };
 pub use tools::{
     tool_input_sha256, ConsumeToolApprovalRequest, DefaultDenyToolPolicy, InMemoryToolAuditSink,

@@ -5,11 +5,12 @@
 
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
-    AgentToolUseService, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
+    AgentToolUseEventStream, AgentToolUseService, AgentToolUseStreamEvent,
+    AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnStore,
     FailTurnRequest, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
     NewConversationMessage, SessionId, SessionStatus, ToolEngine, TurnFailureCode, TurnId,
-    TurnStatus, MAX_PAGE_SIZE,
+    ToolErrorCode, ToolId, TurnStatus, MAX_PAGE_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -89,8 +90,31 @@ pub struct ConversationResponse {
 #[derive(Debug, Clone)]
 pub enum ConversationStreamEvent {
     TextDelta(String),
+    ToolExecutionStarted {
+        tool_id: ToolId,
+        tool_name: String,
+    },
+    ToolExecutionCompleted {
+        tool_id: ToolId,
+        tool_name: String,
+        duration_ms: u64,
+    },
+    ToolExecutionFailed {
+        tool_id: ToolId,
+        tool_name: String,
+        code: ToolErrorCode,
+        execution_started: bool,
+    },
     Completed(Box<ConversationResponse>),
 }
+
+enum ConversationExecutionEvent {
+    Model(ModelStreamEvent),
+    ToolUse(AgentToolUseStreamEvent),
+}
+
+type ConversationExecutionEventStream =
+    Pin<Box<dyn Stream<Item = Result<ConversationExecutionEvent>> + Send + 'static>>;
 
 /// Owned stream returned by ConversationService::run_stream.
 pub type ConversationEventStream =
@@ -325,6 +349,14 @@ impl ConversationService {
     ///
     /// Provider errors and timeouts mark the turn failed using a safe failure code.
     /// A stream that ends without a terminal completion event is also failed.
+    /// Stream a durable conversation turn, optionally including bounded read-only
+    /// model/tool/model orchestration when the service was constructed with a ToolEngine.
+    ///
+    /// Text and tool status events are transient. The assistant message is committed
+    /// only after the final model response is terminal and the complete turn is stored.
+    /// Cancelling before any tool crosses the durable execution boundary leaves the
+    /// turn resumable. If any tool call has a ledger record, a retry fails closed with
+    /// tool_recovery_required because tool results are not checkpointed yet.
     pub async fn run_stream(
         &self,
         request: ConversationRequest,
@@ -335,15 +367,14 @@ impl ConversationService {
         let session = self
             .store
             .get_session(request.session_id.clone())
-            .await?
+            .await
             .with_context(|| format!("session '{}' does not exist", request.session_id))?;
         session.validate()?;
         if session.status != SessionStatus::Active {
             bail!("session '{}' is archived", session.id);
         }
 
-        // Resolving the route also verifies the registered provider before creating
-        // the durable pending turn.
+        // Resolve the immutable route before beginning the durable turn.
         let route = self.engine.agent_model_route(&session.agent_id).await?;
 
         if let Some(existing) = self.store.get_turn(request.turn_id.clone()).await? {
@@ -384,147 +415,82 @@ impl ConversationService {
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
 
-        let started = Instant::now();
-        let provider_events = match self
-            .engine
-            .run_stream_with_history(AgentRunHistoryRequest {
-                agent_id: session.agent_id.clone(),
-                history,
-                input: request.input,
-            })
-            .await
-        {
-            Ok(events) => events,
-            Err(error) => {
-                self.fail_pending_turn(&turn, "stream_execution_failed")
+        let provider_events: ConversationExecutionEventStream =
+            if let Some(tool_use) = &self.tool_use {
+                let execution_scope = request.turn_id.as_str().to_owned();
+                if let Err(error) = tool_use
+                    .ensure_stream_execution_scope_unused(&execution_scope)
                     .await
-                    .context("stream startup failed and its turn could not be marked failed")?;
-                return Err(error).context("conversation stream startup failed");
-            }
-        };
+                {
+                    self.fail_pending_turn(&turn, "tool_recovery_required")
+                        .await
+                        .context(
+                            "tool recovery was required but the pending conversation turn could not be marked failed",
+                        )?;
+                    return Err(error).context(
+                        "pending streaming tool-use turn contains earlier execution records; automatic replay is blocked",
+                    );
+                }
+
+                let tool_stream = match tool_use
+                    .run_stream(AgentToolUseRequest {
+                        agent_id: session.agent_id.clone(),
+                        execution_scope,
+                        history,
+                        input: request.input.clone(),
+                        session_id: Some(session.id.clone()),
+                    })
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.fail_pending_turn(&turn, "stream_execution_failed")
+                            .await
+                            .context("tool stream startup failed and its turn could not be marked failed")?;
+                        return Err(error).context("conversation tool stream startup failed");
+                    }
+                };
+                Box::pin(tool_stream.map(|event| event.map(ConversationExecutionEvent::ToolUse)))
+            } else {
+                let model_stream = match self
+                    .engine
+                    .run_stream_with_history(AgentRunHistoryRequest {
+                        agent_id: session.agent_id.clone(),
+                        history,
+                        input: request.input.clone(),
+                    })
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(error) => {
+                        self.fail_pending_turn(&turn, "stream_execution_failed")
+                            .await
+                            .context("stream startup failed and its turn could not be marked failed")?;
+                        return Err(error).context("conversation stream startup failed");
+                    }
+                };
+                Box::pin(model_stream.map(|event| event.map(ConversationExecutionEvent::Model)))
+            };
 
         let store = Arc::clone(&self.store);
         let turn_for_stream = turn.clone();
         let session_id = session.id;
-        let agent_id = session.agent_id;
         let assistant_message_id = request.assistant_message_id;
+        let agent_id = session.agent_id;
         let provider_id = route.provider;
         let model_id = route.model;
+        let started = Instant::now();
 
         let stream = async_stream::stream! {
-            // Keep the per-service session guard for the full lifetime of the stream.
-            // Dropping the stream releases the guard and leaves the turn pending.
+            // Keep the per-service session guard for the full stream lifetime.
+            // Dropping before terminal completion releases the guard and leaves the
+            // durable turn pending; the tool ledger prevents replay after a tool ran.
             let _active_session = active_session;
             let mut provider_events = provider_events;
-            let mut output = String::new();
+            let mut text_output = String::new();
 
             while let Some(event) = provider_events.next().await {
                 match event {
-                    Ok(ModelStreamEvent::TextDelta(delta)) => {
-                        if !delta.is_empty() {
-                            output.push_str(&delta);
-                            yield Ok(ConversationStreamEvent::TextDelta(delta));
-                        }
-                    }
-                    Ok(ModelStreamEvent::ToolCallDelta(_)) => {
-                        let error = anyhow!("provider streamed a tool call into a text-only conversation path");
-                        match fail_pending_turn_in_store(
-                            store.as_ref(),
-                            &turn_for_stream,
-                            "stream_execution_failed",
-                        )
-                        .await
-                        {
-                            Ok(()) => yield Err(error),
-                            Err(storage_error) => yield Err(storage_error.context(
-                                "unexpected tool-call stream and its turn could not be marked failed",
-                            )),
-                        }
-                        return;
-                    }
-                    Ok(ModelStreamEvent::Completed {
-                        finish_reason,
-                        usage,
-                    }) => {
-                        if output.trim().is_empty() {
-                            let error = anyhow!("agent returned an empty streamed response");
-                            match fail_pending_turn_in_store(
-                                store.as_ref(),
-                                &turn_for_stream,
-                                "empty_model_response",
-                            )
-                            .await
-                            {
-                                Ok(()) => yield Err(error),
-                                Err(storage_error) => yield Err(storage_error.context(
-                                    "empty model response and its turn could not be marked failed",
-                                )),
-                            }
-                            return;
-                        }
-
-                        let completed_at_ms = match unix_timestamp_ms() {
-                            Ok(timestamp) => timestamp.max(turn_for_stream.created_at_ms),
-                            Err(error) => {
-                                yield Err(error.context(
-                                    "failed to timestamp completed streaming response",
-                                ));
-                                return;
-                            }
-                        };
-                        let execution = AgentRunResult {
-                            agent_id: agent_id.clone(),
-                            provider: provider_id.clone(),
-                            model: model_id.clone(),
-                            output: output.clone(),
-                            finish_reason,
-                            usage,
-                            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
-                        };
-                        let completion = store
-                            .complete_turn(CompleteTurnRequest {
-                                turn_id: turn_for_stream.id.clone(),
-                                assistant_message: NewConversationMessage {
-                                    id: assistant_message_id.clone(),
-                                    session_id: session_id.clone(),
-                                    role: ConversationRole::Assistant,
-                                    content: output,
-                                    created_at_ms: completed_at_ms,
-                                    execution: Some(AssistantExecutionMetadata {
-                                        provider_id: provider_id.clone(),
-                                        model_id: model_id.clone(),
-                                        finish_reason,
-                                        usage,
-                                    }),
-                                },
-                                completed_at_ms,
-                            })
-                            .await;
-
-                        match completion {
-                            Ok(completed) if completed.status == TurnStatus::Completed => {
-                                yield Ok(ConversationStreamEvent::Completed(
-                                    Box::new(ConversationResponse {
-                                        turn: completed,
-                                        execution,
-                                    }),
-                                ));
-                            }
-                            Ok(_) => {
-                                yield Err(anyhow!(
-                                    "storage returned a non-completed turn after stream completion"
-                                ));
-                            }
-                            Err(error) => {
-                                // The storage transaction is atomic. On failure the turn
-                                // remains pending and can be resumed with the same IDs.
-                                yield Err(error.context(
-                                    "failed to atomically persist streamed response and complete turn",
-                                ));
-                            }
-                        }
-                        return;
-                    }
                     Err(error) => {
                         match fail_pending_turn_in_store(
                             store.as_ref(),
@@ -542,10 +508,145 @@ impl ConversationService {
                         }
                         return;
                     }
+                    Ok(ConversationExecutionEvent::Model(ModelStreamEvent::TextDelta(delta)))
+                    | Ok(ConversationExecutionEvent::ToolUse(AgentToolUseStreamEvent::TextDelta(delta))) => {
+                        if !delta.is_empty() {
+                            text_output.push_str(&delta);
+                            yield Ok(ConversationStreamEvent::TextDelta(delta));
+                        }
+                    }
+                    Ok(ConversationExecutionEvent::Model(ModelStreamEvent::ToolCallDelta(_))) => {
+                        let error = anyhow!(
+                            "provider streamed a tool call into a text-only conversation path"
+                        );
+                        match fail_pending_turn_in_store(
+                            store.as_ref(),
+                            &turn_for_stream,
+                            "stream_execution_failed",
+                        )
+                        .await
+                        {
+                            Ok(()) => yield Err(error),
+                            Err(storage_error) => yield Err(storage_error.context(
+                                "unexpected tool-call stream and its turn could not be marked failed",
+                            )),
+                        }
+                        return;
+                    }
+                    Ok(ConversationExecutionEvent::ToolUse(AgentToolUseStreamEvent::ToolExecutionStarted {
+                        tool_id,
+                        tool_name,
+                    })) => {
+                        yield Ok(ConversationStreamEvent::ToolExecutionStarted {
+                            tool_id,
+                            tool_name,
+                        });
+                    }
+                    Ok(ConversationExecutionEvent::ToolUse(AgentToolUseStreamEvent::ToolExecutionCompleted {
+                        tool_id,
+                        tool_name,
+                        duration_ms,
+                    })) => {
+                        yield Ok(ConversationStreamEvent::ToolExecutionCompleted {
+                            tool_id,
+                            tool_name,
+                            duration_ms,
+                        });
+                    }
+                    Ok(ConversationExecutionEvent::ToolUse(AgentToolUseStreamEvent::ToolExecutionFailed {
+                        tool_id,
+                        tool_name,
+                        code,
+                        execution_started,
+                    })) => {
+                        yield Ok(ConversationStreamEvent::ToolExecutionFailed {
+                            tool_id,
+                            tool_name,
+                            code,
+                            execution_started,
+                        });
+                    }
+                    Ok(ConversationExecutionEvent::Model(ModelStreamEvent::Completed {
+                        finish_reason,
+                        usage,
+                    })) => {
+                        if text_output.trim().is_empty() {
+                            match fail_pending_turn_in_store(
+                                store.as_ref(),
+                                &turn_for_stream,
+                                "empty_model_response",
+                            )
+                            .await
+                            {
+                                Ok(()) => yield Err(anyhow!("agent returned an empty streamed response")),
+                                Err(storage_error) => yield Err(storage_error.context(
+                                    "empty model response and its turn could not be marked failed",
+                                )),
+                            }
+                            return;
+                        }
+
+                        let execution = AgentRunResult {
+                            agent_id: agent_id.clone(),
+                            provider: provider_id.clone(),
+                            model: model_id.clone(),
+                            output: text_output,
+                            finish_reason,
+                            usage,
+                            duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                        };
+                        match complete_streamed_turn(
+                            store.as_ref(),
+                            &turn_for_stream,
+                            &session_id,
+                            &assistant_message_id,
+                            execution,
+                        )
+                        .await
+                        {
+                            Ok(response) => yield Ok(ConversationStreamEvent::Completed(Box::new(response))),
+                            Err(error) => yield Err(error.context(
+                                "failed to atomically persist streamed response and complete turn",
+                            )),
+                        }
+                        return;
+                    }
+                    Ok(ConversationExecutionEvent::ToolUse(AgentToolUseStreamEvent::Completed(response))) => {
+                        let execution = response.execution;
+                        if execution.output.trim().is_empty() {
+                            match fail_pending_turn_in_store(
+                                store.as_ref(),
+                                &turn_for_stream,
+                                "empty_model_response",
+                            )
+                            .await
+                            {
+                                Ok(()) => yield Err(anyhow!("agent returned an empty final streamed response")),
+                                Err(storage_error) => yield Err(storage_error.context(
+                                    "empty final response and its turn could not be marked failed",
+                                )),
+                            }
+                            return;
+                        }
+                        match complete_streamed_turn(
+                            store.as_ref(),
+                            &turn_for_stream,
+                            &session_id,
+                            &assistant_message_id,
+                            execution,
+                        )
+                        .await
+                        {
+                            Ok(response) => yield Ok(ConversationStreamEvent::Completed(Box::new(response))),
+                            Err(error) => yield Err(error.context(
+                                "failed to atomically persist streamed tool-use response and complete turn",
+                            )),
+                        }
+                        return;
+                    }
                 }
             }
 
-            let error = anyhow!("provider stream ended without a terminal completion event");
             match fail_pending_turn_in_store(
                 store.as_ref(),
                 &turn_for_stream,
@@ -553,7 +654,7 @@ impl ConversationService {
             )
             .await
             {
-                Ok(()) => yield Err(error),
+                Ok(()) => yield Err(anyhow!("provider stream ended without a terminal completion event")),
                 Err(storage_error) => yield Err(storage_error.context(
                     "incomplete stream and its turn could not be marked failed",
                 )),
@@ -588,6 +689,46 @@ async fn fail_pending_turn_in_store(
         })
         .await?;
     Ok(())
+}
+
+async fn complete_streamed_turn(
+    store: &dyn ConversationTurnStore,
+    turn: &ConversationTurn,
+    session_id: &SessionId,
+    assistant_message_id: &MessageId,
+    execution: AgentRunResult,
+) -> Result<ConversationResponse> {
+    if execution.output.trim().is_empty() {
+        bail!("agent returned an empty streamed response");
+    }
+    let completed_at_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
+    let completed = store
+        .complete_turn(CompleteTurnRequest {
+            turn_id: turn.id.clone(),
+            assistant_message: NewConversationMessage {
+                id: assistant_message_id.clone(),
+                session_id: session_id.clone(),
+                role: ConversationRole::Assistant,
+                content: execution.output.clone(),
+                created_at_ms: completed_at_ms,
+                execution: Some(AssistantExecutionMetadata {
+                    provider_id: execution.provider.clone(),
+                    model_id: execution.model.clone(),
+                    finish_reason: execution.finish_reason,
+                    usage: execution.usage,
+                }),
+            },
+            completed_at_ms,
+        })
+        .await
+        .context("failed to atomically persist assistant response and complete turn")?;
+    if completed.status != TurnStatus::Completed {
+        bail!("storage returned a non-completed turn after successful completion");
+    }
+    Ok(ConversationResponse {
+        turn: completed,
+        execution,
+    })
 }
 
 fn history_to_model_messages(messages: Vec<ConversationMessage>) -> Result<Vec<ModelMessage>> {
