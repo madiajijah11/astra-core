@@ -261,3 +261,99 @@ approval must not be silently restored or retried. Once Started is committed,
 an interrupted effect follows the Milestone 2C.6 Unknown/reconciliation protocol.
 This is single-use admission, not an atomic transaction with an external system
 and not exactly-once execution.
+
+## Streaming tool execution and interruption recovery
+
+Milestone 2C.8 extends the explicit ConversationService ToolEngine opt-in with
+streaming model/tool/model orchestration. ModelProvider streams provider-neutral
+ModelToolCallDelta values containing a call index and optional ID/name plus
+argument fragments. The provider adapter does not invoke tools.
+
+AgentToolUseService owns fragment assembly and enforces:
+- A bounded argument buffer per call.
+- Stable ID and name fragments for each index.
+- A terminal provider completion before JSON parsing or dispatch.
+- Valid object JSON, contiguous indexes, unique call IDs, and aliases advertised
+  by the current read-only discovery snapshot.
+- The configured call, round, and total execution deadlines.
+- Sequential ToolEngine dispatch for ReadOnly tools only.
+
+No partial function call is executable. EOF, malformed JSON, changed metadata,
+unadvertised aliases, or a missing terminal completion fail before the batch is
+dispatched. SideEffecting tools remain excluded from model discovery. 2C.7
+approval continues to serve trusted-host initiated side effects only.
+
+ConversationService.run_stream forwards text and transient tool status events.
+The assistant response and durable turn completion are committed together only
+after the final model step has completed. Tool output exchanges are passed to
+the next model step in memory; they are not yet durable checkpoints.
+
+Each logical tool call uses the stable TurnId plus a one-based ordinal as its
+ToolCallId. Before resuming a pending tool-use turn, AgentToolUseService checks
+all possible call IDs for that scope through ToolAuditSink.lookup_execution.
+The SQLite and in-memory sinks implement this read. A custom sink with no
+lookup support fails closed. If any call record exists, the pending turn is
+marked tool_recovery_required and is not replayed, because the completed tool
+result may not have been checkpointed for the next model step.
+
+ToolEngine arms an in-flight execution guard after the durable Started event.
+When a handler future is cancelled or its deadline/output boundary makes the
+outcome uncertain, the guard attempts an Interrupted audit write. SQLite
+transitions Started to Unknown. If the process crashes before the guard's
+asynchronous audit write completes, the row remains Started and is handled by
+the existing 2C.6 operator recovery flow. Neither state triggers automatic
+replay.
+
+A call record is enough to block replay, including Completed, Failed, Denied,
+Started, or Unknown. This is deliberately conservative. A future checkpoint
+milestone can persist tool results and resume from the next orchestration step;
+2C.8 does not claim that capability or exactly-once execution of external
+effects.
+
+## Streaming tool execution and interruption recovery
+
+Milestone 2C.8 extends the explicit ConversationService ToolEngine opt-in with
+streaming model/tool/model orchestration. ModelProvider streams provider-neutral
+ModelToolCallDelta values containing a call index and optional ID/name plus
+argument fragments. The provider adapter does not invoke tools.
+
+AgentToolUseService owns fragment assembly and enforces:
+- A bounded argument buffer per call.
+- Stable ID and name fragments for each index.
+- A terminal provider completion before JSON parsing or dispatch.
+- Valid object JSON, contiguous indexes, unique call IDs, and aliases advertised
+  by the current read-only discovery snapshot.
+- The configured call, round, and total execution deadlines.
+- Sequential ToolEngine dispatch for ReadOnly tools only.
+
+No partial function call is executable. EOF, malformed JSON, changed metadata,
+unadvertised aliases, or a missing terminal completion fail before the batch is
+dispatched. SideEffecting tools remain excluded from model discovery. 2C.7
+approval continues to serve trusted-host initiated side effects only.
+
+ConversationService.run_stream forwards text and transient tool status events.
+The assistant response and durable turn completion are committed together only
+after the final model step has completed. Tool output exchanges are passed to
+the next model step in memory; they are not yet durable checkpoints.
+
+Each logical tool call uses the stable TurnId plus a one-based ordinal as its
+ToolCallId. Before resuming a pending tool-use turn, AgentToolUseService checks
+all possible call IDs for that scope through ToolAuditSink.lookup_execution.
+The SQLite and in-memory sinks implement this read. A custom sink with no
+lookup support fails closed. If any call record exists, the pending turn is
+marked tool_recovery_required and is not replayed, because the completed tool
+result may not have been checkpointed for the next model step.
+
+ToolEngine arms an in-flight execution guard after the durable Started event.
+When a handler future is cancelled or its deadline/output boundary makes the
+outcome uncertain, the guard attempts an Interrupted audit write. SQLite
+transitions Started to Unknown. If the process crashes before the guard's
+asynchronous audit write completes, the row remains Started and is handled by
+the existing 2C.6 operator recovery flow. Neither state triggers automatic
+replay.
+
+A call record is enough to block replay, including Completed, Failed, Denied,
+Started, or Unknown. This is deliberately conservative. A future checkpoint
+milestone can persist tool results and resume from the next orchestration step;
+2C.8 does not claim that capability or exactly-once execution of external
+effects.

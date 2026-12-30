@@ -106,7 +106,9 @@ for each logical operation. Reusing an ID intentionally fails closed.
 4. A duplicate Started event for the same ToolCallId fails closed.
 5. Completed, Failed, and Denied states are durably represented.
 6. A Started record survives close/reopen and can be marked Unknown explicitly.
-7. Unknown records can be reconciled to one of the three explicit outcomes.
+7. An Interrupted audit event transitions Started to Unknown when a cancelled
+   handler is still running under the process runtime.
+8. Unknown records can be reconciled to one of the three explicit outcomes.
 8. Reconciled IDs cannot be re-used.
 9. Exact terminal event retries are idempotent; conflicting transitions fail.
 10. Ledger rows contain no raw tool input/output or secrets.
@@ -140,3 +142,16 @@ Validated on Ubuntu latest and Windows Server 2022 using Rust 1.100.1:
   invocation using an already-consumed call ID is rejected before the handler
   can run a second time.
 - GitHub Actions run #112: [Linux + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52654152424).
+
+## Milestone 2C.8 recovery extension
+
+Streaming ToolEngine execution may cancel or time out after a durable Started
+write. Because the handler may already have reached an external system, the
+in-flight guard attempts an Interrupted audit event, which SQLite records as
+Started to Unknown. A process crash before that asynchronous update completes
+leaves Started for the normal 2C.6 recovery operator.
+
+Conversation-level replay is even more conservative: if a pending tool-use turn
+has any execution record in its deterministic CallId range, it is failed with
+tool_recovery_required. It is not replayed because 2C.8 does not persist
+intermediate tool results as turn checkpoints.

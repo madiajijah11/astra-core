@@ -106,8 +106,11 @@ response is committed through the existing atomic durable turn completion
 operation. Failures mark the pending turn failed through the existing safe failure
 code path.
 
-The `run_stream()` path remains text-only. This is deliberate until streaming
-tool-call framing, cancellation, and durable recovery semantics are specified.
+At the completion of Milestone 2C.5, the `run_stream()` path was text-only.
+Milestone 2C.8 later adds an explicit streaming tool-use path when the
+ConversationService is constructed with ToolEngine. The plain constructor and
+the text-only provider path remain unchanged. See the 2C.8 specification for
+fragment assembly, cancellation, and fail-closed replay semantics.
 
 ## Acceptance criteria
 

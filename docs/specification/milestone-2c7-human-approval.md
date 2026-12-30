@@ -171,3 +171,10 @@ Validated on Ubuntu latest and Windows Server 2022 with Rust 1.100.1:
   - SQLite adapter: 29
 - Clippy with warnings denied: passed on both platforms.
 - GitHub Actions run #131: [Linux + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52658751116).
+
+## Compatibility with streaming tool orchestration
+
+Milestone 2C.8 adds streaming model/tool/model execution for ReadOnly tools
+only. It does not expose SideEffecting tools to model discovery or change the
+trusted-host approval path above. Human-approved SideEffecting execution remains
+a separate host-initiated operation and is not part of the model tool-call loop.

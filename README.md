@@ -149,13 +149,15 @@ Astra now supports a bounded, provider-neutral model/tool/model loop:
   definitions, and total execution time.
 - Tool results return to the model as structured tool exchanges. Only the final
   assistant response is returned to ConversationService for durable completion.
-- `ConversationService::with_tool_engine` enables the non-streaming tool-use
-  path without changing the existing text-only constructor or streaming path.
+- `ConversationService::with_tool_engine` explicitly enables bounded tool use
+  for both `run()` and `run_stream()`; the plain constructor remains text-only.
+- The streaming path assembles provider fragments and validates the complete
+  function-call batch before any tool is dispatched.
 
 Side-effecting tools are deliberately not offered to the model. Trusted-host
 human approval and the durable execution ledger are now implemented for
-host-initiated actions. Streaming tool calls, model-mediated side effects,
-automatic retries, and multi-agent delegation remain later work.
+host-initiated actions. Model-mediated side effects, automatic retries,
+and multi-agent delegation remain out of scope.
 
 ## Cross-platform CI
 
@@ -223,3 +225,77 @@ without the handler running if the audit store is unavailable. This intentionall
 fails closed. After Started is durable, crash recovery follows the explicit
 Unknown/reconciliation process from Milestone 2C.6. The design provides
 single-use admission per approval and CallId, not exactly-once external effects.
+
+## Streaming Tool Execution & Recovery — Milestone 2C.8
+
+The optional ConversationService tool-use path now supports streaming
+model/tool/model orchestration for policy-approved ReadOnly tools:
+
+- Provider-neutral ModelToolCallDelta events carry indexed fragments of call
+  IDs, function names, and JSON arguments. Provider fragments are assembled
+  in memory; no tool executes until the model stream emits terminal completion.
+- The complete batch is checked for contiguous indexes, valid unique IDs,
+  advertised aliases, object arguments, and configured round/call limits
+  before its first dispatch.
+- ReadOnly tools execute sequentially through ToolEngine and return as
+  structured tool exchanges to the next model step. SideEffecting tools remain
+  absent from model discovery; the 2C.7 trusted-host approval path stays
+  separate.
+- ConversationService forwards text and transient tool status events and
+  persists only the final assistant message with atomic turn completion.
+- A cancelled in-flight handler is marked Unknown through the Interrupted
+  audit event when the process runtime is still available. A hard process crash
+  may leave Started for the existing explicit 2C.6 recovery procedure.
+- Tool execution records are not yet result checkpoints. If a pending turn has
+  any call record, a retry fails closed with tool_recovery_required rather than
+  replaying a possibly completed operation. A turn with no tool execution
+  record can still resume with its stable TurnId and message IDs.
+
+The streaming path requires an audit sink that supports execution lookup.
+SQLite and the in-memory test sink implement this port; a custom sink that
+keeps the default unsupported lookup fails closed before model generation.
+The in-memory sink is process-local and is not a substitute for durable SQLite
+recovery in production.
+
+A ToolExecutionStarted stream notification is a transient dispatch status, not
+a durable success receipt. The durable ledger is authoritative for execution
+state. This milestone does not add tool-result checkpoints, automatic retries,
+parallel tool calls, model-directed side effects, or exactly-once guarantees
+for external systems.
+
+## Streaming Tool Execution & Recovery — Milestone 2C.8
+
+The optional ConversationService tool-use path now supports streaming
+model/tool/model orchestration for policy-approved ReadOnly tools:
+
+- Provider-neutral ModelToolCallDelta events carry indexed fragments of call
+  IDs, function names, and JSON arguments. Provider fragments are assembled
+  in memory; no tool executes until the model stream emits terminal completion.
+- The complete batch is checked for contiguous indexes, valid unique IDs,
+  advertised aliases, object arguments, and configured round/call limits
+  before its first dispatch.
+- ReadOnly tools execute sequentially through ToolEngine and return as
+  structured tool exchanges to the next model step. SideEffecting tools remain
+  absent from model discovery; the 2C.7 trusted-host approval path stays
+  separate.
+- ConversationService forwards text and transient tool status events and
+  persists only the final assistant message with atomic turn completion.
+- A cancelled in-flight handler is marked Unknown through the Interrupted
+  audit event when the process runtime is still available. A hard process crash
+  may leave Started for the existing explicit 2C.6 recovery procedure.
+- Tool execution records are not yet result checkpoints. If a pending turn has
+  any call record, a retry fails closed with tool_recovery_required rather than
+  replaying a possibly completed operation. A turn with no tool execution
+  record can still resume with its stable TurnId and message IDs.
+
+The streaming path requires an audit sink that supports execution lookup.
+SQLite and the in-memory test sink implement this port; a custom sink that
+keeps the default unsupported lookup fails closed before model generation.
+The in-memory sink is process-local and is not a substitute for durable SQLite
+recovery in production.
+
+A ToolExecutionStarted stream notification is a transient dispatch status, not
+a durable success receipt. The durable ledger is authoritative for execution
+state. This milestone does not add tool-result checkpoints, automatic retries,
+parallel tool calls, model-directed side effects, or exactly-once guarantees
+for external systems.

@@ -143,3 +143,69 @@ exactly-once external side effects.
 Side-effecting tools remain hidden from model discovery. Exposing them to a
 model requires a later, separate approval UX, execution-context, and recovery
 review.
+
+## ADR-010: Streaming tool calls are assembled before dispatch and never blindly replayed
+
+Status: Accepted for Milestone 2C.8
+
+Provider streaming adapters emit provider-neutral fragments only. The
+AgentToolUseService assembles each call by index and validates the full
+assistant batch after a terminal completion event. No handler is invoked for a
+partial call, truncated stream, malformed argument object, duplicate call ID,
+non-contiguous index, or alias not advertised to the model.
+
+Model-driven streaming orchestration is ReadOnly-only. SideEffecting actions
+remain host-initiated through the separate approval boundary in ADR-009.
+
+Tool calls execute sequentially through ToolEngine. ConversationService
+persists only the final assistant response and completed turn atomically.
+Provider deltas, partial assistant text, and intermediate tool exchanges are
+transient until that terminal commit.
+
+A cancelled or timed-out in-flight handler may have performed its operation.
+After Started, the execution guard attempts to transition the durable ledger
+to Unknown using an Interrupted event. If the process terminates before that
+write completes, the Started row remains subject to explicit 2C.6 recovery.
+
+Tool results are not yet durable checkpoints. If a pending turn has any
+execution record for its deterministic TurnId/ordinal CallId range, retries
+fail closed with tool_recovery_required. This avoids repeating an operation
+whose result may have been lost. A turn with no execution record remains
+resumable through its stable turn and message identities.
+
+This is fail-closed replay prevention, not exactly-once external effects.
+Automatic continuation after a completed tool call requires a future durable
+tool-result checkpoint design.
+
+## ADR-010: Streaming tool calls are assembled before dispatch and never blindly replayed
+
+Status: Accepted for Milestone 2C.8
+
+Provider streaming adapters emit provider-neutral fragments only. The
+AgentToolUseService assembles each call by index and validates the full
+assistant batch after a terminal completion event. No handler is invoked for a
+partial call, truncated stream, malformed argument object, duplicate call ID,
+non-contiguous index, or alias not advertised to the model.
+
+Model-driven streaming orchestration is ReadOnly-only. SideEffecting actions
+remain host-initiated through the separate approval boundary in ADR-009.
+
+Tool calls execute sequentially through ToolEngine. ConversationService
+persists only the final assistant response and completed turn atomically.
+Provider deltas, partial assistant text, and intermediate tool exchanges are
+transient until that terminal commit.
+
+A cancelled or timed-out in-flight handler may have performed its operation.
+After Started, the execution guard attempts to transition the durable ledger
+to Unknown using an Interrupted event. If the process terminates before that
+write completes, the Started row remains subject to explicit 2C.6 recovery.
+
+Tool results are not yet durable checkpoints. If a pending turn has any
+execution record for its deterministic TurnId/ordinal CallId range, retries
+fail closed with tool_recovery_required. This avoids repeating an operation
+whose result may have been lost. A turn with no execution record remains
+resumable through its stable turn and message identities.
+
+This is fail-closed replay prevention, not exactly-once external effects.
+Automatic continuation after a completed tool call requires a future durable
+tool-result checkpoint design.
