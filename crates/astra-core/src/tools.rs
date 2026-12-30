@@ -491,11 +491,138 @@ pub struct ToolAuditEvent {
     pub occurred_at_ms: u64,
     pub duration_ms: Option<u64>,
     pub failure_code: Option<ToolErrorCode>,
+    /// True after the durable execution boundary has been crossed. A process
+    /// crash after this point leaves an outcome that must be reconciled.
+    pub execution_started: bool,
 }
 
 #[async_trait]
 pub trait ToolAuditSink: Send + Sync {
+    /// Persist a sanitized lifecycle event. Durable sinks must reject a second
+    /// Started event for the same ToolCallId rather than invoking a handler twice.
     async fn record(&self, event: ToolAuditEvent) -> Result<()>;
+}
+
+/// Durable status of one logical native-tool execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionLedgerStatus {
+    Started,
+    Completed,
+    Failed,
+    Denied,
+    Unknown,
+    ReconciledCompleted,
+    ReconciledFailed,
+    ReconciledNotExecuted,
+}
+
+/// Operator-provided outcome after an interrupted execution is investigated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionResolution {
+    ConfirmedCompleted,
+    ConfirmedFailed,
+    ConfirmedNotExecuted,
+}
+
+/// Sanitized durable record. Raw tool input, output, credentials, and diagnostics
+/// are deliberately excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolExecutionLedgerRecord {
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub status: ToolExecutionLedgerStatus,
+    pub first_seen_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub failure_code: Option<ToolErrorCode>,
+    pub execution_started: bool,
+    pub resolution: Option<ToolExecutionResolution>,
+}
+
+impl ToolExecutionLedgerRecord {
+    pub fn validate(&self) -> Result<()> {
+        ToolId::new(self.tool_id.as_str())?;
+        ToolCallId::new(self.call_id.as_str())?;
+        validate_tool_identifier(&self.agent_id, "agent_id")?;
+        if let Some(session_id) = &self.session_id {
+            validate_tool_identifier(session_id.as_str(), "session_id")?;
+        }
+        if self.updated_at_ms < self.first_seen_at_ms {
+            bail!("tool execution ledger timestamps are invalid");
+        }
+
+        let valid = match self.status {
+            ToolExecutionLedgerStatus::Started => {
+                self.execution_started && self.failure_code.is_none() && self.resolution.is_none()
+            }
+            ToolExecutionLedgerStatus::Completed => {
+                self.execution_started
+                    && self.duration_ms.is_some()
+                    && self.failure_code.is_none()
+                    && self.resolution.is_none()
+            }
+            ToolExecutionLedgerStatus::Failed => {
+                self.failure_code.is_some() && self.resolution.is_none()
+            }
+            ToolExecutionLedgerStatus::Denied => {
+                !self.execution_started && self.failure_code.is_some() && self.resolution.is_none()
+            }
+            ToolExecutionLedgerStatus::Unknown => {
+                self.execution_started && self.failure_code.is_none() && self.resolution.is_none()
+            }
+            ToolExecutionLedgerStatus::ReconciledCompleted => {
+                self.execution_started
+                    && self.resolution == Some(ToolExecutionResolution::ConfirmedCompleted)
+            }
+            ToolExecutionLedgerStatus::ReconciledFailed => {
+                self.execution_started
+                    && self.resolution == Some(ToolExecutionResolution::ConfirmedFailed)
+            }
+            ToolExecutionLedgerStatus::ReconciledNotExecuted => {
+                self.execution_started
+                    && self.resolution == Some(ToolExecutionResolution::ConfirmedNotExecuted)
+            }
+        };
+        if !valid {
+            bail!("tool execution ledger fields do not match its lifecycle status");
+        }
+        Ok(())
+    }
+}
+
+/// Query and recovery operations for a durable execution ledger.
+///
+/// mark_interrupted is deliberately explicit. The caller must first ensure the
+/// worker that owned the Started record is no longer active; opening a database
+/// must never automatically classify live executions as interrupted.
+#[async_trait]
+pub trait ToolExecutionLedger: ToolAuditSink {
+    async fn get_execution(
+        &self,
+        call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>>;
+
+    async fn list_unresolved_executions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ToolExecutionLedgerRecord>>;
+
+    async fn mark_interrupted(
+        &self,
+        call_id: ToolCallId,
+        interrupted_at_ms: u64,
+    ) -> Result<ToolExecutionLedgerRecord>;
+
+    async fn reconcile_unknown(
+        &self,
+        call_id: ToolCallId,
+        resolution: ToolExecutionResolution,
+        reconciled_at_ms: u64,
+    ) -> Result<ToolExecutionLedgerRecord>;
 }
 
 /// Bounded-purpose in-memory audit sink for tests and local development.
@@ -651,6 +778,7 @@ impl ToolEngine {
                         ToolAuditEventKind::Denied,
                         None,
                         Some(error.code()),
+                        false,
                     ),
                     false,
                 )
@@ -666,6 +794,7 @@ impl ToolEngine {
                         ToolAuditEventKind::Denied,
                         None,
                         Some(error.code()),
+                        false,
                     ),
                     false,
                 )
@@ -713,6 +842,7 @@ impl ToolEngine {
                 ToolAuditEventKind::Started,
                 Some(elapsed_ms(started)),
                 None,
+                true,
             ),
             false,
         )
@@ -775,6 +905,7 @@ impl ToolEngine {
                 ToolAuditEventKind::Completed,
                 Some(duration_ms),
                 None,
+                true,
             ),
             true,
         )
@@ -803,6 +934,7 @@ impl ToolEngine {
                 ToolAuditEventKind::Failed,
                 duration_ms,
                 Some(code),
+                execution_started,
             ),
             execution_started,
         )
@@ -830,6 +962,7 @@ fn audit_event(
     kind: ToolAuditEventKind,
     duration_ms: Option<u64>,
     failure_code: Option<ToolErrorCode>,
+    execution_started: bool,
 ) -> ToolAuditEvent {
     ToolAuditEvent {
         call_id: context.call_id.clone(),
@@ -844,6 +977,7 @@ fn audit_event(
             .min(u64::MAX as u128) as u64,
         duration_ms,
         failure_code,
+        execution_started,
     }
 }
 
