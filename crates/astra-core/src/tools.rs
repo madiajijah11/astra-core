@@ -203,6 +203,31 @@ pub struct ToolExecutionContext {
     pub call_id: ToolCallId,
     pub agent_id: AgentId,
     pub session_id: Option<SessionId>,
+    /// Durable conversation identity, present only for conversation-owned calls.
+    pub turn_id: Option<TurnId>,
+    /// Current conversation worker fence. Must be paired with turn_id.
+    pub fencing_token: Option<u64>,
+}
+
+impl ToolExecutionContext {
+    fn validate(&self) -> Result<()> {
+        ToolCallId::new(self.call_id.as_str())?;
+        validate_tool_identifier(&self.agent_id, "agent_id")?;
+        if let Some(session_id) = &self.session_id {
+            SessionId::new(session_id.as_str())?;
+        }
+        match (&self.turn_id, self.fencing_token) {
+            (None, None) => Ok(()),
+            (Some(turn_id), Some(token)) => {
+                TurnId::new(turn_id.as_str())?;
+                if token == 0 || token > i64::MAX as u64 {
+                    bail!("conversation worker fencing token is invalid");
+                }
+                Ok(())
+            }
+            _ => bail!("conversation turn ID and worker fencing token must be provided together"),
+        }
+    }
 }
 
 /// Implemented by trusted Astra-native tool handlers.
@@ -687,6 +712,10 @@ pub struct ToolAuditEvent {
     pub tool_id: ToolId,
     pub agent_id: AgentId,
     pub session_id: Option<SessionId>,
+    /// Durable conversation identity for turn-owned tool calls.
+    pub turn_id: Option<TurnId>,
+    /// Fencing token carried by the worker that initiated the invocation.
+    pub fencing_token: Option<u64>,
     pub kind: ToolAuditEventKind,
     pub occurred_at_ms: u64,
     pub duration_ms: Option<u64>,
@@ -694,6 +723,22 @@ pub struct ToolAuditEvent {
     /// True after the durable execution boundary has been crossed. A process
     /// crash after this point leaves an outcome that must be reconciled.
     pub execution_started: bool,
+}
+
+impl ToolAuditEvent {
+    pub fn validate_fence(&self) -> Result<()> {
+        match (&self.turn_id, self.fencing_token) {
+            (None, None) => Ok(()),
+            (Some(turn_id), Some(token)) => {
+                TurnId::new(turn_id.as_str())?;
+                if token == 0 || token > i64::MAX as u64 {
+                    bail!("tool audit conversation fencing token is invalid");
+                }
+                Ok(())
+            }
+            _ => bail!("tool audit turn ID and fencing token must be provided together"),
+        }
+    }
 }
 
 #[async_trait]
@@ -1495,8 +1540,7 @@ impl ToolEngine {
             ));
         };
         if ToolId::new(request.tool_id.as_str()).is_err()
-            || ToolCallId::new(request.context.call_id.as_str()).is_err()
-            || validate_tool_identifier(&request.context.agent_id, "agent_id").is_err()
+            || request.context.validate().is_err()
             || ToolApprovalId::new(approval_id.as_str()).is_err()
             || ttl_ms == 0
             || ttl_ms > MAX_TOOL_APPROVAL_TTL_MS
@@ -2033,6 +2077,8 @@ fn audit_event(
         tool_id: tool_id.clone(),
         agent_id: context.agent_id.clone(),
         session_id: context.session_id.clone(),
+        turn_id: context.turn_id.clone(),
+        fencing_token: context.fencing_token,
         kind,
         occurred_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2179,6 +2225,8 @@ mod dispatcher_tests {
             call_id: ToolCallId::new(call_id).expect("call ID"),
             agent_id: "agent-a".into(),
             session_id: None,
+            turn_id: None,
+            fencing_token: None,
         }
     }
 

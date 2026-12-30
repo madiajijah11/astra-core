@@ -77,6 +77,7 @@ pub struct AgentToolUseRequest {
     pub history: Vec<ModelMessage>,
     pub input: String,
     pub session_id: Option<SessionId>,
+    pub turn_id: Option<TurnId>,
     pub fencing_token: Option<u64>,
 }
 
@@ -84,6 +85,16 @@ impl AgentToolUseRequest {
     fn validate(&self) -> Result<()> {
         if self.execution_scope.trim().is_empty() {
             bail!("agent tool-use execution_scope must not be empty");
+        }
+        match (&self.turn_id, self.fencing_token) {
+            (None, None) => {}
+            (Some(turn_id), Some(token)) => {
+                TurnId::new(turn_id.as_str())?;
+                if token == 0 || token > i64::MAX as u64 {
+                    bail!("agent tool-use fencing token is invalid");
+                }
+            }
+            _ => bail!("agent tool-use turn ID and fencing token must be provided together"),
         }
         // Reserve enough room for the highest bounded tool-call ordinal.
         ToolCallId::new(format!("{}-tool-32", self.execution_scope))?;
@@ -449,6 +460,8 @@ impl AgentToolUseService {
                                     call_id: call.execution_call_id.clone(),
                                     agent_id: request_for_stream.agent_id.clone(),
                                     session_id: request_for_stream.session_id.clone(),
+                                    turn_id: request_for_stream.turn_id.clone(),
+                                    fencing_token: request_for_stream.fencing_token,
                                 },
                                 input: call.model_call.arguments.clone(),
                             },
@@ -903,6 +916,8 @@ impl AgentToolUseService {
                     call_id: call_id.clone(),
                     agent_id: request.agent_id.clone(),
                     session_id: request.session_id.clone(),
+                    turn_id: request.turn_id.clone(),
+                    fencing_token: request.fencing_token,
                 };
 
                 let result = self
@@ -1269,6 +1284,7 @@ mod tests {
             history: Vec::new(),
             input: "Find Astra".into(),
             session_id: None,
+            turn_id: None,
             fencing_token: None,
         }
     }

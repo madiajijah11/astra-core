@@ -314,6 +314,7 @@ impl ConversationService {
                     history,
                     input: request.input,
                     session_id: Some(session.id.clone()),
+                    turn_id: Some(turn.id.clone()),
                     fencing_token: Some(lease.fencing_token),
                 })
                 .await
