@@ -698,6 +698,12 @@ const TURN_COLUMNS: &str = "
     status, created_at_ms, updated_at_ms, failure_code, version
 ";
 
+const TURN_COLUMNS_QUALIFIED: &str = "
+    turn.turn_id, turn.session_id, turn.agent_id, turn.user_message_id,
+    turn.assistant_message_id, turn.status, turn.created_at_ms,
+    turn.updated_at_ms, turn.failure_code, turn.version
+";
+
 async fn reserve_session_writer(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session_id: &str,
@@ -2288,7 +2294,7 @@ impl SqliteSessionStore {
         let after_turn_id = query.after_turn_id.as_ref().map(TurnId::as_str);
         let rows = sqlx::query(&format!(
             r#"
-            SELECT {TURN_COLUMNS}
+            SELECT {TURN_COLUMNS_QUALIFIED}
             FROM conversation_turns AS turn
             LEFT JOIN conversation_turn_leases AS lease ON lease.turn_id = turn.turn_id
             WHERE turn.status = 'pending'
