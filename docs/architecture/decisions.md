@@ -329,3 +329,24 @@ shared ranker, and tag filters retain OR semantics.
 
 SQLite FTS5 remains an implementation option to benchmark, not a core contract.
 No vector extension or embedding provider is required for lexical retrieval.
+
+
+## ADR-015: Embeddings are provider-neutral and bound to an explicit vector space
+
+Status: Accepted for Milestone 2D.4.1
+
+Astra Core defines an embedding provider port and validates every request and
+response. Each embedding model declares provider ID, model ID, a stable
+compatibility space ID, and dimensions. Vector dimensions alone do not establish
+compatibility; semantic comparisons must use vectors associated with the same
+declared embedding model/space.
+
+Query and Document are separate embedding purposes because providers may apply
+different task instructions. The core bounds batch size, input size, and vector
+dimensions, rejects non-finite and zero-magnitude vectors, validates response
+count/order shape and model identity, and owns cosine similarity.
+
+This milestone introduces no concrete embedding provider, credential format,
+vector database, or persistent vector storage. Durable vector records and
+semantic/hybrid retrieval are later milestones. The MemoryStore contract remains
+usable without any embedding dependency.

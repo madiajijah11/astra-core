@@ -382,3 +382,12 @@ memory; a caller must explicitly persist a record with its provenance.
 
 See docs/specification/milestone-2d1-native-memory-domain.md for the first
 implementation slice and the 2D roadmap.
+
+
+### Embedding provider boundary
+
+The core also defines provider-neutral embedding contracts: explicit provider,
+model, and vector-space identities; separate Query and Document purposes;
+validated finite vectors; and cosine similarity. No embedding vendor is selected
+or required. Durable vector storage, semantic recall, and hybrid ranking remain
+separate implementation slices.
