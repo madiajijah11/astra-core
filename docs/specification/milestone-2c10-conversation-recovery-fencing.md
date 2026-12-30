@@ -139,7 +139,7 @@ cargo run -p astra-cli -- recovery prepare --database-path .\data\astra.sqlite <
 Reconcile an Unknown execution after investigating the external result:
 
 ```powershell
-cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite <CALL_ID> --resolution confirmed-not-executed --confirm
+cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite <CALL_ID> --resolution not-executed --confirm
 ```
 
 The CLI does not restart a conversation or invoke a tool. `prepare` only

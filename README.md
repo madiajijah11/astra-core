@@ -351,7 +351,7 @@ The CLI requires the exact SQLite path:
 ```powershell
 cargo run -p astra-cli -- recovery list --database-path .\data\astra.sqlite
 cargo run -p astra-cli -- recovery prepare --database-path .\data\astra.sqlite <TURN_ID>
-cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite <CALL_ID> --resolution confirmed-not-executed --confirm
+cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite <CALL_ID> --resolution not-executed --confirm
 ```
 
 Recovery does not restart the conversation or invoke a tool. Fencing protects
