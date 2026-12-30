@@ -5,9 +5,12 @@
 
 use anyhow::{bail, Context, Result};
 use astra_core::{
+    memory_query_terms, memory_relevance_score, sort_memory_search_results, ArchiveMemoryRequest,
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConsumeToolApprovalRequest,
     ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
-    ConversationTurnStore, FailTurnRequest, MessageId, MessageListQuery, NewConversationMessage,
+    ConversationTurnStore, FailTurnRequest, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
+    MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchResult, MemorySearchScope,
+    MemoryStatus, MemoryStore, MessageId, MessageListQuery, NewConversationMessage, NewMemory,
     NewSession, PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus,
     SessionStore, ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId,
     ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError,
@@ -15,7 +18,7 @@ use astra_core::{
     ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
     ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
     ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
-    MAX_PAGE_SIZE,
+    UpdateMemoryRequest, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -26,7 +29,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -167,6 +170,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v4(&mut transaction).await?;
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -174,27 +178,35 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v4(&mut transaction).await?;
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
             create_schema_v4(&mut transaction).await?;
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
         }
-        5 => create_schema_v6(&mut transaction).await?,
+        5 => {
+            create_schema_v6(&mut transaction).await?;
+            create_schema_v7(&mut transaction).await?;
+        }
+        6 => create_schema_v7(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -617,6 +629,96 @@ async fn create_schema_v6(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
     Ok(())
 }
 
+async fn create_schema_v7(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memories (
+            memory_id TEXT PRIMARY KEY NOT NULL
+                CHECK(length(memory_id) BETWEEN 1 AND 128 AND length(trim(memory_id)) > 0),
+            namespace_kind TEXT NOT NULL CHECK(namespace_kind IN ('shared', 'agent')),
+            agent_id TEXT,
+            kind TEXT NOT NULL CHECK(kind IN ('fact', 'preference', 'procedure', 'episode', 'note')),
+            title TEXT CHECK(title IS NULL OR length(title) <= 200),
+            content TEXT NOT NULL
+                CHECK(length(trim(content)) > 0 AND length(CAST(content AS BLOB)) <= 32768),
+            provenance_origin TEXT NOT NULL CHECK(provenance_origin IN (
+                'user_provided', 'conversation_extracted', 'tool_observed', 'imported'
+            )),
+            provenance_reference TEXT CHECK(
+                provenance_reference IS NULL OR length(provenance_reference) <= 256
+            ),
+            confidence INTEGER NOT NULL CHECK(confidence BETWEEN 0 AND 100),
+            importance INTEGER NOT NULL CHECK(importance BETWEEN 1 AND 5),
+            status TEXT NOT NULL CHECK(status IN ('active', 'archived')),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= created_at_ms),
+            expires_at_ms INTEGER CHECK(expires_at_ms IS NULL OR expires_at_ms > created_at_ms),
+            version INTEGER NOT NULL CHECK(version > 0),
+            CHECK(
+                (namespace_kind = 'shared' AND agent_id IS NULL)
+                OR
+                (namespace_kind = 'agent' AND agent_id IS NOT NULL
+                    AND length(trim(agent_id)) BETWEEN 1 AND 128)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memories table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_tags (
+            memory_id TEXT NOT NULL REFERENCES memories(memory_id) ON DELETE CASCADE,
+            tag TEXT NOT NULL CHECK(length(trim(tag)) BETWEEN 1 AND 192),
+            PRIMARY KEY(memory_id, tag)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory_tags table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memories_shared_status_updated
+         ON memories(status, updated_at_ms DESC, memory_id)
+         WHERE namespace_kind = 'shared'",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create shared memory retrieval index")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memories_agent_status_updated
+         ON memories(agent_id, status, updated_at_ms DESC, memory_id)
+         WHERE namespace_kind = 'agent'",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create agent memory retrieval index")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memories_expiry
+         ON memories(status, expires_at_ms, memory_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory expiry index")?;
+
+    sqlx::query("CREATE INDEX idx_memory_tags_tag_memory ON memory_tags(tag, memory_id)")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to create memory tag lookup index")?;
+
+    sqlx::query("PRAGMA user_version = 7")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 7")?;
+
+    Ok(())
+}
+
 fn turn_lease_from_row(row: SqliteRow) -> Result<ConversationTurnLease> {
     let lease = ConversationTurnLease {
         turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
@@ -628,6 +730,161 @@ fn turn_lease_from_row(row: SqliteRow) -> Result<ConversationTurnLease> {
     };
     lease.validate()?;
     Ok(lease)
+}
+
+fn memory_kind_to_db(kind: MemoryKind) -> &'static str {
+    match kind {
+        MemoryKind::Fact => "fact",
+        MemoryKind::Preference => "preference",
+        MemoryKind::Procedure => "procedure",
+        MemoryKind::Episode => "episode",
+        MemoryKind::Note => "note",
+    }
+}
+
+fn memory_kind_from_db(value: &str) -> Result<MemoryKind> {
+    match value {
+        "fact" => Ok(MemoryKind::Fact),
+        "preference" => Ok(MemoryKind::Preference),
+        "procedure" => Ok(MemoryKind::Procedure),
+        "episode" => Ok(MemoryKind::Episode),
+        "note" => Ok(MemoryKind::Note),
+        other => bail!("SQLite returned unknown memory kind '{other}'"),
+    }
+}
+
+fn memory_origin_to_db(origin: MemoryOrigin) -> &'static str {
+    match origin {
+        MemoryOrigin::UserProvided => "user_provided",
+        MemoryOrigin::ConversationExtracted => "conversation_extracted",
+        MemoryOrigin::ToolObserved => "tool_observed",
+        MemoryOrigin::Imported => "imported",
+    }
+}
+
+fn memory_origin_from_db(value: &str) -> Result<MemoryOrigin> {
+    match value {
+        "user_provided" => Ok(MemoryOrigin::UserProvided),
+        "conversation_extracted" => Ok(MemoryOrigin::ConversationExtracted),
+        "tool_observed" => Ok(MemoryOrigin::ToolObserved),
+        "imported" => Ok(MemoryOrigin::Imported),
+        other => bail!("SQLite returned unknown memory origin '{other}'"),
+    }
+}
+
+fn memory_status_to_db(status: MemoryStatus) -> &'static str {
+    match status {
+        MemoryStatus::Active => "active",
+        MemoryStatus::Archived => "archived",
+    }
+}
+
+fn memory_status_from_db(value: &str) -> Result<MemoryStatus> {
+    match value {
+        "active" => Ok(MemoryStatus::Active),
+        "archived" => Ok(MemoryStatus::Archived),
+        other => bail!("SQLite returned unknown memory status '{other}'"),
+    }
+}
+
+fn memory_namespace_to_db(namespace: &MemoryNamespace) -> Result<(&'static str, Option<&str>)> {
+    match namespace {
+        MemoryNamespace::Shared => Ok(("shared", None)),
+        MemoryNamespace::Agent { agent_id } => {
+            if agent_id.trim().is_empty() || agent_id.len() > 128 {
+                bail!("memory agent namespace is invalid");
+            }
+            Ok(("agent", Some(agent_id.as_str())))
+        }
+    }
+}
+
+fn memory_from_row(row: SqliteRow, tags: Vec<String>) -> Result<MemoryRecord> {
+    let namespace_kind: String = row.try_get("namespace_kind")?;
+    let agent_id: Option<String> = row.try_get("agent_id")?;
+    let namespace = match (namespace_kind.as_str(), agent_id) {
+        ("shared", None) => MemoryNamespace::Shared,
+        ("agent", Some(agent_id)) => MemoryNamespace::agent(agent_id)?,
+        _ => bail!("SQLite memory namespace fields are inconsistent"),
+    };
+    let record = MemoryRecord {
+        id: MemoryId::new(row.try_get::<String, _>("memory_id")?)?,
+        namespace,
+        kind: memory_kind_from_db(&row.try_get::<String, _>("kind")?)?,
+        title: row.try_get("title")?,
+        content: row.try_get("content")?,
+        tags,
+        provenance: MemoryProvenance {
+            origin: memory_origin_from_db(&row.try_get::<String, _>("provenance_origin")?)?,
+            reference: row.try_get("provenance_reference")?,
+        },
+        confidence: u8::try_from(row.try_get::<i64, _>("confidence")?)
+            .context("SQLite memory confidence is out of range")?,
+        importance: u8::try_from(row.try_get::<i64, _>("importance")?)
+            .context("SQLite memory importance is out of range")?,
+        status: memory_status_from_db(&row.try_get::<String, _>("status")?)?,
+        created_at_ms: row.try_get("created_at_ms")?,
+        updated_at_ms: row.try_get("updated_at_ms")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+        version: u64::try_from(row.try_get::<i64, _>("version")?)
+            .context("SQLite memory version is out of range")?,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+const MEMORY_COLUMNS: &str = "
+    memory_id, namespace_kind, agent_id, kind, title, content,
+    provenance_origin, provenance_reference, confidence, importance,
+    status, created_at_ms, updated_at_ms, expires_at_ms, version
+";
+
+async fn memory_tags_for_id(
+    pool: &SqlitePool,
+    memory_id: &str,
+) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag",
+    )
+    .bind(memory_id)
+    .fetch_all(pool)
+    .await
+    .context("failed to read memory tags")?;
+    rows.into_iter()
+        .map(|row| row.try_get("tag").map_err(Into::into))
+        .collect()
+}
+
+async fn memory_tags_for_id_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    memory_id: &str,
+) -> Result<Vec<String>> {
+    let rows = sqlx::query(
+        "SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag",
+    )
+    .bind(memory_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .context("failed to read memory tags in transaction")?;
+    rows.into_iter()
+        .map(|row| row.try_get("tag").map_err(Into::into))
+        .collect()
+}
+
+async fn insert_memory_tags(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    memory_id: &str,
+    tags: &[String],
+) -> Result<()> {
+    for tag in tags {
+        sqlx::query("INSERT INTO memory_tags(memory_id, tag) VALUES (?1, ?2)")
+            .bind(memory_id)
+            .bind(tag)
+            .execute(&mut **transaction)
+            .await
+            .context("failed to persist memory tag")?;
+    }
+    Ok(())
 }
 
 fn status_to_db(status: SessionStatus) -> &'static str {
@@ -3508,6 +3765,334 @@ impl ToolApprovalStore for SqliteSessionStore {
     }
 }
 
+#[async_trait::async_trait]
+impl MemoryStore for SqliteSessionStore {
+    async fn create_memory(&self, input: NewMemory) -> Result<MemoryRecord> {
+        let record = input.into_record()?;
+        let (namespace_kind, agent_id) = memory_namespace_to_db(&record.namespace)?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO memories (
+                memory_id, namespace_kind, agent_id, kind, title, content,
+                provenance_origin, provenance_reference, confidence, importance,
+                status, created_at_ms, updated_at_ms, expires_at_ms, version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?11, ?12, 1)
+            "#,
+        )
+        .bind(record.id.as_str())
+        .bind(namespace_kind)
+        .bind(agent_id)
+        .bind(memory_kind_to_db(record.kind))
+        .bind(record.title.as_deref())
+        .bind(&record.content)
+        .bind(memory_origin_to_db(record.provenance.origin))
+        .bind(record.provenance.reference.as_deref())
+        .bind(i64::from(record.confidence))
+        .bind(i64::from(record.importance))
+        .bind(record.created_at_ms)
+        .bind(record.expires_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("memory ID already exists or memory fields violate SQLite constraints")?;
+
+        insert_memory_tags(&mut transaction, record.id.as_str(), &record.tags).await?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory creation")?;
+        Ok(record)
+    }
+
+    async fn get_memory(&self, id: MemoryId) -> Result<Option<MemoryRecord>> {
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
+            .bind(id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to read memory record")?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let tags = memory_tags_for_id(&self.pool, id.as_str()).await?;
+        Ok(Some(memory_from_row(row, tags)?))
+    }
+
+    async fn update_memory(&self, request: UpdateMemoryRequest) -> Result<MemoryRecord> {
+        let request = request.normalized()?;
+        let expected_version = i64::try_from(request.expected_version)
+            .context("memory expected version exceeds SQLite integer range")?;
+        if expected_version == i64::MAX {
+            bail!("memory version cannot be incremented beyond SQLite integer range");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE memories
+            SET title = ?3, content = ?4, confidence = ?5, importance = ?6,
+                expires_at_ms = ?7, updated_at_ms = ?8, version = version + 1
+            WHERE memory_id = ?1 AND version = ?2 AND status = 'active'
+              AND updated_at_ms <= ?8
+            "#,
+        )
+        .bind(request.id.as_str())
+        .bind(expected_version)
+        .bind(request.title.as_deref())
+        .bind(&request.content)
+        .bind(i64::from(request.confidence))
+        .bind(i64::from(request.importance))
+        .bind(request.expires_at_ms)
+        .bind(request.updated_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to update memory record")?;
+
+        if updated.rows_affected() != 1 {
+            let existing = sqlx::query(
+                "SELECT version, status, updated_at_ms FROM memories WHERE memory_id = ?1",
+            )
+            .bind(request.id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to inspect memory update conflict")?;
+            let Some(existing) = existing else {
+                bail!("memory '{}' does not exist", request.id);
+            };
+            let version: i64 = existing.try_get("version")?;
+            let status: String = existing.try_get("status")?;
+            let updated_at_ms: i64 = existing.try_get("updated_at_ms")?;
+            if status != "active" {
+                bail!("archived memory '{}' cannot be updated", request.id);
+            }
+            if version != expected_version {
+                bail!(
+                    "memory '{}' version conflict: expected {}, current {}",
+                    request.id,
+                    expected_version,
+                    version
+                );
+            }
+            if request.updated_at_ms < updated_at_ms {
+                bail!("memory.updated_at_ms must not move backwards");
+            }
+            bail!("memory '{}' update did not change a record", request.id);
+        }
+
+        sqlx::query("DELETE FROM memory_tags WHERE memory_id = ?1")
+            .bind(request.id.as_str())
+            .execute(&mut *transaction)
+            .await
+            .context("failed to replace memory tags")?;
+        insert_memory_tags(&mut transaction, request.id.as_str(), &request.tags).await?;
+
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
+            .bind(request.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await
+            .context("updated memory record disappeared")?;
+        let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
+        let record = memory_from_row(row, tags)?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory update")?;
+        Ok(record)
+    }
+
+    async fn archive_memory(&self, request: ArchiveMemoryRequest) -> Result<MemoryRecord> {
+        request.validate()?;
+        let expected_version = i64::try_from(request.expected_version)
+            .context("memory expected version exceeds SQLite integer range")?;
+        if expected_version == i64::MAX {
+            bail!("memory version cannot be incremented beyond SQLite integer range");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
+            .bind(request.id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read memory before archive")?
+            .with_context(|| format!("memory '{}' does not exist", request.id))?;
+        let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
+        let existing = memory_from_row(row, tags)?;
+        if existing.status == MemoryStatus::Archived {
+            transaction.commit().await?;
+            return Ok(existing);
+        }
+        if existing.version != request.expected_version {
+            bail!(
+                "memory '{}' version conflict: expected {}, current {}",
+                request.id,
+                request.expected_version,
+                existing.version
+            );
+        }
+        if request.archived_at_ms < existing.updated_at_ms {
+            bail!("memory.archived_at_ms must not precede updated_at_ms");
+        }
+
+        let updated = sqlx::query(
+            "UPDATE memories SET status = 'archived', updated_at_ms = ?3, version = version + 1
+             WHERE memory_id = ?1 AND version = ?2 AND status = 'active'",
+        )
+        .bind(request.id.as_str())
+        .bind(expected_version)
+        .bind(request.archived_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to archive memory record")?;
+        if updated.rows_affected() != 1 {
+            bail!("memory '{}' changed while it was being archived", request.id);
+        }
+
+        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
+            .bind(request.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+        let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
+        let archived = memory_from_row(row, tags)?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory archive")?;
+        Ok(archived)
+    }
+
+    async fn search_memories(&self, query: MemorySearchQuery) -> Result<Vec<MemorySearchResult>> {
+        let query = query.normalized()?;
+        let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE status = 'active'
+             AND (expires_at_ms IS NULL OR expires_at_ms > "
+        ));
+        builder.push_bind(query.as_of_ms);
+        builder.push(")");
+
+        match &query.scope {
+            MemorySearchScope::Shared => {
+                builder.push(" AND namespace_kind = 'shared'");
+            }
+            MemorySearchScope::Agent {
+                agent_id,
+                include_shared: false,
+            } => {
+                builder
+                    .push(" AND namespace_kind = 'agent' AND agent_id = ")
+                    .push_bind(agent_id);
+            }
+            MemorySearchScope::Agent {
+                agent_id,
+                include_shared: true,
+            } => {
+                builder
+                    .push(" AND (namespace_kind = 'shared' OR
+                        (namespace_kind = 'agent' AND agent_id = ")
+                    .push_bind(agent_id)
+                    .push("))");
+            }
+        }
+
+        if !query.kinds.is_empty() {
+            builder.push(" AND kind IN (");
+            let mut separated = builder.separated(", ");
+            for kind in &query.kinds {
+                separated.push_bind(memory_kind_to_db(*kind));
+            }
+            separated.push_unseparated(")");
+        }
+
+        if !query.tags.is_empty() {
+            builder.push(
+                " AND EXISTS (
+                    SELECT 1 FROM memory_tags AS filter_tag
+                    WHERE filter_tag.memory_id = memories.memory_id AND filter_tag.tag IN (",
+            );
+            let mut separated = builder.separated(", ");
+            for tag in &query.tags {
+                separated.push_bind(tag);
+            }
+            separated.push_unseparated("))");
+        }
+
+        if let Some(min_importance) = query.min_importance {
+            builder
+                .push(" AND importance >= ")
+                .push_bind(i64::from(min_importance));
+        }
+
+        if let Some(text) = &query.text {
+            for term in memory_query_terms(text) {
+                builder.push(
+                    " AND (
+                        instr(lower(coalesce(title, '')), ",
+                );
+                builder
+                    .push_bind(&term)
+                    .push(") > 0 OR instr(lower(content), ")
+                    .push_bind(&term)
+                    .push(") > 0 OR EXISTS (
+                        SELECT 1 FROM memory_tags AS query_tag
+                        WHERE query_tag.memory_id = memories.memory_id
+                          AND instr(query_tag.tag, ")
+                    .push_bind(&term)
+                    .push(") > 0))");
+            }
+        }
+
+        builder.push(" ORDER BY importance DESC, updated_at_ms DESC, memory_id ASC");
+        let rows = builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to search SQLite memories")?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let memory_ids = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("memory_id"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut tag_builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT memory_id, tag FROM memory_tags WHERE memory_id IN (",
+        );
+        let mut separated = tag_builder.separated(", ");
+        for memory_id in &memory_ids {
+            separated.push_bind(memory_id);
+        }
+        separated.push_unseparated(") ORDER BY memory_id, tag");
+        let tag_rows = tag_builder
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to load search result memory tags")?;
+        let mut tags_by_memory = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for row in tag_rows {
+            let memory_id: String = row.try_get("memory_id")?;
+            let tag: String = row.try_get("tag")?;
+            tags_by_memory.entry(memory_id).or_default().push(tag);
+        }
+
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let memory_id: String = row.try_get("memory_id")?;
+            let tags = tags_by_memory.remove(&memory_id).unwrap_or_default();
+            let memory = memory_from_row(row, tags)?;
+            let score = match &query.text {
+                Some(text) => match memory_relevance_score(&memory, text) {
+                    Some(score) => score,
+                    None => continue,
+                },
+                None => 0,
+            };
+            results.push(MemorySearchResult { memory, score });
+        }
+        sort_memory_search_results(&mut results);
+        results.truncate(query.limit as usize);
+        Ok(results)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4043,7 +4628,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -4612,7 +5197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v6_without_losing_turns() {
+    async fn migrates_v2_database_to_v7_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -4643,7 +5228,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -4684,7 +5269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v6_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v7_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -4721,7 +5306,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -5726,7 +6311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v6_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v7_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -5756,7 +6341,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
