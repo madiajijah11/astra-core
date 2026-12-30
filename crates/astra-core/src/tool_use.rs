@@ -1464,7 +1464,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
     async fn cancelled_stream_after_checkpoint_resumes_without_reexecuting_tool() {
         let (service, provider, calls) = setup_streaming(
             vec![

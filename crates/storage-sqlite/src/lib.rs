@@ -1732,24 +1732,6 @@ const TOOL_EXECUTION_LEDGER_COLUMNS: &str = "
 ";
 
 impl SqliteSessionStore {
-    async fn read_tool_batch_checkpoint(
-        &self,
-        turn_id: &TurnId,
-        round_index: u32,
-    ) -> Result<Option<ToolBatchCheckpoint>> {
-        let row = sqlx::query(
-            "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
-                    finish_reason, usage_json, calls_json, created_at_ms
-             FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
-        )
-        .bind(turn_id.as_str())
-        .bind(i64::from(round_index))
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to read durable tool batch checkpoint")?;
-        row.map(tool_batch_checkpoint_from_row).transpose()
-    }
-
     async fn read_tool_batch_checkpoints(
         &self,
         turn_id: &TurnId,

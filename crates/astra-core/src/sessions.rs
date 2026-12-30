@@ -2240,7 +2240,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
     async fn conversation_stream_resumes_after_checkpoint_without_duplicate_tool_execution() {
         let store = Arc::new(MemorySessionStore::default());
         store
