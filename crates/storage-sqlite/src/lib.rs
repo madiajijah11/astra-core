@@ -772,13 +772,6 @@ fn memory_origin_from_db(value: &str) -> Result<MemoryOrigin> {
     }
 }
 
-fn memory_status_to_db(status: MemoryStatus) -> &'static str {
-    match status {
-        MemoryStatus::Active => "active",
-        MemoryStatus::Archived => "archived",
-    }
-}
-
 fn memory_status_from_db(value: &str) -> Result<MemoryStatus> {
     match value {
         "active" => Ok(MemoryStatus::Active),
@@ -4165,31 +4158,33 @@ mod tests {
         }
     }
 
-    fn new_memory(
-        id: &str,
+    struct MemoryFixture<'a> {
+        id: &'a str,
         namespace: MemoryNamespace,
         kind: MemoryKind,
-        title: &str,
-        content: &str,
-        tags: &[&str],
+        title: &'a str,
+        content: &'a str,
+        tags: &'a [&'a str],
         created_at_ms: i64,
         expires_at_ms: Option<i64>,
-    ) -> NewMemory {
+    }
+
+    fn new_memory(input: MemoryFixture<'_>) -> NewMemory {
         NewMemory {
-            id: MemoryId::new(id).unwrap(),
-            namespace,
-            kind,
-            title: Some(title.into()),
-            content: content.into(),
-            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            id: MemoryId::new(input.id).unwrap(),
+            namespace: input.namespace,
+            kind: input.kind,
+            title: Some(input.title.into()),
+            content: input.content.into(),
+            tags: input.tags.iter().map(|tag| (*tag).to_owned()).collect(),
             provenance: MemoryProvenance {
                 origin: MemoryOrigin::Imported,
-                reference: Some(format!("import:{id}")),
+                reference: Some(format!("import:{}", input.id)),
             },
             confidence: 90,
             importance: 4,
-            created_at_ms,
-            expires_at_ms,
+            created_at_ms: input.created_at_ms,
+            expires_at_ms: input.expires_at_ms,
         }
     }
 
@@ -4362,16 +4357,16 @@ mod tests {
 
         let created = MemoryStore::create_memory(
             &store,
-            new_memory(
-                "memory-shared-1",
-                MemoryNamespace::Shared,
-                MemoryKind::Fact,
-                "Astra Runtime",
-                "Astra owns its own provider-neutral memory engine.",
-                &["Project", "Astra"],
-                1_000,
-                None,
-            ),
+            new_memory(MemoryFixture {
+                id: "memory-shared-1",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Astra Runtime",
+                content: "Astra owns its own provider-neutral memory engine.",
+                tags: &["Project", "Astra"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
         )
         .await
         .unwrap();
@@ -4417,16 +4412,16 @@ mod tests {
         ] {
             MemoryStore::create_memory(
                 &store,
-                new_memory(
+                new_memory(MemoryFixture {
                     id,
                     namespace,
-                    MemoryKind::Fact,
-                    "Astra Runtime",
+                    kind: MemoryKind::Fact,
+                    title: "Astra Runtime",
                     content,
-                    &["astra", "runtime"],
-                    1_000,
-                    None,
-                ),
+                    tags: &["astra", "runtime"],
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                }),
             )
             .await
             .unwrap();
@@ -4478,16 +4473,16 @@ mod tests {
         let store = open_store(&directory).await;
         MemoryStore::create_memory(
             &store,
-            new_memory(
-                "memory-versioned",
-                MemoryNamespace::Shared,
-                MemoryKind::Preference,
-                "Initial preference",
-                "Initial memory content.",
-                &["initial"],
-                1_000,
-                None,
-            ),
+            new_memory(MemoryFixture {
+                id: "memory-versioned",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Preference,
+                title: "Initial preference",
+                content: "Initial memory content.",
+                tags: &["initial"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
         )
         .await
         .unwrap();
@@ -4539,31 +4534,31 @@ mod tests {
         let store = open_store(&directory).await;
         MemoryStore::create_memory(
             &store,
-            new_memory(
-                "memory-temporary",
-                MemoryNamespace::Shared,
-                MemoryKind::Note,
-                "Temporary deployment",
-                "A temporary deployment note.",
-                &["deployment"],
-                1_000,
-                Some(1_500),
-            ),
+            new_memory(MemoryFixture {
+                id: "memory-temporary",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Note,
+                title: "Temporary deployment",
+                content: "A temporary deployment note.",
+                tags: &["deployment"],
+                created_at_ms: 1_000,
+                expires_at_ms: Some(1_500),
+            }),
         )
         .await
         .unwrap();
         MemoryStore::create_memory(
             &store,
-            new_memory(
-                "memory-archive",
-                MemoryNamespace::Shared,
-                MemoryKind::Note,
-                "Archived deployment",
-                "An archived deployment note.",
-                &["deployment"],
-                1_000,
-                None,
-            ),
+            new_memory(MemoryFixture {
+                id: "memory-archive",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Note,
+                title: "Archived deployment",
+                content: "An archived deployment note.",
+                tags: &["deployment"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
         )
         .await
         .unwrap();
