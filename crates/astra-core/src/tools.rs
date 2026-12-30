@@ -998,9 +998,7 @@ impl ToolAuditSink for InMemoryToolAuditSink {
                         resolution: None,
                     });
                 }
-                ToolAuditEventKind::Denied | ToolAuditEventKind::Failed
-                    if record.is_none() =>
-                {
+                ToolAuditEventKind::Denied | ToolAuditEventKind::Failed if record.is_none() => {
                     record = Some(ToolExecutionLedgerRecord {
                         call_id: event.call_id.clone(),
                         tool_id: event.tool_id.clone(),
@@ -1034,8 +1032,7 @@ impl ToolAuditSink for InMemoryToolAuditSink {
                         record.failure_code = event.failure_code;
                     }
                 }
-                ToolAuditEventKind::Started
-                | ToolAuditEventKind::Denied => {}
+                ToolAuditEventKind::Started | ToolAuditEventKind::Denied => {}
             }
         }
         if let Some(record) = &record {
@@ -1121,7 +1118,12 @@ impl ToolEngine {
         }
         for ordinal in 1..=max_tool_calls {
             let call_id = ToolCallId::new(format!("{execution_scope}-tool-{ordinal}"))?;
-            if self.audit.lookup_execution(call_id.clone()).await?.is_some() {
+            if self
+                .audit
+                .lookup_execution(call_id.clone())
+                .await?
+                .is_some()
+            {
                 bail!(
                     "tool execution scope '{execution_scope}' already contains call '{call_id}'; automatic replay is blocked"
                 );
