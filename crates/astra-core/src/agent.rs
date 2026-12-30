@@ -271,7 +271,7 @@ pub struct AgentRunHistoryRequest {
 }
 
 impl AgentRunHistoryRequest {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.input.trim().is_empty() {
             bail!("agent input must not be empty");
         }
