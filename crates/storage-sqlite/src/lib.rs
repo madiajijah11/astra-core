@@ -2166,7 +2166,9 @@ impl SqliteSessionStore {
                 ConversationTurnLease {
                     turn_id: turn_id.clone(),
                     owner_id,
-                    fencing_token: current.fencing_token.checked_add(1)
+                    fencing_token: current
+                        .fencing_token
+                        .checked_add(1)
                         .context("conversation lease fencing token overflow")?,
                     acquired_at_ms: now_ms,
                     expires_at_ms,
@@ -2198,7 +2200,10 @@ impl SqliteSessionStore {
         )
         .bind(turn_id.as_str())
         .bind(&lease.owner_id)
-        .bind(i64::try_from(lease.fencing_token).context("lease fencing token exceeds SQLite integer range")?)
+        .bind(
+            i64::try_from(lease.fencing_token)
+                .context("lease fencing token exceeds SQLite integer range")?,
+        )
         .bind(lease.acquired_at_ms)
         .bind(lease.expires_at_ms)
         .bind(now_ms)
@@ -2206,7 +2211,10 @@ impl SqliteSessionStore {
         .await
         .context("failed to persist conversation turn lease")?;
 
-        transaction.commit().await.context("failed to commit conversation turn lease")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit conversation turn lease")?;
         Ok(lease)
     }
 
