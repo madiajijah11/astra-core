@@ -4023,8 +4023,12 @@ impl MemoryStore for SqliteSessionStore {
                 .push_bind(i64::from(min_importance));
         }
 
-        if let Some(text) = &query.text {
-            for term in memory_query_terms(text) {
+        let search_terms = query
+            .text
+            .as_deref()
+            .map(memory_query_terms)
+            .unwrap_or_default();
+        for term in &search_terms {
                 builder.push(
                     " AND (
                         instr(lower(coalesce(title, '')), ",
