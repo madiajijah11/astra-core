@@ -54,9 +54,8 @@ pub use sessions::{
 };
 
 pub use memory::{
-    InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace,
-    MemoryOrigin, MemoryProvenance, MemoryRecord, MemorySearchQuery,
-    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
-    NewMemory, UpdateMemoryRequest, ArchiveMemoryRequest, MAX_MEMORY_CONTENT_BYTES,
-    MAX_MEMORY_SEARCH_RESULTS,
+    ArchiveMemoryRequest, InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchResult,
+    MemorySearchScope, MemoryStatus, MemoryStore, NewMemory, UpdateMemoryRequest,
+    MAX_MEMORY_CONTENT_BYTES, MAX_MEMORY_SEARCH_RESULTS,
 };

@@ -383,7 +383,10 @@ impl MemorySearchQuery {
         if self.kinds.is_empty() && self.tags.is_empty() && self.text.is_none() {
             bail!("memory search requires at least one text, kind, or tag filter");
         }
-        if self.min_importance.is_some_and(|value| !(1..=5).contains(&value)) {
+        if self
+            .min_importance
+            .is_some_and(|value| !(1..=5).contains(&value))
+        {
             bail!("memory_search.min_importance must be between 1 and 5");
         }
         if self.tags.len() > MAX_MEMORY_TAGS {
@@ -584,7 +587,9 @@ impl MemoryStore for InMemoryMemoryStore {
                     .expires_at_ms
                     .is_some_and(|expires_at_ms| expires_at_ms <= query.as_of_ms)
                 || !query.scope.includes(&memory.namespace)
-                || query.min_importance.is_some_and(|min| memory.importance < min)
+                || query
+                    .min_importance
+                    .is_some_and(|min| memory.importance < min)
                 || (!query.kinds.is_empty() && !query.kinds.contains(&memory.kind))
                 || (!query.tags.is_empty()
                     && !query
@@ -696,9 +701,10 @@ fn validate_memory_fields(
     if content.len() > MAX_MEMORY_CONTENT_BYTES {
         bail!("memory.content must not exceed {MAX_MEMORY_CONTENT_BYTES} bytes");
     }
-    if content.chars().any(|character| {
-        character.is_control() && !matches!(character, '\n' | '\r' | '\t')
-    }) {
+    if content
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+    {
         bail!("memory.content must not contain disallowed control characters");
     }
     if tags.len() > MAX_MEMORY_TAGS {
@@ -765,7 +771,12 @@ fn validate_identifier(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_bounded_text(value: &str, field: &str, max_chars: usize, allow_empty: bool) -> Result<()> {
+fn validate_bounded_text(
+    value: &str,
+    field: &str,
+    max_chars: usize,
+    allow_empty: bool,
+) -> Result<()> {
     if (!allow_empty && value.trim().is_empty()) || value != value.trim() {
         bail!("{field} must not be empty or padded with whitespace");
     }
@@ -1140,7 +1151,11 @@ mod tests {
         });
         let (first, second) = join!(first, second);
         assert_ne!(first.is_ok(), second.is_ok());
-        let saved = engine.get(MemoryId::new("memory-1").unwrap()).await.unwrap().unwrap();
+        let saved = engine
+            .get(MemoryId::new("memory-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.version, 2);
     }
 
