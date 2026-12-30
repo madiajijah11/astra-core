@@ -11,9 +11,11 @@ use astra_core::{
     PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
     ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
     ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
-    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolErrorCode,
+    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
+    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
     ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
-    ToolExecutionResolution, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
+    ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
+    MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -24,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -163,21 +165,28 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v2(&mut transaction).await?;
             create_schema_v3(&mut transaction).await?;
             create_schema_v4(&mut transaction).await?;
+            create_schema_v5(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
             create_schema_v3(&mut transaction).await?;
             create_schema_v4(&mut transaction).await?;
+            create_schema_v5(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
             create_schema_v4(&mut transaction).await?;
+            create_schema_v5(&mut transaction).await?;
         }
-        3 => create_schema_v4(&mut transaction).await?,
+        3 => {
+            create_schema_v4(&mut transaction).await?;
+            create_schema_v5(&mut transaction).await?;
+        }
+        4 => create_schema_v5(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -485,6 +494,67 @@ async fn create_schema_v4(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 4")?;
+
+    Ok(())
+}
+
+async fn create_schema_v5(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE tool_execution_batches (
+            turn_id TEXT NOT NULL REFERENCES conversation_turns(turn_id) ON DELETE CASCADE,
+            round_index INTEGER NOT NULL CHECK(round_index BETWEEN 1 AND 8),
+            agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
+            session_id TEXT,
+            assistant_content TEXT NOT NULL CHECK(length(CAST(assistant_content AS BLOB)) <= 1048576),
+            finish_reason TEXT NOT NULL CHECK(finish_reason IN ('stop', 'length', 'content_filter', 'other')),
+            usage_json TEXT,
+            calls_json TEXT NOT NULL CHECK(length(CAST(calls_json AS BLOB)) <= 8388608),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            PRIMARY KEY(turn_id, round_index)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool_execution_batches table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE tool_execution_results (
+            execution_call_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES tool_execution_ledger(call_id) ON DELETE RESTRICT,
+            turn_id TEXT NOT NULL,
+            round_index INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+            tool_call_id TEXT NOT NULL CHECK(length(tool_call_id) BETWEEN 1 AND 128),
+            tool_name TEXT NOT NULL CHECK(length(tool_name) BETWEEN 1 AND 128),
+            result_content TEXT NOT NULL CHECK(length(CAST(result_content AS BLOB)) <= 4194304),
+            checkpointed_at_ms INTEGER NOT NULL CHECK(checkpointed_at_ms >= 0),
+            FOREIGN KEY(turn_id, round_index)
+                REFERENCES tool_execution_batches(turn_id, round_index) ON DELETE CASCADE,
+            UNIQUE(turn_id, ordinal)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool_execution_results table")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_tool_execution_batches_turn
+        ON tool_execution_batches(turn_id, round_index)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool execution batch index")?;
+
+    sqlx::query("PRAGMA user_version = 5")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 5")?;
 
     Ok(())
 }
@@ -1592,12 +1662,161 @@ fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecution
     Ok(record)
 }
 
+fn finish_reason_to_db(reason: astra_core::FinishReason) -> &'static str {
+    match reason {
+        astra_core::FinishReason::Stop => "stop",
+        astra_core::FinishReason::Length => "length",
+        astra_core::FinishReason::ContentFilter => "content_filter",
+        astra_core::FinishReason::Other => "other",
+    }
+}
+
+fn finish_reason_from_db(reason: &str) -> Result<astra_core::FinishReason> {
+    match reason {
+        "stop" => Ok(astra_core::FinishReason::Stop),
+        "length" => Ok(astra_core::FinishReason::Length),
+        "content_filter" => Ok(astra_core::FinishReason::ContentFilter),
+        "other" => Ok(astra_core::FinishReason::Other),
+        other => bail!("SQLite returned unknown tool checkpoint finish reason '{other}'"),
+    }
+}
+
+fn tool_batch_checkpoint_from_row(row: SqliteRow) -> Result<ToolBatchCheckpoint> {
+    let checkpoint = ToolBatchCheckpoint {
+        turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
+        agent_id: row.try_get("agent_id")?,
+        session_id: row
+            .try_get::<Option<String>, _>("session_id")?
+            .map(SessionId::new)
+            .transpose()?,
+        round_index: u32::try_from(row.try_get::<i64, _>("round_index")?)
+            .context("SQLite tool checkpoint round index is invalid")?,
+        assistant_content: row.try_get("assistant_content")?,
+        finish_reason: finish_reason_from_db(&row.try_get::<String, _>("finish_reason")?)?,
+        usage: row
+            .try_get::<Option<String>, _>("usage_json")?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()
+            .context("SQLite tool checkpoint usage JSON is invalid")?,
+        calls: serde_json::from_str::<Vec<ToolCheckpointCall>>(
+            &row.try_get::<String, _>("calls_json")?,
+        )
+        .context("SQLite tool checkpoint calls JSON is invalid")?,
+        created_at_ms: u64::try_from(row.try_get::<i64, _>("created_at_ms")?)
+            .context("SQLite tool checkpoint timestamp is negative")?,
+    };
+    checkpoint.validate()?;
+    Ok(checkpoint)
+}
+
+fn tool_result_checkpoint_from_row(row: SqliteRow) -> Result<ToolResultCheckpoint> {
+    Ok(ToolResultCheckpoint {
+        turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
+        round_index: u32::try_from(row.try_get::<i64, _>("round_index")?)
+            .context("SQLite tool result round index is invalid")?,
+        ordinal: u32::try_from(row.try_get::<i64, _>("ordinal")?)
+            .context("SQLite tool result ordinal is invalid")?,
+        execution_call_id: ToolCallId::new(row.try_get::<String, _>("execution_call_id")?)?,
+        result: astra_core::ModelToolResult {
+            tool_call_id: row.try_get("tool_call_id")?,
+            name: row.try_get("tool_name")?,
+            content: row.try_get("result_content")?,
+        },
+        checkpointed_at_ms: u64::try_from(row.try_get::<i64, _>("checkpointed_at_ms")?)
+            .context("SQLite tool result checkpoint timestamp is negative")?,
+    })
+}
+
 const TOOL_EXECUTION_LEDGER_COLUMNS: &str = "
     call_id, tool_id, agent_id, session_id, status, first_seen_at_ms, updated_at_ms,
     duration_ms, failure_code, execution_started, resolution
 ";
 
 impl SqliteSessionStore {
+    async fn read_tool_batch_checkpoint(
+        &self,
+        turn_id: &TurnId,
+        round_index: u32,
+    ) -> Result<Option<ToolBatchCheckpoint>> {
+        let row = sqlx::query(
+            "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
+                    finish_reason, usage_json, calls_json, created_at_ms
+             FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
+        )
+        .bind(turn_id.as_str())
+        .bind(i64::from(round_index))
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read durable tool batch checkpoint")?;
+        row.map(tool_batch_checkpoint_from_row).transpose()
+    }
+
+    async fn read_tool_batch_checkpoints(
+        &self,
+        turn_id: &TurnId,
+    ) -> Result<Vec<ToolBatchCheckpointState>> {
+        let rows = sqlx::query(
+            "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
+                    finish_reason, usage_json, calls_json, created_at_ms
+             FROM tool_execution_batches WHERE turn_id = ?1 ORDER BY round_index ASC",
+        )
+        .bind(turn_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list durable tool batch checkpoints")?;
+
+        let mut checkpoints = Vec::with_capacity(rows.len());
+        for row in rows {
+            let batch = tool_batch_checkpoint_from_row(row)?;
+            let result_rows = sqlx::query(
+                "SELECT execution_call_id, turn_id, round_index, ordinal,
+                        tool_call_id, tool_name, result_content, checkpointed_at_ms
+                 FROM tool_execution_results
+                 WHERE turn_id = ?1 AND round_index = ?2
+                 ORDER BY ordinal ASC",
+            )
+            .bind(batch.turn_id.as_str())
+            .bind(i64::from(batch.round_index))
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list durable tool result checkpoints")?;
+            let results = result_rows
+                .into_iter()
+                .map(tool_result_checkpoint_from_row)
+                .collect::<Result<Vec<_>>>()?;
+            let checkpoint = ToolBatchCheckpointState { batch, results };
+            checkpoint.validate()?;
+            checkpoints.push(checkpoint);
+        }
+        Ok(checkpoints)
+    }
+
+    async fn insert_tool_result_checkpoint(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        checkpoint: &ToolResultCheckpoint,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO tool_execution_results (
+                execution_call_id, turn_id, round_index, ordinal, tool_call_id,
+                tool_name, result_content, checkpointed_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind(checkpoint.execution_call_id.as_str())
+        .bind(checkpoint.turn_id.as_str())
+        .bind(i64::from(checkpoint.round_index))
+        .bind(i64::from(checkpoint.ordinal))
+        .bind(&checkpoint.result.tool_call_id)
+        .bind(&checkpoint.result.name)
+        .bind(&checkpoint.result.content)
+        .bind(sqlite_integer(checkpoint.checkpointed_at_ms, "tool checkpoint timestamp")?)
+        .execute(&mut **transaction)
+        .await
+        .context("failed to insert durable tool result checkpoint")?;
+        Ok(())
+    }
+
     async fn read_tool_execution(
         &self,
         call_id: &ToolCallId,
@@ -1717,6 +1936,175 @@ impl ToolAuditSink for SqliteSessionStore {
         call_id: ToolCallId,
     ) -> Result<Option<ToolExecutionLedgerRecord>> {
         self.read_tool_execution(&call_id).await
+    }
+
+    async fn save_tool_batch_checkpoint(&self, batch: ToolBatchCheckpoint) -> Result<()> {
+        batch.validate()?;
+        let calls_json = serde_json::to_string(&batch.calls)
+            .context("failed to encode tool checkpoint calls")?;
+        let usage_json = batch
+            .usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .context("failed to encode tool checkpoint usage")?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO tool_execution_batches (
+                turn_id, round_index, agent_id, session_id, assistant_content,
+                finish_reason, usage_json, calls_json, created_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(turn_id, round_index) DO NOTHING
+            "#,
+        )
+        .bind(batch.turn_id.as_str())
+        .bind(i64::from(batch.round_index))
+        .bind(&batch.agent_id)
+        .bind(batch.session_id.as_ref().map(SessionId::as_str))
+        .bind(&batch.assistant_content)
+        .bind(finish_reason_to_db(batch.finish_reason))
+        .bind(usage_json)
+        .bind(calls_json)
+        .bind(sqlite_integer(batch.created_at_ms, "tool batch checkpoint timestamp")?)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to save durable tool batch checkpoint")?;
+
+        let existing = sqlx::query(
+            "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
+                    finish_reason, usage_json, calls_json, created_at_ms
+             FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
+        )
+        .bind(batch.turn_id.as_str())
+        .bind(i64::from(batch.round_index))
+        .fetch_one(&mut *transaction)
+        .await
+        .context("failed to verify durable tool batch checkpoint")?;
+        let existing = tool_batch_checkpoint_from_row(existing)?;
+        if existing != batch {
+            bail!("tool checkpoint batch already exists with different content");
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    async fn list_tool_batch_checkpoints(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<Vec<ToolBatchCheckpointState>> {
+        self.read_tool_batch_checkpoints(&turn_id).await
+    }
+
+    async fn record_completed_with_checkpoint(
+        &self,
+        event: ToolAuditEvent,
+        checkpoint: ToolResultCheckpoint,
+    ) -> Result<()> {
+        if event.kind != ToolAuditEventKind::Completed
+            || !event.execution_started
+            || event.duration_ms.is_none()
+            || event.failure_code.is_some()
+        {
+            bail!("atomic result checkpoint requires a valid Completed event");
+        }
+        let updated_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
+        let duration_ms = sqlite_integer(
+            event.duration_ms.context("Completed event is missing duration")?,
+            "tool execution duration",
+        )?;
+        let mut transaction = self.pool.begin().await?;
+
+        let batch_row = sqlx::query(
+            "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
+                    finish_reason, usage_json, calls_json, created_at_ms
+             FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
+        )
+        .bind(checkpoint.turn_id.as_str())
+        .bind(i64::from(checkpoint.round_index))
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to locate batch for tool result checkpoint")?
+        .context("tool result checkpoint batch does not exist")?;
+        let batch = tool_batch_checkpoint_from_row(batch_row)?;
+        checkpoint.validate_against(&batch)?;
+        let call = batch
+            .calls
+            .iter()
+            .find(|call| call.ordinal == checkpoint.ordinal)
+            .context("tool result checkpoint references an unknown call")?;
+        if event.call_id != checkpoint.execution_call_id
+            || event.tool_id != call.tool_id
+            || event.agent_id != batch.agent_id
+            || event.session_id != batch.session_id
+        {
+            bail!("Completed event identity does not match the tool checkpoint batch");
+        }
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE tool_execution_ledger
+            SET status = 'completed', updated_at_ms = ?5, duration_ms = ?6,
+                failure_code = NULL
+            WHERE call_id = ?1 AND tool_id = ?2 AND agent_id = ?3
+              AND session_id IS ?4 AND status = 'started'
+            "#,
+        )
+        .bind(event.call_id.as_str())
+        .bind(event.tool_id.as_str())
+        .bind(&event.agent_id)
+        .bind(event.session_id.as_ref().map(SessionId::as_str))
+        .bind(updated_at_ms)
+        .bind(duration_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to complete tool ledger with result checkpoint")?;
+
+        if updated.rows_affected() == 0 {
+            let existing = sqlx::query(
+                "SELECT execution_call_id, turn_id, round_index, ordinal,
+                        tool_call_id, tool_name, result_content, checkpointed_at_ms
+                 FROM tool_execution_results WHERE execution_call_id = ?1",
+            )
+            .bind(checkpoint.execution_call_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to verify existing tool result checkpoint")?;
+            if let Some(existing) = existing {
+                let existing = tool_result_checkpoint_from_row(existing)?;
+                let ledger = sqlx::query(
+                    "SELECT status, tool_id, agent_id, session_id, updated_at_ms, duration_ms
+                     FROM tool_execution_ledger WHERE call_id = ?1",
+                )
+                .bind(event.call_id.as_str())
+                .fetch_optional(&mut *transaction)
+                .await
+                .context("failed to verify completed tool ledger")?
+                .context("completed tool ledger record does not exist")?;
+                let status: String = ledger.try_get("status")?;
+                let tool_id: String = ledger.try_get("tool_id")?;
+                let agent_id: String = ledger.try_get("agent_id")?;
+                let session_id: Option<String> = ledger.try_get("session_id")?;
+                let time: i64 = ledger.try_get("updated_at_ms")?;
+                let duration: Option<i64> = ledger.try_get("duration_ms")?;
+                if existing == checkpoint
+                    && status == "completed"
+                    && tool_id == event.tool_id.as_str()
+                    && agent_id == event.agent_id
+                    && session_id.as_deref() == event.session_id.as_ref().map(SessionId::as_str)
+                    && time == updated_at_ms
+                    && duration == Some(duration_ms)
+                {
+                    transaction.commit().await?;
+                    return Ok(());
+                }
+            }
+            bail!("tool execution has no matching Started record or a conflicting checkpoint");
+        }
+
+        Self::insert_tool_result_checkpoint(&mut transaction, &checkpoint).await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn record(&self, event: ToolAuditEvent) -> Result<()> {
