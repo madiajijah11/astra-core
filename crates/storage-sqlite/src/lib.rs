@@ -2243,6 +2243,15 @@ impl SqliteSessionStore {
         if released_at_ms < lease.acquired_at_ms || released_at_ms > MAX_SQLITE_INTEGER {
             bail!("conversation lease release timestamp is invalid");
         }
+        let release_at_ms = released_at_ms.max(
+            lease
+                .acquired_at_ms
+                .checked_add(1)
+                .context("conversation lease acquisition timestamp cannot be released")?,
+        );
+        if release_at_ms > MAX_SQLITE_INTEGER {
+            bail!("conversation lease release timestamp exceeds SQLite integer range");
+        }
         let result = sqlx::query(
             r#"
             UPDATE conversation_turn_leases
@@ -2257,7 +2266,7 @@ impl SqliteSessionStore {
             WHERE turn_id = ?2 AND owner_id = ?3 AND fencing_token = ?4
             "#,
         )
-        .bind(released_at_ms)
+        .bind(release_at_ms)
         .bind(lease.turn_id.as_str())
         .bind(&lease.owner_id)
         .bind(i64::try_from(lease.fencing_token)?)
@@ -4625,7 +4634,7 @@ mod tests {
             .unwrap();
         assert_eq!(current_lease.fencing_token, 2);
         assert_eq!(current_lease.owner_id, "recovery-worker");
-        assert_eq!(current_lease.expires_at_ms, 3_000);
+        assert_eq!(current_lease.expires_at_ms, 3_001);
 
         // A completion from the stale owner is rejected by the new fence.
         assert!(store

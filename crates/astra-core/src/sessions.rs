@@ -1249,6 +1249,12 @@ mod tests {
             if released_at_ms < lease.acquired_at_ms {
                 bail!("lease release timestamp precedes lease acquisition");
             }
+            let release_at_ms = released_at_ms.max(
+                lease
+                    .acquired_at_ms
+                    .checked_add(1)
+                    .context("conversation lease acquisition timestamp cannot be released")?,
+            );
             let mut leases = self.leases.write().await;
             let Some(existing) = leases.get_mut(&lease.turn_id) else {
                 return Ok(false);
@@ -1256,7 +1262,7 @@ mod tests {
             if !existing.matches_fence(&lease) {
                 return Ok(false);
             }
-            existing.expires_at_ms = existing.expires_at_ms.min(released_at_ms);
+            existing.expires_at_ms = existing.expires_at_ms.min(release_at_ms);
             Ok(true)
         }
 
