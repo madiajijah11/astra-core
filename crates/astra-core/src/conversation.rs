@@ -417,20 +417,20 @@ impl ConversationService {
         let provider_events: ConversationExecutionEventStream = if let Some(tool_use) =
             &self.tool_use
         {
-                let execution_scope = request.turn_id.as_str().to_owned();
-                if let Err(error) = tool_use
-                    .ensure_stream_execution_scope_unused(&execution_scope)
+            let execution_scope = request.turn_id.as_str().to_owned();
+            if let Err(error) = tool_use
+                .ensure_stream_execution_scope_unused(&execution_scope)
+                .await
+            {
+                self.fail_pending_turn(&turn, "tool_recovery_required")
                     .await
-                {
-                    self.fail_pending_turn(&turn, "tool_recovery_required")
-                        .await
-                        .context(
-                            "tool recovery was required but the pending conversation turn could not be marked failed",
-                        )?;
+                    .context(
+                        "tool recovery was required but the pending conversation turn could not be marked failed",
+                    )?;
                 return Err(error).context(
                     "pending streaming tool-use turn contains earlier execution records; automatic replay is blocked",
                 );
-                }
+            }
 
             let tool_stream = match tool_use
                 .run_stream(AgentToolUseRequest {
