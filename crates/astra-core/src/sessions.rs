@@ -1179,96 +1179,6 @@ mod tests {
             Ok(turn.clone())
         }
     }
-
-    fn new_session(id: &str) -> NewSession {
-        NewSession {
-            id: SessionId::new(id).unwrap(),
-            agent_id: "assistant".into(),
-            title: Some("Test conversation".into()),
-            created_at_ms: 1_000,
-        }
-    }
-
-    fn user_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
-        NewConversationMessage {
-            id: MessageId::new(id).unwrap(),
-            session_id: SessionId::new(session_id).unwrap(),
-            role: ConversationRole::User,
-            content: content.into(),
-            created_at_ms: 1_001,
-            execution: None,
-        }
-    }
-
-    fn begin_request(
-        turn_id: &str,
-        session_id: &str,
-        message_id: &str,
-        content: &str,
-    ) -> BeginTurnRequest {
-        BeginTurnRequest {
-            id: TurnId::new(turn_id).unwrap(),
-            session_id: SessionId::new(session_id).unwrap(),
-            agent_id: "assistant".into(),
-            user_message: user_message(message_id, session_id, content),
-        }
-    }
-
-    fn assistant_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
-        NewConversationMessage {
-            id: MessageId::new(id).unwrap(),
-            session_id: SessionId::new(session_id).unwrap(),
-            role: ConversationRole::Assistant,
-            content: content.into(),
-            created_at_ms: 1_200,
-            execution: Some(AssistantExecutionMetadata {
-                provider_id: "mock".into(),
-                model_id: "mock-model".into(),
-                finish_reason: FinishReason::Stop,
-                usage: None,
-            }),
-        }
-    }
-
-    #[test]
-    fn validates_turn_ids_failure_codes_and_lifecycle_invariants() {
-        assert!(TurnId::new(" ").is_err());
-        assert!(TurnFailureCode::new("provider error with secret").is_err());
-        assert!(TurnFailureCode::new("x".repeat(65)).is_err());
-        assert!(TurnFailureCode::new("provider_timeout").is_ok());
-
-        let mut pending = ConversationTurn {
-            id: TurnId::new("turn-1").unwrap(),
-            session_id: SessionId::new("session-1").unwrap(),
-            agent_id: "assistant".into(),
-            user_message_id: MessageId::new("user-1").unwrap(),
-            assistant_message_id: None,
-            status: TurnStatus::Pending,
-            created_at_ms: 1_001,
-            updated_at_ms: 1_001,
-            failure_code: None,
-            version: 1,
-        };
-        assert!(pending.validate().is_ok());
-        pending.status = TurnStatus::Completed;
-        assert!(pending.validate().is_err());
-
-        let invalid_failure_code: TurnFailureCode =
-            toml::Value::String("provider error with secret".into())
-                .try_into()
-                .unwrap();
-        let mut failed = ConversationTurn {
-            status: TurnStatus::Failed,
-            failure_code: Some(invalid_failure_code),
-            ..pending.clone()
-        };
-        assert!(failed.validate().is_err());
-
-        failed.status = TurnStatus::Completed;
-        failed.failure_code = None;
-        failed.assistant_message_id = Some(failed.user_message_id.clone());
-        assert!(failed.validate().is_err());
-
         async fn claim_turn_lease(
             &self,
             turn_id: TurnId,
@@ -1410,6 +1320,98 @@ mod tests {
                 })
                 .collect())
         }
+    }
+
+    fn new_session(id: &str) -> NewSession {
+        NewSession {
+            id: SessionId::new(id).unwrap(),
+            agent_id: "assistant".into(),
+            title: Some("Test conversation".into()),
+            created_at_ms: 1_000,
+        }
+    }
+
+    fn user_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
+        NewConversationMessage {
+            id: MessageId::new(id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            role: ConversationRole::User,
+            content: content.into(),
+            created_at_ms: 1_001,
+            execution: None,
+        }
+    }
+
+    fn begin_request(
+        turn_id: &str,
+        session_id: &str,
+        message_id: &str,
+        content: &str,
+    ) -> BeginTurnRequest {
+        BeginTurnRequest {
+            id: TurnId::new(turn_id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            agent_id: "assistant".into(),
+            user_message: user_message(message_id, session_id, content),
+        }
+    }
+
+    fn assistant_message(id: &str, session_id: &str, content: &str) -> NewConversationMessage {
+        NewConversationMessage {
+            id: MessageId::new(id).unwrap(),
+            session_id: SessionId::new(session_id).unwrap(),
+            role: ConversationRole::Assistant,
+            content: content.into(),
+            created_at_ms: 1_200,
+            execution: Some(AssistantExecutionMetadata {
+                provider_id: "mock".into(),
+                model_id: "mock-model".into(),
+                finish_reason: FinishReason::Stop,
+                usage: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn validates_turn_ids_failure_codes_and_lifecycle_invariants() {
+        assert!(TurnId::new(" ").is_err());
+        assert!(TurnFailureCode::new("provider error with secret").is_err());
+        assert!(TurnFailureCode::new("x".repeat(65)).is_err());
+        assert!(TurnFailureCode::new("provider_timeout").is_ok());
+
+        let mut pending = ConversationTurn {
+            id: TurnId::new("turn-1").unwrap(),
+            session_id: SessionId::new("session-1").unwrap(),
+            agent_id: "assistant".into(),
+            user_message_id: MessageId::new("user-1").unwrap(),
+            assistant_message_id: None,
+            status: TurnStatus::Pending,
+            created_at_ms: 1_001,
+            updated_at_ms: 1_001,
+            failure_code: None,
+            version: 1,
+        };
+        assert!(pending.validate().is_ok());
+        pending.status = TurnStatus::Completed;
+        assert!(pending.validate().is_err());
+
+        let invalid_failure_code: TurnFailureCode =
+            toml::Value::String("provider error with secret".into())
+                .try_into()
+                .unwrap();
+        let mut failed = ConversationTurn {
+            status: TurnStatus::Failed,
+            failure_code: Some(invalid_failure_code),
+            ..pending.clone()
+        };
+        assert!(failed.validate().is_err());
+
+        failed.status = TurnStatus::Completed;
+        failed.failure_code = None;
+        failed.assistant_message_id = Some(failed.user_message_id.clone());
+        assert!(failed.validate().is_err());
+
+
     }
 
     #[tokio::test]

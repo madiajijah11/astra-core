@@ -619,6 +619,7 @@ impl ConversationService {
                             match fail_pending_turn_in_store(
                                 store.as_ref(),
                                 &turn_for_stream,
+                                &lease_for_stream,
                                 "empty_model_response",
                             )
                             .await
@@ -663,6 +664,7 @@ impl ConversationService {
                             match fail_pending_turn_in_store(
                                 store.as_ref(),
                                 &turn_for_stream,
+                                &lease_for_stream,
                                 "empty_model_response",
                             )
                             .await
