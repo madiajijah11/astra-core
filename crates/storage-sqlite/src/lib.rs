@@ -2156,10 +2156,11 @@ impl ToolApprovalStore for SqliteSessionStore {
 
         if record.decision == Some(request.decision)
             && record.approver_id.as_deref() == Some(request.approver_id.as_str())
-            && record.decided_at_ms == Some(request.decided_at_ms)
             && matches!(
                 record.status,
-                ToolApprovalStatus::Approved | ToolApprovalStatus::Rejected
+                ToolApprovalStatus::Approved
+                    | ToolApprovalStatus::Rejected
+                    | ToolApprovalStatus::Consumed
             )
         {
             transaction.commit().await.map_err(|_| {
@@ -3761,6 +3762,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(approved.status, ToolApprovalStatus::Approved);
+
+        // Host retries can supply a fresh timestamp; the original decision remains immutable.
+        let repeated_decision = store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id: created.id.clone(),
+                approver_id: "operator-1".into(),
+                decision: ToolApprovalDecision::Approve,
+                decided_at_ms: 12_100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(repeated_decision.decided_at_ms, Some(12_000));
+
         store.close().await;
 
         let reopened = SqliteSessionStore::open(options).await.unwrap();
