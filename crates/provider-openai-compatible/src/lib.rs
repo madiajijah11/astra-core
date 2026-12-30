@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     FinishReason, ModelEventStream, ModelProvider, ModelRequest, ModelResponse, ModelStreamEvent,
-    ModelToolCall, TokenUsage,
+    ModelToolCall, ModelToolCallDelta, TokenUsage,
 };
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -236,9 +236,6 @@ impl ModelProvider for OpenAiCompatibleProvider {
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelEventStream> {
-        if !request.tools.is_empty() || !request.tool_exchanges.is_empty() {
-            bail!("streaming tool calls are not supported by this provider adapter yet");
-        }
         if request.model.trim().is_empty() {
             bail!("model name must not be empty");
         }
@@ -250,13 +247,14 @@ impl ModelProvider for OpenAiCompatibleProvider {
         }
 
         let messages = build_chat_messages(&request);
+        let tool_definitions = build_chat_tools(&request);
         let body = ChatCompletionRequest {
             model: &request.model,
             messages: &messages,
             temperature: request.temperature,
             max_tokens: request.max_output_tokens,
             stream: true,
-            tools: None,
+            tools: (!tool_definitions.is_empty()).then_some(tool_definitions.as_slice()),
         };
 
         let response = self
@@ -323,6 +321,9 @@ impl ModelProvider for OpenAiCompatibleProvider {
                                 if !delta.is_empty() {
                                     yield ModelStreamEvent::TextDelta(delta);
                                 }
+                            }
+                            for tool_call in frame.tool_call_deltas {
+                                yield ModelStreamEvent::ToolCallDelta(tool_call);
                             }
                             if let Some(reason) = frame.finish_reason {
                                 finish_reason = reason;
@@ -581,10 +582,28 @@ struct ChatCompletionStreamChoice {
 #[derive(Deserialize)]
 struct ChatCompletionDelta {
     content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ChatCompletionStreamToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionStreamToolCallDelta {
+    index: u32,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    call_type: Option<String>,
+    function: Option<ChatCompletionStreamToolFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct ChatCompletionStreamToolFunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
 struct ParsedStreamFrame {
     delta: Option<String>,
+    tool_call_deltas: Vec<ModelToolCallDelta>,
     finish_reason: Option<FinishReason>,
     usage: Option<TokenUsage>,
 }
@@ -598,15 +617,46 @@ fn parse_stream_frame(frame: &str) -> Result<Option<ParsedStreamFrame>> {
     let payload: ChatCompletionStreamChunk =
         serde_json::from_str(frame).context("provider returned an invalid SSE JSON frame")?;
 
-    let (delta, finish_reason) = match payload.choices.into_iter().next() {
-        Some(choice) => (
-            choice.delta.and_then(|delta| delta.content),
-            choice
-                .finish_reason
-                .as_deref()
-                .map(|reason| normalize_finish_reason(Some(reason))),
-        ),
-        None => (None, None),
+    let (delta, tool_call_deltas, finish_reason) = match payload.choices.into_iter().next() {
+        Some(choice) => {
+            let delta = choice.delta;
+            let content = delta.as_ref().and_then(|delta| delta.content.clone());
+            let tool_call_deltas = delta
+                .map(|delta| {
+                    delta
+                        .tool_calls
+                        .into_iter()
+                        .map(|call| {
+                            if call.call_type.as_deref().is_some_and(|kind| kind != "function") {
+                                bail!("provider returned an unsupported streaming tool-call type");
+                            }
+                            if call.index >= 32 {
+                                bail!("provider streaming tool-call index exceeded the maximum");
+                            }
+                            let function = call.function;
+                            Ok(ModelToolCallDelta {
+                                index: call.index,
+                                id: call.id,
+                                name: function.as_ref().and_then(|function| function.name.clone()),
+                                arguments_delta: function
+                                    .and_then(|function| function.arguments)
+                                    .unwrap_or_default(),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            (
+                content,
+                tool_call_deltas,
+                choice
+                    .finish_reason
+                    .as_deref()
+                    .map(|reason| normalize_finish_reason(Some(reason))),
+            )
+        }
+        None => (None, Vec::new(), None),
     };
     let usage = payload.usage.map(|usage| TokenUsage {
         input_tokens: usage.prompt_tokens,
@@ -615,6 +665,7 @@ fn parse_stream_frame(frame: &str) -> Result<Option<ParsedStreamFrame>> {
 
     Ok(Some(ParsedStreamFrame {
         delta,
+        tool_call_deltas,
         finish_reason,
         usage,
     }))

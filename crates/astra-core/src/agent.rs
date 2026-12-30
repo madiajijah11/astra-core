@@ -209,11 +209,26 @@ pub struct ModelResponse {
     pub tool_calls: Vec<ModelToolCall>,
 }
 
+/// One incremental function-call fragment emitted during a model stream.
+///
+/// Providers may split the call ID, function name, and JSON arguments across
+/// multiple events. The orchestrator must assemble and validate the complete
+/// call before dispatching any native tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelToolCallDelta {
+    pub index: u32,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments_delta: String,
+}
+
 /// One normalized event emitted during a streaming model generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelStreamEvent {
     /// A new piece of assistant text.
     TextDelta(String),
+    /// One fragment of a provider function call; never dispatch this fragment directly.
+    ToolCallDelta(ModelToolCallDelta),
     /// The provider has completed the generation.
     Completed {
         finish_reason: FinishReason,
@@ -589,6 +604,62 @@ impl AgentEngine {
             }
         };
 
+        Ok(Box::pin(timed_stream))
+    }
+
+    /// Start one streaming model step with bounded-tool orchestration context.
+    ///
+    /// Tool-call fragments are emitted by the provider stream but are not
+    /// executed here. The orchestrator must wait for Completed and validate
+    /// the fully assembled calls before dispatch.
+    pub(crate) async fn run_tool_model_stream_step(
+        &self,
+        request: AgentRunHistoryRequest,
+        tools: Vec<ModelToolDefinition>,
+        tool_exchanges: Vec<ModelToolExchange>,
+    ) -> Result<ModelEventStream> {
+        request.validate()?;
+        let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
+        let timeout_seconds = profile.timeout_seconds;
+        let timeout_message = format!(
+            "agent '{}' exceeded its {} second execution timeout",
+            profile.id, timeout_seconds
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+        let mut model_request = Self::build_model_request(&profile, request.input);
+        if !request.history.is_empty() {
+            let current_input = model_request
+                .messages
+                .pop()
+                .context("agent request is missing its current user message")?;
+            model_request.messages.extend(request.history);
+            model_request.messages.push(current_input);
+        }
+        model_request.tools = tools;
+        model_request.tool_exchanges = tool_exchanges;
+
+        let provider_stream = tokio::time::timeout_at(deadline, provider.stream(model_request))
+            .await
+            .with_context(|| timeout_message.clone())??;
+        let timed_stream = async_stream::try_stream! {
+            let mut events = provider_stream;
+            loop {
+                let next = tokio::time::timeout_at(deadline, events.next())
+                    .await
+                    .with_context(|| timeout_message.clone())?;
+                match next {
+                    Some(event) => {
+                        let event = event?;
+                        let terminal = matches!(event, ModelStreamEvent::Completed { .. });
+                        yield event;
+                        if terminal {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+        };
         Ok(Box::pin(timed_stream))
     }
 
