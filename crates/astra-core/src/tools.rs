@@ -547,6 +547,7 @@ pub struct ToolBatchCheckpoint {
     pub finish_reason: FinishReason,
     pub usage: Option<TokenUsage>,
     pub calls: Vec<ToolCheckpointCall>,
+    pub fencing_token: Option<u64>,
     pub created_at_ms: u64,
 }
 
@@ -565,6 +566,9 @@ impl ToolBatchCheckpoint {
         }
         if self.assistant_content.len() > MAX_CHECKPOINT_ASSISTANT_BYTES {
             bail!("tool checkpoint assistant content is too large");
+        }
+        if self.fencing_token.is_some_and(|token| token == 0 || token > i64::MAX as u64) {
+            bail!("tool checkpoint fencing token is invalid");
         }
         if self.created_at_ms > i64::MAX as u64 {
             bail!("tool checkpoint timestamp exceeds SQLite integer range");
@@ -598,6 +602,7 @@ pub struct ToolResultCheckpoint {
     pub ordinal: u32,
     pub execution_call_id: ToolCallId,
     pub result: ModelToolResult,
+    pub fencing_token: Option<u64>,
     pub checkpointed_at_ms: u64,
 }
 
@@ -617,7 +622,8 @@ impl ToolResultCheckpoint {
         {
             bail!("tool result checkpoint identity does not match its model call");
         }
-        if self.result.content.len() > MAX_CHECKPOINT_CONTENT_BYTES
+        if self.fencing_token.is_some_and(|token| token == 0 || token > i64::MAX as u64)
+            || self.result.content.len() > MAX_CHECKPOINT_CONTENT_BYTES
             || self.checkpointed_at_ms > i64::MAX as u64
         {
             bail!("tool result checkpoint content or timestamp is invalid");
@@ -665,6 +671,7 @@ pub struct ToolExecutionCheckpointContext {
     pub ordinal: u32,
     pub model_tool_call_id: String,
     pub model_tool_name: String,
+    pub fencing_token: Option<u64>,
 }
 
 /// Sanitized event. Input and output payloads, credentials, and raw diagnostics
@@ -1933,6 +1940,7 @@ impl ToolEngine {
                         ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true)
                     })?,
                 },
+                fencing_token: context.fencing_token,
                 checkpointed_at_ms,
             };
             self.record_completed_with_checkpoint(completed_event, checkpoint)

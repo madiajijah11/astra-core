@@ -316,6 +316,7 @@ impl ConversationService {
                     history,
                     input: request.input,
                     session_id: Some(session.id.clone()),
+                    fencing_token: Some(lease.fencing_token),
                 })
                 .await
                 .map(|result| result.execution)
@@ -471,6 +472,7 @@ impl ConversationService {
                     history,
                     input: request.input.clone(),
                     session_id: Some(session.id.clone()),
+                    fencing_token: Some(lease.fencing_token),
                 })
                 .await
             {

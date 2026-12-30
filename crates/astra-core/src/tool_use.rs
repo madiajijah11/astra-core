@@ -77,6 +77,7 @@ pub struct AgentToolUseRequest {
     pub history: Vec<ModelMessage>,
     pub input: String,
     pub session_id: Option<SessionId>,
+    pub fencing_token: Option<u64>,
 }
 
 impl AgentToolUseRequest {
@@ -457,6 +458,7 @@ impl AgentToolUseService {
                                 ordinal: call.ordinal,
                                 model_tool_call_id: call.model_call.id.clone(),
                                 model_tool_name: call.model_call.name.clone(),
+                                fencing_token: request_for_stream.fencing_token,
                             },
                         ),
                     )
@@ -698,6 +700,7 @@ impl AgentToolUseService {
                     finish_reason,
                     usage: step_usage,
                     calls: checkpoint_calls,
+                    fencing_token: request_for_stream.fencing_token,
                     created_at_ms,
                 };
                 if let Err(error) = service.tools.save_tool_batch_checkpoint(batch.clone()).await {
@@ -731,6 +734,7 @@ impl AgentToolUseService {
                                 ordinal: call.ordinal,
                                 model_tool_call_id: call.model_call.id.clone(),
                                 model_tool_name: call.model_call.name.clone(),
+                                fencing_token: request_for_stream.fencing_token,
                             },
                         ),
                     ).await;
@@ -1265,6 +1269,7 @@ mod tests {
             history: Vec::new(),
             input: "Find Astra".into(),
             session_id: None,
+            fencing_token: None,
         }
     }
 
