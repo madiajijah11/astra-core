@@ -3072,11 +3072,9 @@ mod tests {
             .await
             .unwrap();
 
-        let policy: Arc<dyn astra_core::ToolPolicy> =
-            Arc::new(astra_core::ToolAllowlistPolicy::new([(
-                "assistant".into(),
-                tool_id.clone(),
-            )]));
+        let policy: Arc<dyn astra_core::ToolPolicy> = Arc::new(
+            astra_core::ToolAllowlistPolicy::new([("assistant".into(), tool_id.clone())]),
+        );
         let audit: Arc<dyn astra_core::ToolAuditSink> = store.clone();
         let engine = astra_core::ToolEngine::new(registry, policy, audit);
 
@@ -3111,5 +3109,4 @@ mod tests {
             astra_core::ToolExecutionLedgerStatus::Completed
         );
     }
-
 }
