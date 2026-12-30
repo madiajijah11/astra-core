@@ -1968,7 +1968,7 @@ impl SqliteSessionStore {
             INSERT INTO tool_execution_results (
                 execution_call_id, turn_id, round_index, ordinal, tool_call_id,
                 tool_name, result_content, fencing_token, checkpointed_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             "#,
         )
         .bind(checkpoint.execution_call_id.as_str())
@@ -4516,6 +4516,16 @@ mod tests {
         .unwrap();
         assert!(batch_table_exists);
         assert!(result_table_exists);
+        let lease_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'conversation_turn_leases'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(lease_table_exists);
         let legacy_session = store
             .get_session(SessionId::new("legacy-session").unwrap())
             .await
@@ -5291,5 +5301,15 @@ mod tests {
         .await
         .unwrap();
         assert!(checkpoint_tables_exist);
+        let lease_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'conversation_turn_leases'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(lease_table_exists);
     }
 }
