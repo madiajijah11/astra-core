@@ -195,7 +195,10 @@ async fn main() -> anyhow::Result<()> {
                     println!("Turn: {}", report.turn.id);
                     println!("Recovery owner: {}", report.recovery_owner_id);
                     println!("Fencing token: {}", report.fencing_token);
-                    println!("Interrupted Started calls: {}", report.interrupted_call_ids.len());
+                    println!(
+                        "Interrupted Started calls: {}",
+                        report.interrupted_call_ids.len()
+                    );
                     for call_id in &report.interrupted_call_ids {
                         println!("  Unknown: {call_id}");
                     }
@@ -238,7 +241,7 @@ async fn main() -> anyhow::Result<()> {
                     store.close().await;
                 }
             }
-        },
+        }
     }
 
     Ok(())
