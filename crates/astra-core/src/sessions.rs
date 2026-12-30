@@ -1364,8 +1364,7 @@ mod tests {
             let existing = leases
                 .get(&lease.turn_id)
                 .context("conversation turn lease does not exist")?;
-            if !existing.matches_fence(&lease)
-                || existing.expires_at_ms <= request.completed_at_ms
+            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.completed_at_ms
             {
                 bail!("conversation turn lease fencing check failed");
             }
@@ -1385,9 +1384,7 @@ mod tests {
             let existing = leases
                 .get(&lease.turn_id)
                 .context("conversation turn lease does not exist")?;
-            if !existing.matches_fence(&lease)
-                || existing.expires_at_ms <= request.failed_at_ms
-            {
+            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.failed_at_ms {
                 bail!("conversation turn lease fencing check failed");
             }
             self.fail_turn(request).await
@@ -1413,7 +1410,6 @@ mod tests {
                 })
                 .collect())
         }
-
     }
 
     #[tokio::test]

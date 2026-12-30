@@ -1674,7 +1674,8 @@ impl ConversationTurnStore for SqliteSessionStore {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<ConversationTurnLease> {
-        self.claim_turn_lease_impl(turn_id, owner_id, now_ms, ttl_ms).await
+        self.claim_turn_lease_impl(turn_id, owner_id, now_ms, ttl_ms)
+            .await
     }
 
     async fn get_turn_lease(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
@@ -1710,9 +1711,9 @@ impl ConversationTurnStore for SqliteSessionStore {
         query: PendingTurnQuery,
         now_ms: i64,
     ) -> Result<Vec<ConversationTurn>> {
-        self.list_recoverable_pending_turns_impl(query, now_ms).await
+        self.list_recoverable_pending_turns_impl(query, now_ms)
+            .await
     }
-
 }
 
 fn sqlite_integer(value: u64, field: &str) -> Result<i64> {
@@ -1902,7 +1903,9 @@ fn tool_result_checkpoint_from_row(row: SqliteRow) -> Result<ToolResultCheckpoin
         },
         fencing_token: row
             .try_get::<Option<i64>, _>("fencing_token")?
-            .map(|value| u64::try_from(value).context("SQLite tool result fencing token is invalid"))
+            .map(|value| {
+                u64::try_from(value).context("SQLite tool result fencing token is invalid")
+            })
             .transpose()?,
         checkpointed_at_ms: u64::try_from(row.try_get::<i64, _>("checkpointed_at_ms")?)
             .context("SQLite tool result checkpoint timestamp is negative")?,
@@ -1974,7 +1977,12 @@ impl SqliteSessionStore {
         .bind(&checkpoint.result.tool_call_id)
         .bind(&checkpoint.result.name)
         .bind(&checkpoint.result.content)
-        .bind(checkpoint.fencing_token.map(|value| i64::try_from(value)).transpose()?)
+        .bind(
+            checkpoint
+                .fencing_token
+                .map(|value| i64::try_from(value))
+                .transpose()?,
+        )
         .bind(sqlite_integer(
             checkpoint.checkpointed_at_ms,
             "tool checkpoint timestamp",
@@ -2117,7 +2125,7 @@ impl SqliteSessionStore {
         if expires_at_ms > MAX_SQLITE_INTEGER {
             bail!("conversation lease expiry exceeds SQLite integer range");
         }
-    
+
         let mut transaction = self.pool.begin().await?;
         reserve_turn_writer(&mut transaction, turn_id.as_str()).await?;
         let turn_status: Option<String> =
@@ -2131,7 +2139,7 @@ impl SqliteSessionStore {
             Some("pending") => {}
             Some(_) => bail!("only pending conversation turns can be leased"),
         }
-    
+
         let existing = sqlx::query(
             "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
              FROM conversation_turn_leases WHERE turn_id = ?1",
@@ -2140,7 +2148,7 @@ impl SqliteSessionStore {
         .fetch_optional(&mut *transaction)
         .await
         .context("failed to read existing conversation turn lease")?;
-    
+
         let lease = if let Some(row) = existing {
             let current = turn_lease_from_row(row)?;
             if current.expires_at_ms > now_ms && current.owner_id != owner_id {
@@ -2174,7 +2182,7 @@ impl SqliteSessionStore {
             }
         };
         lease.validate()?;
-    
+
         sqlx::query(
             r#"
             INSERT INTO conversation_turn_leases (
@@ -2197,7 +2205,7 @@ impl SqliteSessionStore {
         .execute(&mut *transaction)
         .await
         .context("failed to persist conversation turn lease")?;
-    
+
         transaction.commit().await.context("failed to commit conversation turn lease")?;
         Ok(lease)
     }
@@ -2291,12 +2299,7 @@ impl SqliteSessionStore {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
         reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
-        verify_turn_lease_in_transaction(
-            &mut transaction,
-            &lease,
-            request.completed_at_ms,
-        )
-        .await?;
+        verify_turn_lease_in_transaction(&mut transaction, &lease, request.completed_at_ms).await?;
         let turn_row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -2308,7 +2311,7 @@ impl SqliteSessionStore {
             .map(turn_from_row)
             .transpose()?
             .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
-    
+
         if turn.status == TurnStatus::Completed {
             if turn.assistant_message_id.as_ref() == Some(&request.assistant_message.id)
                 && turn.updated_at_ms == request.completed_at_ms
@@ -2346,7 +2349,7 @@ impl SqliteSessionStore {
         {
             bail!("assistant message and completion timestamps must follow turn creation");
         }
-    
+
         let session_update = sqlx::query(
             r#"
             UPDATE sessions
@@ -2379,7 +2382,7 @@ impl SqliteSessionStore {
                 ),
             }
         }
-    
+
         let last_sequence: Option<i64> = sqlx::query_scalar(
             "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1",
         )
@@ -2392,7 +2395,7 @@ impl SqliteSessionStore {
                 .context("conversation message sequence overflow")?,
             None => 1,
         };
-    
+
         let execution_json = request
             .assistant_message
             .execution
@@ -2416,7 +2419,7 @@ impl SqliteSessionStore {
         .execute(&mut *transaction)
         .await
         .with_context(|| format!("failed to persist assistant message for turn '{}'", turn.id))?;
-    
+
         let update = sqlx::query(
             r#"
             UPDATE conversation_turns
@@ -2437,7 +2440,7 @@ impl SqliteSessionStore {
         if update.rows_affected() != 1 {
             bail!("turn '{}' could not transition to completed", turn.id);
         }
-    
+
         let row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -2460,12 +2463,7 @@ impl SqliteSessionStore {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
         reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
-        verify_turn_lease_in_transaction(
-            &mut transaction,
-            &lease,
-            request.failed_at_ms,
-        )
-        .await?;
+        verify_turn_lease_in_transaction(&mut transaction, &lease, request.failed_at_ms).await?;
         let row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -2477,7 +2475,7 @@ impl SqliteSessionStore {
             .map(turn_from_row)
             .transpose()?
             .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
-    
+
         if turn.status == TurnStatus::Failed
             && turn.failure_code.as_ref() == Some(&request.failure_code)
             && turn.updated_at_ms == request.failed_at_ms
@@ -2491,7 +2489,7 @@ impl SqliteSessionStore {
         if request.failed_at_ms < turn.created_at_ms {
             bail!("failed_at_ms must not precede turn creation");
         }
-    
+
         let session_update = sqlx::query(
             r#"
             UPDATE sessions
@@ -2515,7 +2513,7 @@ impl SqliteSessionStore {
                 turn.session_id
             );
         }
-    
+
         let update = sqlx::query(
             r#"
             UPDATE conversation_turns
@@ -2536,7 +2534,7 @@ impl SqliteSessionStore {
         if update.rows_affected() != 1 {
             bail!("turn '{}' could not transition to failed", turn.id);
         }
-    
+
         let row = sqlx::query(&format!(
             "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
         ))
@@ -2598,7 +2596,12 @@ impl ToolAuditSink for SqliteSessionStore {
         .bind(finish_reason_to_db(batch.finish_reason))
         .bind(usage_json)
         .bind(calls_json)
-        .bind(batch.fencing_token.map(|value| i64::try_from(value)).transpose()?)
+        .bind(
+            batch
+                .fencing_token
+                .map(|value| i64::try_from(value))
+                .transpose()?,
+        )
         .bind(sqlite_integer(
             batch.created_at_ms,
             "tool batch checkpoint timestamp",
@@ -2658,7 +2661,10 @@ impl ToolAuditSink for SqliteSessionStore {
                 &mut transaction,
                 &checkpoint.turn_id,
                 fencing_token,
-                sqlite_integer(checkpoint.checkpointed_at_ms, "tool result checkpoint timestamp")?,
+                sqlite_integer(
+                    checkpoint.checkpointed_at_ms,
+                    "tool result checkpoint timestamp",
+                )?,
             )
             .await?;
         }
