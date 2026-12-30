@@ -659,5 +659,4 @@ mod tests {
         assert_eq!(results[0].semantic_rank, None);
         assert_eq!(results[0].lexical_rank, Some(1));
     }
-
 }
