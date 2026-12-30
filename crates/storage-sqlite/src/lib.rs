@@ -5,20 +5,23 @@
 
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    memory_query_terms, memory_relevance_score, sort_memory_search_results, ArchiveMemoryRequest,
+    cosine_similarity, memory_content_sha256, memory_query_terms, memory_relevance_score,
+    sort_memory_search_results, sort_memory_vector_search_results, ArchiveMemoryRequest,
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConsumeToolApprovalRequest,
     ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
-    ConversationTurnStore, FailTurnRequest, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
-    MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchResult, MemorySearchScope,
-    MemoryStatus, MemoryStore, MessageId, MessageListQuery, NewConversationMessage, NewMemory,
-    NewSession, PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus,
-    SessionStore, ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId,
-    ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError,
-    ToolApprovalStoreErrorCode, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink,
-    ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
-    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
-    ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
-    UpdateMemoryRequest, MAX_PAGE_SIZE,
+    ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest, MemoryEmbedding,
+    MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord,
+    MemorySearchQuery, MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
+    MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
+    MessageListQuery, NewConversationMessage, NewMemory, NewSession, PendingTurnQuery, Session,
+    SessionId, SessionListQuery, SessionStatus, SessionStore, ToolApprovalDecision,
+    ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
+    ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
+    ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
+    ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
+    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, ToolResultCheckpoint,
+    TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS,
+    MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -29,7 +32,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -171,6 +174,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -179,6 +183,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -186,27 +191,35 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
         }
-        6 => create_schema_v7(&mut transaction).await?,
+        6 => {
+            create_schema_v7(&mut transaction).await?;
+            create_schema_v8(&mut transaction).await?;
+        }
+        7 => create_schema_v8(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -719,6 +732,48 @@ async fn create_schema_v7(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
     Ok(())
 }
 
+async fn create_schema_v8(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_embeddings (
+            memory_id TEXT NOT NULL REFERENCES memories(memory_id) ON DELETE CASCADE,
+            provider_id TEXT NOT NULL CHECK(length(trim(provider_id)) BETWEEN 1 AND 128),
+            model_id TEXT NOT NULL CHECK(length(trim(model_id)) BETWEEN 1 AND 128),
+            space_id TEXT NOT NULL CHECK(length(trim(space_id)) BETWEEN 1 AND 128),
+            dimensions INTEGER NOT NULL CHECK(dimensions BETWEEN 1 AND 4096),
+            vector_blob BLOB NOT NULL CHECK(
+                length(vector_blob) = dimensions * 4
+                AND length(vector_blob) <= 16384
+            ),
+            source_content_sha256 TEXT NOT NULL CHECK(
+                length(source_content_sha256) = 64
+                AND source_content_sha256 NOT GLOB '*[^0-9a-f]*'
+            ),
+            indexed_at_ms INTEGER NOT NULL CHECK(indexed_at_ms >= 0),
+            PRIMARY KEY(memory_id, provider_id, model_id, space_id)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory_embeddings table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_embeddings_model_space
+         ON memory_embeddings(provider_id, model_id, space_id, memory_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory embedding model index")?;
+
+    sqlx::query("PRAGMA user_version = 8")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 8")?;
+
+    Ok(())
+}
+
 fn turn_lease_from_row(row: SqliteRow) -> Result<ConversationTurnLease> {
     let lease = ConversationTurnLease {
         turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
@@ -860,6 +915,60 @@ async fn insert_memory_tags(
             .context("failed to persist memory tag")?;
     }
     Ok(())
+}
+
+fn encode_embedding_vector(vector: &EmbeddingVector) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vector.dimensions() * 4);
+    for value in vector.values() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_embedding_vector(
+    blob: &[u8],
+    dimensions: i64,
+    model: &EmbeddingModel,
+) -> Result<EmbeddingVector> {
+    let dimensions = usize::try_from(dimensions)
+        .context("SQLite embedding dimension is out of range")?;
+    if dimensions == 0 || dimensions > MAX_EMBEDDING_DIMENSIONS || dimensions != model.dimensions {
+        bail!("SQLite embedding dimensions do not match the requested model");
+    }
+    let expected_bytes = dimensions
+        .checked_mul(4)
+        .context("SQLite embedding vector byte length overflow")?;
+    if blob.len() != expected_bytes {
+        bail!("SQLite embedding vector blob has an invalid byte length");
+    }
+    let values = blob
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    let vector = EmbeddingVector::new(values)?;
+    vector.validate_for(model)?;
+    Ok(vector)
+}
+
+fn memory_embedding_from_row(row: SqliteRow) -> Result<MemoryEmbedding> {
+    let model = EmbeddingModel {
+        provider_id: row.try_get("provider_id")?,
+        model_id: row.try_get("model_id")?,
+        space_id: row.try_get("space_id")?,
+        dimensions: usize::try_from(row.try_get::<i64, _>("dimensions")?)
+            .context("SQLite embedding dimension is out of range")?,
+    };
+    model.validate()?;
+    let blob: Vec<u8> = row.try_get("vector_blob")?;
+    let embedding = MemoryEmbedding {
+        memory_id: MemoryId::new(row.try_get::<String, _>("memory_id")?)?,
+        vector: decode_embedding_vector(&blob, model.dimensions as i64, &model)?,
+        model,
+        source_content_sha256: row.try_get("source_content_sha256")?,
+        indexed_at_ms: row.try_get("indexed_at_ms")?,
+    };
+    embedding.validate()?;
+    Ok(embedding)
 }
 
 fn status_to_db(status: SessionStatus) -> &'static str {
@@ -4660,7 +4769,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v7_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v8_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -5622,7 +5731,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v7_without_losing_turns() {
+    async fn migrates_v2_database_to_v8_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -5694,7 +5803,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v7_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v8_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6736,7 +6845,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v7_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v8_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
