@@ -1789,6 +1789,29 @@ mod dispatcher_tests {
         }
     }
 
+    async fn wait_for_unknown_execution(
+        audit: &InMemoryToolAuditSink,
+        call_id: &str,
+    ) -> ToolExecutionLedgerRecord {
+        let call_id = ToolCallId::new(call_id).expect("valid call ID");
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(record) = audit
+                    .lookup_execution(call_id.clone())
+                    .await
+                    .expect("lookup execution")
+                {
+                    if record.status == ToolExecutionLedgerStatus::Unknown {
+                        return record;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("interruption guard should persist an Unknown outcome")
+    }
+
     fn request(tool_id: &str, call_id: &str) -> ToolExecutionRequest {
         ToolExecutionRequest {
             tool_id: ToolId::new(tool_id).expect("tool ID"),
@@ -1980,7 +2003,7 @@ mod dispatcher_tests {
     }
 
     #[tokio::test]
-    async fn output_limit_rejects_oversized_handler_result() {
+    async fn output_limit_rejects_oversized_handler_result_and_marks_execution_unknown() {
         let registry = ToolRegistry::new();
         let mut tool_definition = definition("lookup");
         tool_definition.max_output_bytes = 16;
@@ -2005,14 +2028,13 @@ mod dispatcher_tests {
         assert_eq!(error.code(), ToolErrorCode::OutputTooLarge);
         assert!(error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            audit.events().await.last().unwrap().failure_code,
-            Some(ToolErrorCode::OutputTooLarge)
-        );
+        let record = wait_for_unknown_execution(&audit, "call-output-limit").await;
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Unknown);
+        assert!(record.failure_code.is_none());
     }
 
     #[tokio::test]
-    async fn handler_timeout_is_audited_and_reports_possible_side_effect() {
+    async fn handler_timeout_marks_execution_unknown_and_reports_possible_side_effect() {
         let registry = ToolRegistry::new();
         let mut tool_definition = definition("slow");
         tool_definition.timeout_ms = 20;
@@ -2037,14 +2059,13 @@ mod dispatcher_tests {
         assert_eq!(error.code(), ToolErrorCode::DeadlineExceeded);
         assert!(error.execution_started());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            audit.events().await.last().unwrap().kind,
-            ToolAuditEventKind::Failed
-        );
+        let record = wait_for_unknown_execution(&audit, "call-timeout").await;
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Unknown);
+        assert!(record.failure_code.is_none());
     }
 
     #[tokio::test]
-    async fn caller_cancellation_leaves_started_audit_without_false_completion() {
+    async fn caller_cancellation_marks_started_execution_unknown_without_false_completion() {
         let registry = ToolRegistry::new();
         let (handler, calls, _) = controlled_tool(
             definition("slow"),
@@ -2078,10 +2099,14 @@ mod dispatcher_tests {
             .expect_err("task should be cancelled")
             .is_cancelled());
 
+        let record = wait_for_unknown_execution(&audit, "call-cancel").await;
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Unknown);
+
         let events = audit.events().await;
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         assert_eq!(events[0].kind, ToolAuditEventKind::Started);
-        assert!(events[0].failure_code.is_none());
+        assert_eq!(events[1].kind, ToolAuditEventKind::Interrupted);
+        assert!(events[1].failure_code.is_none());
     }
 
     #[tokio::test]
