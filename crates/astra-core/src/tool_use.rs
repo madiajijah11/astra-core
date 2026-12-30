@@ -799,11 +799,10 @@ impl AgentToolUseService {
 mod tests {
     use super::*;
     use crate::{
-        AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelProvider,
-        ModelEventStream, ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent,
-        ModelToolCall, ModelToolCallDelta, ToolAllowlistPolicy, ToolAuditSink,
-        ToolDefinition, ToolEngine, ToolExecutionClass, ToolHandler, ToolId, ToolPolicy,
-        ToolRegistry,
+        AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelEventStream,
+        ModelProvider, ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, ModelToolCall,
+        ModelToolCallDelta, ToolAllowlistPolicy, ToolAuditSink, ToolDefinition, ToolEngine,
+        ToolExecutionClass, ToolHandler, ToolId, ToolPolicy, ToolRegistry,
     };
     use anyhow::Result;
     use async_trait::async_trait;
