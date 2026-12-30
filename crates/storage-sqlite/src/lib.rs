@@ -4162,6 +4162,46 @@ mod tests {
         }
     }
 
+    fn new_memory(
+        id: &str,
+        namespace: MemoryNamespace,
+        kind: MemoryKind,
+        title: &str,
+        content: &str,
+        tags: &[&str],
+        created_at_ms: i64,
+        expires_at_ms: Option<i64>,
+    ) -> NewMemory {
+        NewMemory {
+            id: MemoryId::new(id).unwrap(),
+            namespace,
+            kind,
+            title: Some(title.into()),
+            content: content.into(),
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            provenance: MemoryProvenance {
+                origin: MemoryOrigin::Imported,
+                reference: Some(format!("import:{id}")),
+            },
+            confidence: 90,
+            importance: 4,
+            created_at_ms,
+            expires_at_ms,
+        }
+    }
+
+    fn memory_query(scope: MemorySearchScope, text: Option<&str>) -> MemorySearchQuery {
+        MemorySearchQuery {
+            scope,
+            text: text.map(str::to_owned),
+            kinds: Vec::new(),
+            tags: Vec::new(),
+            min_importance: None,
+            as_of_ms: 2_000,
+            limit: 50,
+        }
+    }
+
     fn new_session(id: &str) -> NewSession {
         NewSession {
             id: SessionId::new(id).unwrap(),
@@ -4308,6 +4348,318 @@ mod tests {
             .unwrap();
 
         pool
+    }
+
+    #[tokio::test]
+    async fn memory_records_tags_and_provenance_survive_database_reopen() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("memories.sqlite");
+        let options = SqliteStoreOptions::new(path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+
+        let created = MemoryStore::create_memory(
+            &store,
+            new_memory(
+                "memory-shared-1",
+                MemoryNamespace::Shared,
+                MemoryKind::Fact,
+                "Astra Runtime",
+                "Astra owns its own provider-neutral memory engine.",
+                &["Project", "Astra"],
+                1_000,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.version, 1);
+        assert_eq!(created.tags, vec!["astra", "project"]);
+        assert_eq!(created.provenance.origin, MemoryOrigin::Imported);
+        assert_eq!(
+            created.provenance.reference.as_deref(),
+            Some("import:memory-shared-1")
+        );
+
+        store.close().await;
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let saved = MemoryStore::get_memory(
+            &reopened,
+            MemoryId::new("memory-shared-1").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved, created);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_search_enforces_agent_scope_and_explicit_shared_opt_in() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+
+        for (id, namespace, content) in [
+            (
+                "memory-shared",
+                MemoryNamespace::Shared,
+                "Astra shared runtime architecture.",
+            ),
+            (
+                "memory-agent-a",
+                MemoryNamespace::agent("agent-a").unwrap(),
+                "Astra private runtime preference.",
+            ),
+            (
+                "memory-agent-b",
+                MemoryNamespace::agent("agent-b").unwrap(),
+                "Astra private runtime procedure.",
+            ),
+        ] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(
+                    id,
+                    namespace,
+                    MemoryKind::Fact,
+                    "Astra Runtime",
+                    content,
+                    &["astra", "runtime"],
+                    1_000,
+                    None,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+
+        let private_only = MemoryStore::search_memories(
+            &store,
+            memory_query(
+                MemorySearchScope::agent("agent-a", false).unwrap(),
+                Some("runtime"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(private_only.len(), 1);
+        assert_eq!(private_only[0].memory.id.as_str(), "memory-agent-a");
+
+        let with_shared = MemoryStore::search_memories(
+            &store,
+            memory_query(
+                MemorySearchScope::agent("agent-a", true).unwrap(),
+                Some("runtime"),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_shared.len(), 2);
+        assert!(with_shared
+            .iter()
+            .any(|item| item.memory.id.as_str() == "memory-shared"));
+        assert!(with_shared
+            .iter()
+            .all(|item| item.memory.id.as_str() != "memory-agent-b"));
+
+        let shared_only = MemoryStore::search_memories(
+            &store,
+            memory_query(MemorySearchScope::Shared, Some("runtime")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shared_only.len(), 1);
+        assert_eq!(shared_only[0].memory.id.as_str(), "memory-shared");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_updates_are_optimistic_and_only_one_concurrent_writer_wins() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        MemoryStore::create_memory(
+            &store,
+            new_memory(
+                "memory-versioned",
+                MemoryNamespace::Shared,
+                MemoryKind::Preference,
+                "Initial preference",
+                "Initial memory content.",
+                &["initial"],
+                1_000,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let first = MemoryStore::update_memory(
+            &store,
+            UpdateMemoryRequest {
+                id: MemoryId::new("memory-versioned").unwrap(),
+                expected_version: 1,
+                title: Some("Writer one".into()),
+                content: "Writer one content.".into(),
+                tags: vec!["writer-one".into()],
+                confidence: 95,
+                importance: 5,
+                expires_at_ms: None,
+                updated_at_ms: 2_000,
+            },
+        );
+        let second = MemoryStore::update_memory(
+            &store,
+            UpdateMemoryRequest {
+                id: MemoryId::new("memory-versioned").unwrap(),
+                expected_version: 1,
+                title: Some("Writer two".into()),
+                content: "Writer two content.".into(),
+                tags: vec!["writer-two".into()],
+                confidence: 85,
+                importance: 3,
+                expires_at_ms: None,
+                updated_at_ms: 2_000,
+            },
+        );
+        let (first, second) = tokio::join!(first, second);
+        assert_ne!(first.is_ok(), second.is_ok());
+
+        let saved = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("memory-versioned").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved.version, 2);
+        assert!(saved.tags == vec!["writer-one"] || saved.tags == vec!["writer-two"]);
+        assert!(saved.content.starts_with("Writer "));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_archive_is_idempotent_and_expired_records_are_not_searchable() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        MemoryStore::create_memory(
+            &store,
+            new_memory(
+                "memory-temporary",
+                MemoryNamespace::Shared,
+                MemoryKind::Note,
+                "Temporary deployment",
+                "A temporary deployment note.",
+                &["deployment"],
+                1_000,
+                Some(1_500),
+            ),
+        )
+        .await
+        .unwrap();
+        MemoryStore::create_memory(
+            &store,
+            new_memory(
+                "memory-archive",
+                MemoryNamespace::Shared,
+                MemoryKind::Note,
+                "Archived deployment",
+                "An archived deployment note.",
+                &["deployment"],
+                1_000,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let archive_request = ArchiveMemoryRequest {
+            id: MemoryId::new("memory-archive").unwrap(),
+            expected_version: 1,
+            archived_at_ms: 1_800,
+        };
+        let archived = MemoryStore::archive_memory(&store, archive_request.clone())
+            .await
+            .unwrap();
+        let repeated = MemoryStore::archive_memory(&store, archive_request)
+            .await
+            .unwrap();
+        assert_eq!(archived, repeated);
+        assert_eq!(archived.status, MemoryStatus::Archived);
+        assert_eq!(archived.version, 2);
+
+        let results = MemoryStore::search_memories(
+            &store,
+            memory_query(MemorySearchScope::Shared, Some("deployment")),
+        )
+        .await
+        .unwrap();
+        assert!(results.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn migrates_v6_database_to_v7_without_losing_existing_records() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v6-to-v7.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 6);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let migrated_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated_version, 7);
+
+        let session = store
+            .get_session(SessionId::new("legacy-session").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: session.id.clone(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].content, "kept across migration");
+
+        let memories_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let tags_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_tags'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(memories_table_exists);
+        assert!(tags_table_exists);
+        store.close().await;
     }
 
     #[tokio::test]
