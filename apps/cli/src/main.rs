@@ -90,9 +90,9 @@ enum RecoveryResolutionArg {
 impl From<RecoveryResolutionArg> for ToolExecutionResolution {
     fn from(value: RecoveryResolutionArg) -> Self {
         match value {
-            RecoveryResolutionArg::Completed => Self::Completed,
-            RecoveryResolutionArg::Failed => Self::Failed,
-            RecoveryResolutionArg::NotExecuted => Self::NotExecuted,
+            RecoveryResolutionArg::Completed => Self::ConfirmedCompleted,
+            RecoveryResolutionArg::Failed => Self::ConfirmedFailed,
+            RecoveryResolutionArg::NotExecuted => Self::ConfirmedNotExecuted,
         }
     }
 }
