@@ -9,9 +9,11 @@ use astra_core::{
     ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
     MessageListQuery, NewConversationMessage, NewSession, PendingTurnQuery, Session, SessionId,
     SessionListQuery, SessionStatus, SessionStore, ToolAuditEvent, ToolAuditEventKind,
-    ToolAuditSink, ToolCallId, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
-    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, TurnFailureCode, TurnId,
-    TurnStatus, MAX_PAGE_SIZE,
+    ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
+    ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
+    ConsumeToolApprovalRequest, ToolAuditSink, ToolCallId, ToolErrorCode, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
+    TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -22,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -160,16 +162,22 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v1(&mut transaction).await?;
             create_schema_v2(&mut transaction).await?;
             create_schema_v3(&mut transaction).await?;
+            create_schema_v4(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
             create_schema_v3(&mut transaction).await?;
+            create_schema_v4(&mut transaction).await?;
         }
-        2 => create_schema_v3(&mut transaction).await?,
+        2 => {
+            create_schema_v3(&mut transaction).await?;
+            create_schema_v4(&mut transaction).await?;
+        }
+        3 => create_schema_v4(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -394,6 +402,84 @@ async fn create_schema_v3(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 3")?;
+
+    Ok(())
+}
+
+async fn create_schema_v4(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE tool_approvals (
+            approval_id TEXT PRIMARY KEY NOT NULL CHECK(length(approval_id) BETWEEN 1 AND 128),
+            call_id TEXT NOT NULL UNIQUE CHECK(length(call_id) BETWEEN 1 AND 128),
+            tool_id TEXT NOT NULL CHECK(length(tool_id) BETWEEN 1 AND 128),
+            agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
+            session_id TEXT,
+            input_sha256 TEXT NOT NULL CHECK(
+                length(input_sha256) = 64
+                AND input_sha256 NOT GLOB '*[^0-9a-f]*'
+            ),
+            status TEXT NOT NULL CHECK(status IN (
+                'pending', 'approved', 'rejected', 'expired', 'consumed'
+            )),
+            requested_at_ms INTEGER NOT NULL CHECK(requested_at_ms >= 0),
+            expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms > requested_at_ms),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= requested_at_ms),
+            decision TEXT CHECK(decision IS NULL OR decision IN ('approve', 'reject')),
+            approver_id TEXT CHECK(
+                approver_id IS NULL OR length(approver_id) BETWEEN 1 AND 128
+            ),
+            decided_at_ms INTEGER CHECK(decided_at_ms IS NULL OR decided_at_ms >= requested_at_ms),
+            consumed_at_ms INTEGER CHECK(consumed_at_ms IS NULL OR consumed_at_ms >= decided_at_ms),
+            version INTEGER NOT NULL CHECK(version > 0),
+            CHECK(
+                (status = 'pending' AND decision IS NULL AND approver_id IS NULL
+                    AND decided_at_ms IS NULL AND consumed_at_ms IS NULL)
+                OR
+                (status = 'approved' AND decision = 'approve' AND approver_id IS NOT NULL
+                    AND decided_at_ms IS NOT NULL AND consumed_at_ms IS NULL)
+                OR
+                (status = 'rejected' AND decision = 'reject' AND approver_id IS NOT NULL
+                    AND decided_at_ms IS NOT NULL AND consumed_at_ms IS NULL)
+                OR
+                (status = 'expired' AND decision IS NOT 'reject' AND consumed_at_ms IS NULL)
+                OR
+                (status = 'consumed' AND decision = 'approve' AND approver_id IS NOT NULL
+                    AND decided_at_ms IS NOT NULL AND consumed_at_ms IS NOT NULL
+                    AND consumed_at_ms < expires_at_ms)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool_approvals table")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_tool_approvals_pending
+        ON tool_approvals(status, requested_at_ms, approval_id)
+        WHERE status = 'pending'
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create pending tool approvals index")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_tool_approvals_call
+        ON tool_approvals(call_id, status)
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool approval call index")?;
+
+    sqlx::query("PRAGMA user_version = 4")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 4")?;
 
     Ok(())
 }
