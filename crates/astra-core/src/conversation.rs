@@ -246,6 +246,7 @@ impl ConversationService {
             tool_use
                 .run(AgentToolUseRequest {
                     agent_id: session.agent_id.clone(),
+                    execution_scope: request.turn_id.as_str().to_owned(),
                     history,
                     input: request.input,
                     session_id: Some(session.id.clone()),

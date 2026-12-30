@@ -601,10 +601,8 @@ impl ToolExecutionLedgerRecord {
 /// must never automatically classify live executions as interrupted.
 #[async_trait]
 pub trait ToolExecutionLedger: ToolAuditSink {
-    async fn get_execution(
-        &self,
-        call_id: ToolCallId,
-    ) -> Result<Option<ToolExecutionLedgerRecord>>;
+    async fn get_execution(&self, call_id: ToolCallId)
+        -> Result<Option<ToolExecutionLedgerRecord>>;
 
     async fn list_unresolved_executions(
         &self,

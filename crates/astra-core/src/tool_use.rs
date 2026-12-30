@@ -66,12 +66,24 @@ impl AgentToolUseConfig {
 #[derive(Debug, Clone)]
 pub struct AgentToolUseRequest {
     pub agent_id: String,
+    /// Globally unique and stable for retries of one logical execution.
+    /// ConversationService supplies the durable TurnId.
+    pub execution_scope: String,
     pub history: Vec<ModelMessage>,
     pub input: String,
     pub session_id: Option<SessionId>,
 }
 
 impl AgentToolUseRequest {
+    fn validate(&self) -> Result<()> {
+        if self.execution_scope.trim().is_empty() {
+            bail!("agent tool-use execution_scope must not be empty");
+        }
+        // Reserve enough room for the highest bounded tool-call ordinal.
+        ToolCallId::new(format!("{}-tool-32", self.execution_scope))?;
+        Ok(())
+    }
+
     fn to_history_request(&self) -> AgentRunHistoryRequest {
         AgentRunHistoryRequest {
             agent_id: self.agent_id.clone(),
@@ -121,6 +133,7 @@ impl AgentToolUseService {
     }
 
     pub async fn run(&self, request: AgentToolUseRequest) -> Result<AgentToolUseResponse> {
+        request.validate()?;
         let history_request = request.to_history_request();
         history_request.validate()?;
         let timeout_agent_id = history_request.agent_id.clone();
@@ -238,13 +251,17 @@ impl AgentToolUseService {
             }
 
             let mut results = Vec::with_capacity(step.tool_calls.len());
-            for call in &step.tool_calls {
+            for (call_index, call) in step.tool_calls.iter().enumerate() {
                 let tool_id = alias_to_tool
                     .get(&call.name)
                     .cloned()
                     .ok_or_else(|| anyhow!("model requested an unavailable tool"))?;
-                let call_id = ToolCallId::new(call.id.clone())
-                    .context("model returned an invalid tool-call identifier")?;
+                let ordinal = tool_calls_requested.saturating_add(call_index as u32 + 1);
+                let call_id = ToolCallId::new(format!(
+                    "{}-tool-{ordinal}",
+                    request.execution_scope
+                ))
+                .context("could not construct a stable scoped tool-call identifier")?;
                 let context = ToolExecutionContext {
                     call_id: call_id.clone(),
                     agent_id: request.agent_id.clone(),
@@ -505,6 +522,7 @@ mod tests {
     fn request() -> AgentToolUseRequest {
         AgentToolUseRequest {
             agent_id: "assistant".into(),
+            execution_scope: "test-turn-1".into(),
             history: Vec::new(),
             input: "Find Astra".into(),
             session_id: None,

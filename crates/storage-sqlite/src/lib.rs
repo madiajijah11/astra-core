@@ -8,10 +8,10 @@ use astra_core::{
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
     ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
     MessageListQuery, NewConversationMessage, NewSession, PendingTurnQuery, Session, SessionId,
-    SessionListQuery, SessionStatus, SessionStore, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink,
-    ToolCallId, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
-    ToolExecutionLedgerStatus, ToolExecutionResolution,
-    ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
+    SessionListQuery, SessionStatus, SessionStore, ToolAuditEvent, ToolAuditEventKind,
+    ToolAuditSink, ToolCallId, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
+    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, TurnFailureCode, TurnId,
+    TurnStatus, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -1475,9 +1475,7 @@ fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecution
             .context("SQLite tool ledger updated_at_ms is negative")?,
         duration_ms: row
             .try_get::<Option<i64>, _>("duration_ms")?
-            .map(|value| {
-                u64::try_from(value).context("SQLite tool ledger duration_ms is negative")
-            })
+            .map(|value| u64::try_from(value).context("SQLite tool ledger duration_ms is negative"))
             .transpose()?,
         failure_code: row
             .try_get::<Option<String>, _>("failure_code")?
@@ -1616,7 +1614,10 @@ impl ToolAuditSink for SqliteSessionStore {
     async fn record(&self, event: ToolAuditEvent) -> Result<()> {
         ToolId::new(event.tool_id.as_str())?;
         ToolCallId::new(event.call_id.as_str())?;
-        if event.agent_id.trim().is_empty() || event.agent_id.len() > 128 || !event.agent_id.is_ascii() {
+        if event.agent_id.trim().is_empty()
+            || event.agent_id.len() > 128
+            || !event.agent_id.is_ascii()
+        {
             bail!("tool audit event contains an invalid agent identifier");
         }
         if let Some(session_id) = &event.session_id {
@@ -1633,7 +1634,10 @@ impl ToolAuditSink for SqliteSessionStore {
                     .await
             }
             ToolAuditEventKind::Completed => {
-                if !event.execution_started || event.duration_ms.is_none() || event.failure_code.is_some() {
+                if !event.execution_started
+                    || event.duration_ms.is_none()
+                    || event.failure_code.is_some()
+                {
                     bail!("Completed audit event has invalid lifecycle fields");
                 }
                 self.update_started_tool_execution(&event, ToolExecutionLedgerStatus::Completed)
