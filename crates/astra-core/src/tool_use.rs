@@ -325,7 +325,8 @@ impl AgentToolUseService {
 mod tests {
     use super::*;
     use crate::{
-        AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelProvider,
+        AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelToolCall,
+        ModelProvider,
         ModelRequest, ModelResponse, ModelRoute, ToolAllowlistPolicy, ToolAuditSink,
         ToolDefinition, ToolEngine, ToolExecutionClass, ToolHandler, ToolId, ToolPolicy,
         ToolRegistry,

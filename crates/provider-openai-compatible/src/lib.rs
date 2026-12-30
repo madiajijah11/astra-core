@@ -688,7 +688,7 @@ mod tests {
     use super::*;
     use astra_core::{
         AgentEngine, AgentProfile, AgentRunRequest, GenerationConfig, MessageRole, ModelMessage,
-        ModelRoute,
+        ModelRoute, ModelToolDefinition, ModelToolExchange, ModelToolResult,
     };
     use axum::{
         body::Body,
