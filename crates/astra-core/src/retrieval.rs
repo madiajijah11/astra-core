@@ -4,7 +4,7 @@
 //! This module fuses their ranked lists instead of adding incomparable scores.
 
 use crate::{
-    EmbeddingModel, EmbeddingVector, MemoryKind, MemoryRecord, MemorySearchQuery,
+    EmbeddingModel, EmbeddingVector, MemoryRecord, MemorySearchQuery,
     MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemoryVectorSearchQuery,
     MemoryVectorSearchResult, MemoryVectorStore, MAX_MEMORY_SEARCH_RESULTS,
 };
@@ -124,39 +124,51 @@ impl MemoryRetrievalEngine {
         let mut lexical_query = query.lexical.clone();
         lexical_query.limit = MAX_HYBRID_CANDIDATES_PER_BRANCH;
 
-        let lexical_results = self
-            .memory_store
-            .search_memories(lexical_query.clone())
-            .await?;
-
-        let semantic_results = match (
+        let semantic_request = match (
             query.semantic_model.as_ref(),
             query.semantic_query_vector.as_ref(),
         ) {
             (Some(model), Some(query_vector)) => {
                 let Some(vector_store) = &self.vector_store else {
                     if query.allow_lexical_fallback {
-                        return fuse_results(lexical_results, Vec::new(), &query, final_limit);
+                        return fuse_results(
+                            self.memory_store.search_memories(lexical_query).await?,
+                            Vec::new(),
+                            &query,
+                            final_limit,
+                        );
                     }
                     bail!("semantic retrieval was requested but no vector store is configured");
                 };
 
-                let semantic_query = MemoryVectorSearchQuery {
-                    scope: lexical_query.scope.clone(),
-                    model: model.clone(),
-                    query_vector: query_vector.clone(),
-                    as_of_ms: lexical_query.as_of_ms,
-                    min_importance: lexical_query.min_importance,
-                    limit: MAX_HYBRID_CANDIDATES_PER_BRANCH,
-                };
-                Some(
-                    vector_store
-                        .search_memory_embeddings(semantic_query)
-                        .await?,
-                )
+                Some((
+                    vector_store.clone(),
+                    MemoryVectorSearchQuery {
+                        scope: lexical_query.scope.clone(),
+                        model: model.clone(),
+                        query_vector: query_vector.clone(),
+                        as_of_ms: lexical_query.as_of_ms,
+                        min_importance: lexical_query.min_importance,
+                        limit: MAX_HYBRID_CANDIDATES_PER_BRANCH,
+                    },
+                ))
             }
             (None, None) => None,
             _ => unreachable!("normalized query validates semantic model/vector pairing"),
+        };
+
+        let (lexical_results, semantic_results) = match semantic_request {
+            Some((vector_store, semantic_query)) => {
+                let (lexical, semantic) = tokio::join!(
+                    self.memory_store.search_memories(lexical_query),
+                    vector_store.search_memory_embeddings(semantic_query)
+                );
+                (lexical?, Some(semantic?))
+            }
+            None => (
+                self.memory_store.search_memories(lexical_query).await?,
+                None,
+            ),
         };
 
         fuse_results(
@@ -197,31 +209,37 @@ fn fuse_results(
 ) -> Result<Vec<MemoryHybridSearchResult>> {
     let mut candidates = BTreeMap::<crate::MemoryId, RankedMemory>::new();
 
-    for (index, result) in lexical_results.into_iter().enumerate() {
+    let mut lexical_rank = 0_u32;
+    for result in lexical_results {
         if !record_matches_filters(&result.memory, &query.lexical) {
             continue;
         }
-        let rank = u32::try_from(index + 1)?;
+        lexical_rank = lexical_rank.checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!("hybrid lexical candidate rank overflow")
+        })?;
         merge_candidate(
             &mut candidates,
             result.memory,
             BranchRank::Lexical {
-                rank,
+                rank: lexical_rank,
                 score: result.score,
             },
         )?;
     }
 
-    for (index, result) in semantic_results.into_iter().enumerate() {
+    let mut semantic_rank = 0_u32;
+    for result in semantic_results {
         if !record_matches_filters(&result.memory, &query.lexical) {
             continue;
         }
-        let rank = u32::try_from(index + 1)?;
+        semantic_rank = semantic_rank.checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!("hybrid semantic candidate rank overflow")
+        })?;
         merge_candidate(
             &mut candidates,
             result.memory,
             BranchRank::Semantic {
-                rank,
+                rank: semantic_rank,
                 similarity: result.similarity,
             },
         )?;
@@ -599,6 +617,43 @@ mod tests {
         let results = engine.search(query).await.unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].memory.id.as_str(), "allowed");
+    }
+
+    #[tokio::test]
+    async fn filtered_semantic_candidates_do_not_consume_rrf_ranks() {
+        let allowed = memory("allowed", 1, 1_000, MemoryKind::Fact, &["allowed"]);
+        let filtered = memory("filtered", 1, 1_000, MemoryKind::Preference, &["blocked"]);
+        let lexical_store = Arc::new(MockMemoryStore::default());
+        let vector_store = Arc::new(MockVectorStore {
+            results: vec![
+                MemoryVectorSearchResult {
+                    memory: filtered,
+                    similarity: 0.99,
+                },
+                MemoryVectorSearchResult {
+                    memory: allowed.clone(),
+                    similarity: 0.95,
+                },
+            ],
+        });
+        let engine = MemoryRetrievalEngine::new(lexical_store, Some(vector_store));
+        let (model, vector) = semantic_query_parts();
+        let mut query = MemoryHybridSearchQuery::new(MemorySearchQuery {
+            scope: MemorySearchScope::Shared,
+            text: None,
+            kinds: vec![MemoryKind::Fact],
+            tags: vec!["allowed".into()],
+            min_importance: None,
+            as_of_ms: 5_000,
+            limit: 10,
+        });
+        query.semantic_model = Some(model);
+        query.semantic_query_vector = Some(vector);
+
+        let results = engine.search(query).await.unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id.as_str(), "allowed");
+        assert_eq!(results[0].semantic_rank, Some(1));
     }
 
     #[tokio::test]
