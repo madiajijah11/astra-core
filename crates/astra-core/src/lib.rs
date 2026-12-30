@@ -12,8 +12,8 @@ pub mod tools;
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunHistoryRequest, AgentRunRequest, AgentRunResult,
     FinishReason, GenerationConfig, MessageRole, ModelEventStream, ModelMessage, ModelProvider,
-    ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, ModelToolCall, ModelToolDefinition,
-    ModelToolExchange, ModelToolResult, TokenUsage,
+    ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, ModelToolCall, ModelToolCallDelta,
+    ModelToolDefinition, ModelToolExchange, ModelToolResult, TokenUsage,
 };
 pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
 pub use conversation::{

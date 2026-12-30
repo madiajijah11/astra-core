@@ -492,6 +492,7 @@ pub enum ToolAuditEventKind {
     Completed,
     Denied,
     Failed,
+    Interrupted,
 }
 
 /// Sanitized event. Input and output payloads, credentials, and raw diagnostics
@@ -516,6 +517,18 @@ pub trait ToolAuditSink: Send + Sync {
     /// Persist a sanitized lifecycle event. Durable sinks must reject a second
     /// Started event for the same ToolCallId rather than invoking a handler twice.
     async fn record(&self, event: ToolAuditEvent) -> Result<()>;
+
+    /// Read an existing execution record by its stable identity.
+    ///
+    /// Streaming orchestration uses this before resuming a pending turn. Sinks
+    /// without durable/queryable execution state fail closed by keeping the
+    /// default implementation.
+    async fn lookup_execution(
+        &self,
+        _call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        bail!("tool audit sink does not support execution lookup");
+    }
 }
 
 /// Durable status of one logical native-tool execution.
@@ -961,6 +974,75 @@ impl ToolAuditSink for InMemoryToolAuditSink {
         self.events.lock().await.push(event);
         Ok(())
     }
+
+    async fn lookup_execution(
+        &self,
+        call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        let events = self.events.lock().await;
+        let mut record: Option<ToolExecutionLedgerRecord> = None;
+        for event in events.iter().filter(|event| event.call_id == call_id) {
+            match event.kind {
+                ToolAuditEventKind::Started => {
+                    record = Some(ToolExecutionLedgerRecord {
+                        call_id: event.call_id.clone(),
+                        tool_id: event.tool_id.clone(),
+                        agent_id: event.agent_id.clone(),
+                        session_id: event.session_id.clone(),
+                        status: ToolExecutionLedgerStatus::Started,
+                        first_seen_at_ms: event.occurred_at_ms,
+                        updated_at_ms: event.occurred_at_ms,
+                        duration_ms: None,
+                        failure_code: None,
+                        execution_started: true,
+                        resolution: None,
+                    });
+                }
+                ToolAuditEventKind::Denied | ToolAuditEventKind::Failed
+                    if record.is_none() =>
+                {
+                    record = Some(ToolExecutionLedgerRecord {
+                        call_id: event.call_id.clone(),
+                        tool_id: event.tool_id.clone(),
+                        agent_id: event.agent_id.clone(),
+                        session_id: event.session_id.clone(),
+                        status: if event.kind == ToolAuditEventKind::Denied {
+                            ToolExecutionLedgerStatus::Denied
+                        } else {
+                            ToolExecutionLedgerStatus::Failed
+                        },
+                        first_seen_at_ms: event.occurred_at_ms,
+                        updated_at_ms: event.occurred_at_ms,
+                        duration_ms: event.duration_ms,
+                        failure_code: event.failure_code,
+                        execution_started: event.execution_started,
+                        resolution: None,
+                    });
+                }
+                ToolAuditEventKind::Completed
+                | ToolAuditEventKind::Failed
+                | ToolAuditEventKind::Interrupted => {
+                    if let Some(record) = record.as_mut() {
+                        record.status = match event.kind {
+                            ToolAuditEventKind::Completed => ToolExecutionLedgerStatus::Completed,
+                            ToolAuditEventKind::Failed => ToolExecutionLedgerStatus::Failed,
+                            ToolAuditEventKind::Interrupted => ToolExecutionLedgerStatus::Unknown,
+                            _ => unreachable!(),
+                        };
+                        record.updated_at_ms = event.occurred_at_ms;
+                        record.duration_ms = event.duration_ms;
+                        record.failure_code = event.failure_code;
+                    }
+                }
+                ToolAuditEventKind::Started
+                | ToolAuditEventKind::Denied => {}
+            }
+        }
+        if let Some(record) = &record {
+            record.validate()?;
+        }
+        Ok(record)
+    }
 }
 
 /// Native, provider-neutral executor. Every invocation is schema-validated,
@@ -1024,6 +1106,28 @@ impl ToolEngine {
             }
         }
         available
+    }
+
+    /// Fail closed when a pending orchestration scope already has any tool
+    /// execution record. Tool results are not checkpointed yet, so replaying
+    /// such a turn could duplicate a previously admitted operation.
+    pub async fn ensure_execution_scope_unused(
+        &self,
+        execution_scope: &str,
+        max_tool_calls: u32,
+    ) -> Result<()> {
+        if execution_scope.trim().is_empty() || max_tool_calls == 0 || max_tool_calls > 32 {
+            bail!("tool execution scope or call limit is invalid");
+        }
+        for ordinal in 1..=max_tool_calls {
+            let call_id = ToolCallId::new(format!("{execution_scope}-tool-{ordinal}"))?;
+            if self.audit.lookup_execution(call_id.clone()).await?.is_some() {
+                bail!(
+                    "tool execution scope '{execution_scope}' already contains call '{call_id}'; automatic replay is blocked"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Create a durable approval request for one side-effecting invocation.
@@ -1411,6 +1515,18 @@ impl ToolEngine {
         )
         .await?;
 
+        let mut in_flight = InFlightExecutionGuard::new(
+            Arc::clone(&self.audit),
+            audit_event(
+                &request.context,
+                &request.tool_id,
+                ToolAuditEventKind::Interrupted,
+                None,
+                None,
+                true,
+            ),
+        );
+
         let handler_result = tokio::time::timeout_at(
             deadline,
             tool.handler.execute(request.context.clone(), request.input),
@@ -1429,18 +1545,13 @@ impl ToolEngine {
                     true,
                 )
                 .await?;
+                in_flight.complete();
                 return Err(error);
             }
             Err(_) => {
                 let error = ToolExecutionError::new(ToolErrorCode::DeadlineExceeded, true);
-                self.record_failure(
-                    &request.context,
-                    &request.tool_id,
-                    error.code(),
-                    Some(elapsed_ms(started)),
-                    true,
-                )
-                .await?;
+                // The handler future was cancelled by the deadline. Its external
+                // effect may be uncertain, so Drop records Unknown rather than Failed.
                 return Err(error);
             }
         };
@@ -1449,14 +1560,8 @@ impl ToolEngine {
             .map_err(|_| ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true))?;
         if output_bytes.len() > tool.definition.max_output_bytes {
             let error = ToolExecutionError::new(ToolErrorCode::OutputTooLarge, true);
-            self.record_failure(
-                &request.context,
-                &request.tool_id,
-                error.code(),
-                Some(elapsed_ms(started)),
-                true,
-            )
-            .await?;
+            // The handler returned, but its result cannot be safely retained.
+            // Preserve an Unknown ledger state instead of allowing a blind replay.
             return Err(error);
         }
 
@@ -1473,6 +1578,7 @@ impl ToolEngine {
             true,
         )
         .await?;
+        in_flight.complete();
 
         Ok(ToolExecutionResult {
             call_id: request.context.call_id,
@@ -1541,6 +1647,46 @@ fn audit_event(
         duration_ms,
         failure_code,
         execution_started,
+    }
+}
+
+/// Marks a durably Started handler as Unknown when its execution future
+/// is dropped before a terminal audit event is persisted.
+struct InFlightExecutionGuard {
+    audit: Arc<dyn ToolAuditSink>,
+    interrupted_event: Option<ToolAuditEvent>,
+}
+
+impl InFlightExecutionGuard {
+    fn new(audit: Arc<dyn ToolAuditSink>, mut event: ToolAuditEvent) -> Self {
+        event.kind = ToolAuditEventKind::Interrupted;
+        Self {
+            audit,
+            interrupted_event: Some(event),
+        }
+    }
+
+    fn complete(&mut self) {
+        self.interrupted_event = None;
+    }
+}
+
+impl Drop for InFlightExecutionGuard {
+    fn drop(&mut self) {
+        let Some(mut event) = self.interrupted_event.take() else {
+            return;
+        };
+        event.occurred_at_ms = current_unix_time_ms();
+        event.duration_ms = None;
+        event.failure_code = None;
+        event.execution_started = true;
+
+        let audit = Arc::clone(&self.audit);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(AUDIT_WRITE_TIMEOUT, audit.record(event)).await;
+            });
+        }
     }
 }
 

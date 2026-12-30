@@ -1712,6 +1712,13 @@ impl SqliteSessionStore {
 
 #[async_trait::async_trait]
 impl ToolAuditSink for SqliteSessionStore {
+    async fn lookup_execution(
+        &self,
+        call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        self.read_tool_execution(&call_id).await
+    }
+
     async fn record(&self, event: ToolAuditEvent) -> Result<()> {
         ToolId::new(event.tool_id.as_str())?;
         ToolCallId::new(event.call_id.as_str())?;
@@ -1761,6 +1768,13 @@ impl ToolAuditSink for SqliteSessionStore {
                     bail!("Denied audit event has invalid lifecycle fields");
                 }
                 self.insert_tool_execution_event(&event, ToolExecutionLedgerStatus::Denied)
+                    .await
+            }
+            ToolAuditEventKind::Interrupted => {
+                if !event.execution_started || event.failure_code.is_some() {
+                    bail!("Interrupted audit event has invalid lifecycle fields");
+                }
+                self.update_started_tool_execution(&event, ToolExecutionLedgerStatus::Unknown)
                     .await
             }
         }
