@@ -3592,6 +3592,14 @@ mod tests {
             &self.definition
         }
 
+        fn approval_summary(&self, input: &serde_json::Value) -> anyhow::Result<String> {
+            let amount = input
+                .get("amount")
+                .and_then(serde_json::Value::as_i64)
+                .ok_or_else(|| anyhow::anyhow!("amount is missing"))?;
+            Ok(format!("Capture test payment for {amount} cents"))
+        }
+
         async fn execute(
             &self,
             _context: astra_core::ToolExecutionContext,
@@ -3663,12 +3671,12 @@ mod tests {
             .request_approval(
                 request(),
                 ToolApprovalId::new("approval-payment-1").unwrap(),
-                "Capture invoice INV-42 for 2500 cents".into(),
                 Duration::from_secs(300),
             )
             .await
             .unwrap();
         assert_eq!(approval.status, ToolApprovalStatus::Pending);
+        assert_eq!(approval.summary, "Capture test payment for 25 cents");
 
         engine
             .decide_approval(

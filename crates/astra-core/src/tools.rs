@@ -214,6 +214,15 @@ pub struct ToolExecutionContext {
 pub trait ToolHandler: Send + Sync {
     fn definition(&self) -> &ToolDefinition;
 
+    /// Produce a redacted, human-readable summary for an approval screen.
+    ///
+    /// Only trusted native handler code supplies this summary; it must not
+    /// serialize secrets or accept a model-authored summary. Side-effecting
+    /// handlers should override this method. The default fails closed.
+    fn approval_summary(&self, _input: &Value) -> Result<String> {
+        bail!("tool does not provide a safe human approval summary")
+    }
+
     async fn execute(&self, context: ToolExecutionContext, input: Value) -> Result<Value>;
 }
 
@@ -1025,7 +1034,6 @@ impl ToolEngine {
         &self,
         request: ToolExecutionRequest,
         approval_id: ToolApprovalId,
-        summary: String,
         ttl: Duration,
     ) -> std::result::Result<ToolApprovalRecord, ToolExecutionError> {
         let requested_at_ms = current_unix_time_ms();
@@ -1062,6 +1070,10 @@ impl ToolEngine {
         }
         validate_registered_input(&tool, &request.input)
             .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, false))?;
+        let summary = tool
+            .handler
+            .approval_summary(&request.input)
+            .map_err(|_| ToolExecutionError::new(ToolErrorCode::ApprovalUnavailable, false))?;
 
         let approvals = self
             .approvals
