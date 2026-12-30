@@ -4584,8 +4584,7 @@ mod tests {
 
         let store_port: Arc<dyn ConversationTurnStore> = store.clone();
         let ledger_port: Arc<dyn ToolExecutionLedger> = store.clone();
-        let coordinator =
-            astra_core::ConversationRecoveryCoordinator::new(store_port, ledger_port);
+        let coordinator = astra_core::ConversationRecoveryCoordinator::new(store_port, ledger_port);
 
         let candidates = coordinator
             .list_recoverable(
