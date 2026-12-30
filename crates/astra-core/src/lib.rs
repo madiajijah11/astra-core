@@ -3,8 +3,8 @@
 pub mod agent;
 pub mod config;
 pub mod conversation;
-pub mod events;
 pub mod embeddings;
+pub mod events;
 pub mod memory;
 pub mod recovery;
 pub mod runtime;
@@ -63,7 +63,7 @@ pub use memory::{
 };
 
 pub use embeddings::{
-    cosine_similarity, EmbeddingEngine, EmbeddingModel, EmbeddingProvider,
-    EmbeddingPurpose, EmbeddingRequest, EmbeddingResponse, EmbeddingVector,
-    MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
+    cosine_similarity, EmbeddingEngine, EmbeddingModel, EmbeddingProvider, EmbeddingPurpose,
+    EmbeddingRequest, EmbeddingResponse, EmbeddingVector, MAX_EMBEDDING_BATCH_SIZE,
+    MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
 };

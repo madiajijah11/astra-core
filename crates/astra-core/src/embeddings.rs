@@ -32,9 +32,7 @@ impl EmbeddingModel {
         validate_embedding_id(&self.model_id, "embedding.model_id")?;
         validate_embedding_id(&self.space_id, "embedding.space_id")?;
         if !(1..=MAX_EMBEDDING_DIMENSIONS).contains(&self.dimensions) {
-            bail!(
-                "embedding.dimensions must be between 1 and {MAX_EMBEDDING_DIMENSIONS}"
-            );
+            bail!("embedding.dimensions must be between 1 and {MAX_EMBEDDING_DIMENSIONS}");
         }
         Ok(())
     }
@@ -62,9 +60,7 @@ impl EmbeddingRequest {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         if self.inputs.is_empty() || self.inputs.len() > MAX_EMBEDDING_BATCH_SIZE {
-            bail!(
-                "embedding.inputs must contain 1 to {MAX_EMBEDDING_BATCH_SIZE} items"
-            );
+            bail!("embedding.inputs must contain 1 to {MAX_EMBEDDING_BATCH_SIZE} items");
         }
         for (index, input) in self.inputs.iter().enumerate() {
             if input.trim().is_empty() {
@@ -75,9 +71,10 @@ impl EmbeddingRequest {
                     "embedding.inputs[{index}] must not exceed {MAX_EMBEDDING_INPUT_BYTES} bytes"
                 );
             }
-            if input.chars().any(|character| {
-                character.is_control() && !matches!(character, '\n' | '\r' | '\t')
-            }) {
+            if input
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
+            {
                 bail!("embedding.inputs[{index}] contains disallowed control characters");
             }
         }
@@ -96,9 +93,7 @@ pub struct EmbeddingVector {
 impl EmbeddingVector {
     pub fn new(values: Vec<f32>) -> Result<Self> {
         if values.is_empty() || values.len() > MAX_EMBEDDING_DIMENSIONS {
-            bail!(
-                "embedding vector dimensions must be between 1 and {MAX_EMBEDDING_DIMENSIONS}"
-            );
+            bail!("embedding vector dimensions must be between 1 and {MAX_EMBEDDING_DIMENSIONS}");
         }
         if values.iter().any(|value| !value.is_finite()) {
             bail!("embedding vector values must all be finite");
@@ -335,9 +330,7 @@ mod tests {
         assert!(EmbeddingVector::new(vec![f32::NAN, 1.0]).is_err());
         assert!(EmbeddingVector::new(vec![f32::INFINITY]).is_err());
         assert!(EmbeddingVector::new(vec![0.0, 0.0]).is_err());
-        assert!(
-            EmbeddingVector::new(vec![1.0; MAX_EMBEDDING_DIMENSIONS + 1]).is_err()
-        );
+        assert!(EmbeddingVector::new(vec![1.0; MAX_EMBEDDING_DIMENSIONS + 1]).is_err());
     }
 
     #[test]
