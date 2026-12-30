@@ -2697,7 +2697,7 @@ impl ToolApprovalStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{FinishReason, TokenUsage, MAX_PAGE_SIZE};
+    use astra_core::{ModelToolCall, ModelToolResult, FinishReason, TokenUsage, MAX_PAGE_SIZE};
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -3229,7 +3229,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -3796,7 +3796,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v4_without_losing_turns() {
+    async fn migrates_v2_database_to_v5_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -3829,12 +3829,154 @@ mod tests {
 
         assert_eq!(version, 4);
         assert!(ledger_table_exists);
+        let batch_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'tool_execution_batches'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let result_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'tool_execution_results'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(batch_table_exists);
+        assert!(result_table_exists);
         let legacy_session = store
             .get_session(SessionId::new("legacy-session").unwrap())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(legacy_session.title.as_deref(), Some("Legacy"));
+    }
+
+    #[tokio::test]
+    async fn durable_tool_result_checkpoint_commits_with_completed_ledger_and_survives_restart() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("tool-result-checkpoint.sqlite");
+        let options = SqliteStoreOptions::new(&path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request(
+                "turn-checkpoint",
+                "session-1",
+                "user-checkpoint",
+                "Look up Astra",
+            ))
+            .await
+            .unwrap();
+
+        let execution_call_id = ToolCallId::new("turn-checkpoint-tool-1").unwrap();
+        let batch = ToolBatchCheckpoint {
+            turn_id: TurnId::new("turn-checkpoint").unwrap(),
+            agent_id: "assistant".into(),
+            session_id: Some(SessionId::new("session-1").unwrap()),
+            round_index: 1,
+            assistant_content: "Searching.".into(),
+            finish_reason: FinishReason::Other,
+            usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 3,
+            }),
+            calls: vec![ToolCheckpointCall {
+                ordinal: 1,
+                execution_call_id: execution_call_id.clone(),
+                tool_id: ToolId::new("knowledge.lookup").unwrap(),
+                model_call: ModelToolCall {
+                    id: "provider-call-1".into(),
+                    name: "astra_tool_0".into(),
+                    arguments: serde_json::json!({"query": "Astra"}),
+                },
+            }],
+            created_at_ms: 1_200,
+        };
+        ToolAuditSink::save_tool_batch_checkpoint(&store, batch.clone())
+            .await
+            .unwrap();
+        // Batch checkpoint creation is idempotent for identical content.
+        ToolAuditSink::save_tool_batch_checkpoint(&store, batch)
+            .await
+            .unwrap();
+
+        let started = ToolAuditEvent {
+            call_id: execution_call_id.clone(),
+            tool_id: ToolId::new("knowledge.lookup").unwrap(),
+            agent_id: "assistant".into(),
+            session_id: Some(SessionId::new("session-1").unwrap()),
+            kind: ToolAuditEventKind::Started,
+            occurred_at_ms: 1_300,
+            duration_ms: None,
+            failure_code: None,
+            execution_started: true,
+        };
+        ToolAuditSink::record(&store, started).await.unwrap();
+
+        let result = ToolResultCheckpoint {
+            turn_id: TurnId::new("turn-checkpoint").unwrap(),
+            round_index: 1,
+            ordinal: 1,
+            execution_call_id: execution_call_id.clone(),
+            result: ModelToolResult {
+                tool_call_id: "provider-call-1".into(),
+                name: "astra_tool_0".into(),
+                content: r#"{"matches":["Astra Core"]}"#.into(),
+            },
+            checkpointed_at_ms: 1_450,
+        };
+        let completed = ToolAuditEvent {
+            call_id: execution_call_id.clone(),
+            tool_id: ToolId::new("knowledge.lookup").unwrap(),
+            agent_id: "assistant".into(),
+            session_id: Some(SessionId::new("session-1").unwrap()),
+            kind: ToolAuditEventKind::Completed,
+            occurred_at_ms: 1_450,
+            duration_ms: Some(150),
+            failure_code: None,
+            execution_started: true,
+        };
+        ToolAuditSink::record_completed_with_checkpoint(&store, completed.clone(), result.clone())
+            .await
+            .unwrap();
+        // The exact terminal write is idempotent and does not duplicate the result row.
+        ToolAuditSink::record_completed_with_checkpoint(&store, completed, result)
+            .await
+            .unwrap();
+
+        let ledger = ToolAuditSink::lookup_execution(&store, execution_call_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.status, ToolExecutionLedgerStatus::Completed);
+        store.close().await;
+
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let checkpoints = ToolAuditSink::list_tool_batch_checkpoints(
+            &reopened,
+            TurnId::new("turn-checkpoint").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(checkpoints[0].batch.calls.len(), 1);
+        assert_eq!(checkpoints[0].results.len(), 1);
+        assert_eq!(
+            checkpoints[0].results[0].result.content,
+            r#"{"matches":["Astra Core"]}"#
+        );
+        let ledger = ToolAuditSink::lookup_execution(&reopened, execution_call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.status, ToolExecutionLedgerStatus::Completed);
+        reopened.close().await;
     }
 
     #[tokio::test]
