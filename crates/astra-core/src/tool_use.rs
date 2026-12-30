@@ -308,8 +308,6 @@ impl AgentToolUseService {
             });
             tool_rounds = tool_rounds.saturating_add(1);
             tool_calls_requested = tool_calls_requested.saturating_add(requested_this_round);
-        }
-
         };
         execution.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         execution.usage = has_usage.then_some(total_usage);
