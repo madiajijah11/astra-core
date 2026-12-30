@@ -839,17 +839,12 @@ const MEMORY_COLUMNS: &str = "
     status, created_at_ms, updated_at_ms, expires_at_ms, version
 ";
 
-async fn memory_tags_for_id(
-    pool: &SqlitePool,
-    memory_id: &str,
-) -> Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag",
-    )
-    .bind(memory_id)
-    .fetch_all(pool)
-    .await
-    .context("failed to read memory tags")?;
+async fn memory_tags_for_id(pool: &SqlitePool, memory_id: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query("SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag")
+        .bind(memory_id)
+        .fetch_all(pool)
+        .await
+        .context("failed to read memory tags")?;
     rows.into_iter()
         .map(|row| row.try_get("tag").map_err(Into::into))
         .collect()
@@ -859,13 +854,11 @@ async fn memory_tags_for_id_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     memory_id: &str,
 ) -> Result<Vec<String>> {
-    let rows = sqlx::query(
-        "SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag",
-    )
-    .bind(memory_id)
-    .fetch_all(&mut **transaction)
-    .await
-    .context("failed to read memory tags in transaction")?;
+    let rows = sqlx::query("SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag")
+        .bind(memory_id)
+        .fetch_all(&mut **transaction)
+        .await
+        .context("failed to read memory tags in transaction")?;
     rows.into_iter()
         .map(|row| row.try_get("tag").map_err(Into::into))
         .collect()
@@ -3805,7 +3798,9 @@ impl MemoryStore for SqliteSessionStore {
     }
 
     async fn get_memory(&self, id: MemoryId) -> Result<Option<MemoryRecord>> {
-        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
             .bind(id.as_str())
             .fetch_optional(&self.pool)
             .await
@@ -3885,11 +3880,13 @@ impl MemoryStore for SqliteSessionStore {
             .context("failed to replace memory tags")?;
         insert_memory_tags(&mut transaction, request.id.as_str(), &request.tags).await?;
 
-        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
-            .bind(request.id.as_str())
-            .fetch_one(&mut *transaction)
-            .await
-            .context("updated memory record disappeared")?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
+        .bind(request.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("updated memory record disappeared")?;
         let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
         let record = memory_from_row(row, tags)?;
         transaction
@@ -3908,12 +3905,14 @@ impl MemoryStore for SqliteSessionStore {
         }
 
         let mut transaction = self.pool.begin().await?;
-        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
-            .bind(request.id.as_str())
-            .fetch_optional(&mut *transaction)
-            .await
-            .context("failed to read memory before archive")?
-            .with_context(|| format!("memory '{}' does not exist", request.id))?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
+        .bind(request.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to read memory before archive")?
+        .with_context(|| format!("memory '{}' does not exist", request.id))?;
         let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
         let existing = memory_from_row(row, tags)?;
         if existing.status == MemoryStatus::Archived {
@@ -3943,13 +3942,18 @@ impl MemoryStore for SqliteSessionStore {
         .await
         .context("failed to archive memory record")?;
         if updated.rows_affected() != 1 {
-            bail!("memory '{}' changed while it was being archived", request.id);
+            bail!(
+                "memory '{}' changed while it was being archived",
+                request.id
+            );
         }
 
-        let row = sqlx::query(&format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"))
-            .bind(request.id.as_str())
-            .fetch_one(&mut *transaction)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
+        .bind(request.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
         let tags = memory_tags_for_id_tx(&mut transaction, request.id.as_str()).await?;
         let archived = memory_from_row(row, tags)?;
         transaction
@@ -3985,8 +3989,10 @@ impl MemoryStore for SqliteSessionStore {
                 include_shared: true,
             } => {
                 builder
-                    .push(" AND (namespace_kind = 'shared' OR
-                        (namespace_kind = 'agent' AND agent_id = ")
+                    .push(
+                        " AND (namespace_kind = 'shared' OR
+                        (namespace_kind = 'agent' AND agent_id = ",
+                    )
                     .push_bind(agent_id)
                     .push("))");
             }
@@ -4030,10 +4036,12 @@ impl MemoryStore for SqliteSessionStore {
                     .push_bind(&term)
                     .push(") > 0 OR instr(lower(content), ")
                     .push_bind(&term)
-                    .push(") > 0 OR EXISTS (
+                    .push(
+                        ") > 0 OR EXISTS (
                         SELECT 1 FROM memory_tags AS query_tag
                         WHERE query_tag.memory_id = memories.memory_id
-                          AND instr(query_tag.tag, ")
+                          AND instr(query_tag.tag, ",
+                    )
                     .push_bind(&term)
                     .push(") > 0))");
             }
