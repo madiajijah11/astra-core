@@ -628,7 +628,11 @@ fn parse_stream_frame(frame: &str) -> Result<Option<ParsedStreamFrame>> {
                             .tool_calls
                             .into_iter()
                             .map(|call| {
-                                if call.call_type.as_deref().is_some_and(|kind| kind != "function") {
+                                if call
+                                    .call_type
+                                    .as_deref()
+                                    .is_some_and(|kind| kind != "function")
+                                {
                                     bail!("provider returned an unsupported streaming tool-call type");
                                 }
                                 if call.index >= 32 {
