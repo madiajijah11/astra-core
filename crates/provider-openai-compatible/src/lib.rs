@@ -213,7 +213,12 @@ impl ModelProvider for OpenAiCompatibleProvider {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        if message.content.as_deref().unwrap_or_default().trim().is_empty()
+        if message
+            .content
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
             && tool_calls.is_empty()
         {
             bail!("provider response did not contain text or tool calls");

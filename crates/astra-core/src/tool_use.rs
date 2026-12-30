@@ -6,9 +6,9 @@
 //! excluded until a durable execution ledger can make crash recovery safe.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage,
-    ModelToolDefinition, ModelToolExchange, ModelToolResult, SessionId, TokenUsage,
-    ToolCallId, ToolEngine, ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage, ModelToolDefinition,
+    ModelToolExchange, ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolEngine,
+    ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -53,9 +53,7 @@ impl AgentToolUseConfig {
             bail!("max_tool_calls must be between 1 and {MAX_TOOL_CALLS}");
         }
         if !(1..=MAX_TOOL_CALLS_PER_ROUND).contains(&self.max_tool_calls_per_round) {
-            bail!(
-                "max_tool_calls_per_round must be between 1 and {MAX_TOOL_CALLS_PER_ROUND}"
-            );
+            bail!("max_tool_calls_per_round must be between 1 and {MAX_TOOL_CALLS_PER_ROUND}");
         }
         if self.max_tool_calls_per_round > self.max_tool_calls {
             bail!("max_tool_calls_per_round cannot exceed max_tool_calls");
@@ -122,10 +120,7 @@ impl AgentToolUseService {
         })
     }
 
-    pub async fn run(
-        &self,
-        request: AgentToolUseRequest,
-    ) -> Result<AgentToolUseResponse> {
+    pub async fn run(&self, request: AgentToolUseRequest) -> Result<AgentToolUseResponse> {
         let history_request = request.to_history_request();
         history_request.validate()?;
         let timeout_seconds = self
@@ -158,10 +153,7 @@ impl AgentToolUseService {
         // authorization again for each actual invocation.
         let definitions = self
             .tools
-            .available_read_only_definitions(
-                &request.agent_id,
-                request.session_id.clone(),
-            )
+            .available_read_only_definitions(&request.agent_id, request.session_id.clone())
             .await
             .into_iter()
             .take(MAX_EXPOSED_TOOLS)
@@ -205,8 +197,9 @@ impl AgentToolUseService {
                 has_usage = true;
                 total_usage.input_tokens =
                     total_usage.input_tokens.saturating_add(usage.input_tokens);
-                total_usage.output_tokens =
-                    total_usage.output_tokens.saturating_add(usage.output_tokens);
+                total_usage.output_tokens = total_usage
+                    .output_tokens
+                    .saturating_add(usage.output_tokens);
             }
 
             if step.tool_calls.is_empty() {
@@ -318,10 +311,10 @@ impl AgentToolUseService {
             tool_calls_requested = tool_calls_requested.saturating_add(requested_this_round);
         }
 
-        let mut execution = final_execution
-            .ok_or_else(|| anyhow!("tool orchestration ended without a final assistant response"))?;
-        execution.duration_ms =
-            started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut execution = final_execution.ok_or_else(|| {
+            anyhow!("tool orchestration ended without a final assistant response")
+        })?;
+        execution.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         execution.usage = has_usage.then_some(total_usage);
 
         Ok(AgentToolUseResponse {
@@ -337,10 +330,10 @@ impl AgentToolUseService {
 mod tests {
     use super::*;
     use crate::{
-        AgentProfile, FinishReason, GenerationConfig, ModelProvider, ModelRequest,
-        ModelResponse, ModelRoute, ToolAllowlistPolicy, ToolAuditSink, ToolDefinition,
-        ToolExecutionClass, ToolHandler, ToolId, ToolPolicy, ToolRegistry,
-        InMemoryToolAuditSink, ToolEngine,
+        AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelProvider,
+        ModelRequest, ModelResponse, ModelRoute, ToolAllowlistPolicy, ToolAuditSink,
+        ToolDefinition, ToolEngine, ToolExecutionClass, ToolHandler, ToolId, ToolPolicy,
+        ToolRegistry,
     };
     use anyhow::{bail, Result};
     use async_trait::async_trait;
@@ -380,11 +373,7 @@ mod tests {
             &self.definition
         }
 
-        async fn execute(
-            &self,
-            _context: ToolExecutionContext,
-            input: Value,
-        ) -> Result<Value> {
+        async fn execute(&self, _context: ToolExecutionContext, input: Value) -> Result<Value> {
             self.calls.lock().await.push(input);
             Ok(json!({"matches": ["Astra Core"]}))
         }
@@ -489,7 +478,10 @@ mod tests {
             .register_provider(provider.clone())
             .await
             .expect("register mock provider");
-        engine.register_agent(profile()).await.expect("register agent");
+        engine
+            .register_agent(profile())
+            .await
+            .expect("register agent");
 
         let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let registry = ToolRegistry::new();
@@ -549,10 +541,8 @@ mod tests {
         assert_eq!(requests[0].tools[0].name, "astra_tool_0");
         assert_eq!(requests[1].tool_exchanges.len(), 1);
         assert_eq!(requests[1].tool_exchanges[0].results.len(), 1);
-        let tool_output: Value = serde_json::from_str(
-            &requests[1].tool_exchanges[0].results[0].content,
-        )
-        .unwrap();
+        let tool_output: Value =
+            serde_json::from_str(&requests[1].tool_exchanges[0].results[0].content).unwrap();
         assert_eq!(tool_output["matches"][0], "Astra Core");
     }
 
@@ -581,7 +571,10 @@ mod tests {
         .await;
 
         let result = service.run(request()).await.expect("plain model response");
-        assert_eq!(result.execution.output, "I cannot perform that action here.");
+        assert_eq!(
+            result.execution.output,
+            "I cannot perform that action here."
+        );
         assert_eq!(provider.requests.lock().await[0].tools.len(), 0);
         assert!(calls.lock().await.is_empty());
     }
@@ -602,12 +595,9 @@ mod tests {
             max_tool_calls: 4,
             max_tool_calls_per_round: 4,
         };
-        let service = AgentToolUseService::with_config(
-            service.engine.clone(),
-            service.tools.clone(),
-            config,
-        )
-        .expect("valid config");
+        let service =
+            AgentToolUseService::with_config(service.engine.clone(), service.tools.clone(), config)
+                .expect("valid config");
         assert!(service.run(request()).await.is_err());
         assert!(calls.lock().await.is_empty());
     }

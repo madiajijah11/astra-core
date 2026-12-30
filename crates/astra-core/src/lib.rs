@@ -6,8 +6,8 @@ pub mod conversation;
 pub mod events;
 pub mod runtime;
 pub mod sessions;
-pub mod tools;
 pub mod tool_use;
+pub mod tools;
 
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunHistoryRequest, AgentRunRequest, AgentRunResult,
@@ -27,10 +27,10 @@ pub use tool_use::{
 };
 pub use tools::{
     DefaultDenyToolPolicy, InMemoryToolAuditSink, ToolAllowlistPolicy, ToolAuditEvent,
-    ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolDefinition, ToolEngine, ToolErrorCode,
-    ToolDiscoveryRequest, ToolExecutionClass, ToolExecutionContext, ToolExecutionError,
-    ToolExecutionRequest, ToolExecutionResult, ToolHandler, ToolId, ToolPolicy,
-    ToolPolicyDecision, ToolPolicyRequest, ToolRegistry,
+    ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolDefinition, ToolDiscoveryRequest,
+    ToolEngine, ToolErrorCode, ToolExecutionClass, ToolExecutionContext, ToolExecutionError,
+    ToolExecutionRequest, ToolExecutionResult, ToolHandler, ToolId, ToolPolicy, ToolPolicyDecision,
+    ToolPolicyRequest, ToolRegistry,
 };
 
 pub use sessions::{
