@@ -1175,14 +1175,13 @@ impl ToolEngine {
 
     pub async fn list_pending_approvals(
         &self,
-        now_ms: u64,
         limit: u32,
     ) -> Result<Vec<ToolApprovalRecord>> {
         let store = self
             .approvals
             .as_ref()
             .ok_or_else(|| anyhow!("tool approval store is unavailable"))?;
-        store.list_pending_approvals(now_ms, limit).await
+        store.list_pending_approvals(current_unix_time_ms(), limit).await
     }
 
     pub async fn execute(
@@ -2093,6 +2092,37 @@ mod tests {
         Arc::new(MockTool {
             definition: definition(id),
         })
+    }
+
+    #[test]
+    fn approval_input_hash_is_canonical_and_binds_exact_arguments() {
+        let first = json!({
+            "amount": 25,
+            "metadata": {
+                "invoice": "INV-42",
+                "currency": "USD"
+            }
+        });
+        let reordered = json!({
+            "metadata": {
+                "currency": "USD",
+                "invoice": "INV-42"
+            },
+            "amount": 25
+        });
+        let changed = json!({
+            "metadata": {
+                "invoice": "INV-42",
+                "currency": "USD"
+            },
+            "amount": 26
+        });
+
+        let first_hash = tool_input_sha256(&first).unwrap();
+        assert_eq!(first_hash, tool_input_sha256(&reordered).unwrap());
+        assert_ne!(first_hash, tool_input_sha256(&changed).unwrap());
+        assert_eq!(first_hash.len(), 64);
+        assert!(tool_input_sha256(&json!([25])).is_err());
     }
 
     #[test]
