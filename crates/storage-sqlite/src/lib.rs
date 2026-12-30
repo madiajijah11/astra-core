@@ -958,8 +958,8 @@ fn decode_embedding_vector(
     dimensions: i64,
     model: &EmbeddingModel,
 ) -> Result<EmbeddingVector> {
-    let dimensions = usize::try_from(dimensions)
-        .context("SQLite embedding dimension is out of range")?;
+    let dimensions =
+        usize::try_from(dimensions).context("SQLite embedding dimension is out of range")?;
     if dimensions == 0 || dimensions > MAX_EMBEDDING_DIMENSIONS || dimensions != model.dimensions {
         bail!("SQLite embedding dimensions do not match the requested model");
     }
@@ -4243,22 +4243,17 @@ impl MemoryStore for SqliteSessionStore {
 
 #[async_trait::async_trait]
 impl MemoryVectorStore for SqliteSessionStore {
-    async fn upsert_memory_embedding(
-        &self,
-        embedding: MemoryEmbedding,
-    ) -> Result<MemoryEmbedding> {
+    async fn upsert_memory_embedding(&self, embedding: MemoryEmbedding) -> Result<MemoryEmbedding> {
         embedding.validate()?;
         let vector_blob = encode_embedding_vector(&embedding.vector);
         let mut transaction = self.pool.begin().await?;
 
-        let memory = sqlx::query(
-            "SELECT content, status FROM memories WHERE memory_id = ?1",
-        )
-        .bind(embedding.memory_id.as_str())
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("failed to verify memory before embedding upsert")?
-        .with_context(|| format!("memory '{}' does not exist", embedding.memory_id))?;
+        let memory = sqlx::query("SELECT content, status FROM memories WHERE memory_id = ?1")
+            .bind(embedding.memory_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to verify memory before embedding upsert")?
+            .with_context(|| format!("memory '{}' does not exist", embedding.memory_id))?;
         let content: String = memory.try_get("content")?;
         let status: String = memory.try_get("status")?;
         if status != "active" {
@@ -4424,8 +4419,7 @@ impl MemoryVectorStore for SqliteSessionStore {
             .iter()
             .map(|row| row.try_get::<String, _>("memory_id"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let mut tags_by_memory =
-            memory_tags_for_ids_tx(&mut transaction, &memory_ids).await?;
+        let mut tags_by_memory = memory_tags_for_ids_tx(&mut transaction, &memory_ids).await?;
 
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
@@ -4442,11 +4436,7 @@ impl MemoryVectorStore for SqliteSessionStore {
                 continue;
             }
 
-            let vector = decode_embedding_vector(
-                &vector_blob,
-                dimensions,
-                &query.model,
-            )?;
+            let vector = decode_embedding_vector(&vector_blob, dimensions, &query.model)?;
             let similarity = cosine_similarity(&query.model, &query.query_vector, &vector)?;
             let result = MemoryVectorSearchResult { memory, similarity };
             result.validate()?;

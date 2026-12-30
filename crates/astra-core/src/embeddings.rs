@@ -303,7 +303,10 @@ impl MemoryEmbedding {
     pub fn validate(&self) -> Result<()> {
         self.model.validate()?;
         self.vector.validate_for(&self.model)?;
-        validate_sha256(&self.source_content_sha256, "memory_embedding.source_content_sha256")?;
+        validate_sha256(
+            &self.source_content_sha256,
+            "memory_embedding.source_content_sha256",
+        )?;
         if self.indexed_at_ms < 0 {
             bail!("memory_embedding.indexed_at_ms must not be negative");
         }
@@ -331,9 +334,7 @@ impl MemoryVectorSearchQuery {
             bail!("memory_vector_search.as_of_ms must not be negative");
         }
         if !(1..=MAX_MEMORY_SEARCH_RESULTS).contains(&self.limit) {
-            bail!(
-                "memory_vector_search.limit must be between 1 and {MAX_MEMORY_SEARCH_RESULTS}"
-            );
+            bail!("memory_vector_search.limit must be between 1 and {MAX_MEMORY_SEARCH_RESULTS}");
         }
         if self
             .min_importance
@@ -369,10 +370,7 @@ impl MemoryVectorSearchResult {
 /// matches the current memory content.
 #[async_trait]
 pub trait MemoryVectorStore: Send + Sync {
-    async fn upsert_memory_embedding(
-        &self,
-        embedding: MemoryEmbedding,
-    ) -> Result<MemoryEmbedding>;
+    async fn upsert_memory_embedding(&self, embedding: MemoryEmbedding) -> Result<MemoryEmbedding>;
 
     async fn get_memory_embedding(
         &self,
