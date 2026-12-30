@@ -4535,6 +4535,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_recovery_fences_expired_worker_and_marks_started_execution_unknown() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(open_store(&directory).await);
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        store
+            .begin_turn(begin_turn_request(
+                "turn-recovery",
+                "session-1",
+                "user-recovery",
+                "Recover me",
+            ))
+            .await
+            .unwrap();
+
+        let turn_id = TurnId::new("turn-recovery").unwrap();
+        let old_lease = store
+            .claim_turn_lease(turn_id.clone(), "worker-old".into(), 2_000, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(old_lease.fencing_token, 1);
+
+        ToolAuditSink::record(
+            store.as_ref(),
+            tool_audit_event(
+                "turn-recovery-tool-1",
+                ToolAuditEventKind::Started,
+                2_100,
+                None,
+                None,
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+
+        let store_port: Arc<dyn ConversationTurnStore> = store.clone();
+        let ledger_port: Arc<dyn ToolExecutionLedger> = store.clone();
+        let coordinator =
+            astra_core::ConversationRecoveryCoordinator::new(store_port, ledger_port);
+
+        let candidates = coordinator
+            .list_recoverable(
+                PendingTurnQuery {
+                    after_created_at_ms: None,
+                    after_turn_id: None,
+                    limit: 20,
+                },
+                3_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].turn.id, turn_id);
+        assert_eq!(
+            candidates[0].previous_lease.as_ref().unwrap().fencing_token,
+            1
+        );
+        assert_eq!(candidates[0].execution_records.len(), 1);
+        assert_eq!(
+            candidates[0].execution_records[0].status,
+            ToolExecutionLedgerStatus::Started
+        );
+
+        let report = coordinator
+            .prepare_turn(turn_id.clone(), "recovery-worker".into(), 3_000, 30_000)
+            .await
+            .unwrap();
+        assert_eq!(report.fencing_token, 2);
+        assert!(report.operator_attention_required);
+        assert_eq!(
+            report.interrupted_call_ids,
+            vec![ToolCallId::new("turn-recovery-tool-1").unwrap()]
+        );
+        assert_eq!(report.execution_records.len(), 1);
+        assert_eq!(
+            report.execution_records[0].status,
+            ToolExecutionLedgerStatus::Unknown
+        );
+        assert!(report.has_unknown_execution());
+
+        let current_lease = store
+            .get_turn_lease(turn_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current_lease.fencing_token, 2);
+        assert_eq!(current_lease.owner_id, "recovery-worker");
+        assert_eq!(current_lease.expires_at_ms, 3_000);
+
+        // A completion from the stale owner is rejected by the new fence.
+        assert!(store
+            .complete_turn_with_lease(
+                CompleteTurnRequest {
+                    turn_id: turn_id.clone(),
+                    assistant_message: assistant_message(
+                        "assistant-recovery",
+                        "session-1",
+                        "Recovered",
+                    ),
+                    completed_at_ms: 3_001,
+                },
+                old_lease,
+            )
+            .await
+            .is_err());
+
+        let ledger = store
+            .get_execution(ToolCallId::new("turn-recovery-tool-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.status, ToolExecutionLedgerStatus::Unknown);
+        assert_eq!(
+            store.get_turn(turn_id).await.unwrap().unwrap().status,
+            TurnStatus::Pending
+        );
+    }
+
+    #[tokio::test]
     async fn durable_tool_result_checkpoint_commits_with_completed_ledger_and_survives_restart() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("tool-result-checkpoint.sqlite");
