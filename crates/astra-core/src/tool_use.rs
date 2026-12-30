@@ -1362,6 +1362,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resumed_stream_reuses_saved_result_and_executes_only_missing_batch_calls() {
+        let (service, provider, calls) = setup_streaming(
+            vec![
+                vec![
+                    streamed_call_start(0, "provider-call-resume-1", "astra_tool_0", "{\"query\":"),
+                    streamed_call_arguments(0, "\"Astra\"}"),
+                    streamed_call_start(1, "provider-call-resume-2", "astra_tool_0", "{\"query\":"),
+                    streamed_call_arguments(1, "\"Rust\"}"),
+                    stream_completed(FinishReason::Other),
+                ],
+                vec![
+                    ModelStreamEvent::TextDelta("Both lookups recovered.".into()),
+                    stream_completed(FinishReason::Stop),
+                ],
+            ],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut interrupted = service.run_stream(request()).await.unwrap();
+        assert!(matches!(
+            interrupted.next().await.unwrap().unwrap(),
+            AgentToolUseStreamEvent::ToolExecutionStarted { .. }
+        ));
+        assert!(matches!(
+            interrupted.next().await.unwrap().unwrap(),
+            AgentToolUseStreamEvent::ToolExecutionCompleted { .. }
+        ));
+        drop(interrupted);
+
+        // The first tool has a durable result. The second has a persisted batch
+        // entry but no ledger row and is therefore the only eligible dispatch.
+        assert_eq!(calls.lock().await.len(), 1);
+
+        let mut resumed = service.run_stream(request()).await.unwrap();
+        let mut started = 0;
+        let mut completed_tools = 0;
+        let mut final_response = None;
+        while let Some(event) = resumed.next().await {
+            match event.unwrap() {
+                AgentToolUseStreamEvent::ToolExecutionStarted { .. } => started += 1,
+                AgentToolUseStreamEvent::ToolExecutionCompleted { .. } => completed_tools += 1,
+                AgentToolUseStreamEvent::Completed(response) => final_response = Some(response),
+                AgentToolUseStreamEvent::TextDelta(_) => {}
+                AgentToolUseStreamEvent::ToolExecutionFailed { code, .. } => {
+                    panic!("unexpected resumed tool failure: {code:?}");
+                }
+            }
+        }
+
+        let response = final_response.expect("resumed model step should complete");
+        assert_eq!(response.execution.output, "Both lookups recovered.");
+        assert_eq!(response.tool_rounds, 1);
+        assert_eq!(response.tool_calls_requested, 2);
+        assert_eq!(response.tool_calls_executed, 2);
+        assert_eq!(started, 1);
+        assert_eq!(completed_tools, 1);
+        assert_eq!(calls.lock().await.len(), 2);
+        assert_eq!(
+            calls.lock().await.as_slice(),
+            &[
+                json!({"query": "Astra"}),
+                json!({"query": "Rust"})
+            ]
+        );
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].tool_exchanges.len(), 1);
+        assert_eq!(requests[1].tool_exchanges[0].tool_calls.len(), 2);
+        assert_eq!(requests[1].tool_exchanges[0].results.len(), 2);
+        assert_eq!(
+            requests[1].tool_exchanges[0].tool_calls[0].arguments,
+            json!({"query": "Astra"})
+        );
+        assert_eq!(
+            requests[1].tool_exchanges[0].tool_calls[1].arguments,
+            json!({"query": "Rust"})
+        );
+    }
+
+    #[tokio::test]
     async fn streamed_tool_call_without_terminal_completion_is_never_dispatched() {
         let (service, _provider, calls) = setup_streaming(
             vec![vec![
