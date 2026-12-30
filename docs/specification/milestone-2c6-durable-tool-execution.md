@@ -124,3 +124,19 @@ Run locally on Windows:
 
 CI also runs the equivalent format, workspace test, and Clippy checks on
 Ubuntu latest and Windows Server 2022.
+
+## Validation record
+
+Validated on Ubuntu latest and Windows Server 2022 using Rust 1.100.1:
+
+- Formatting: passed on both platforms.
+- Workspace tests: **110 passed, 0 failed** on each platform:
+  - API: 1
+  - astra-core: 76
+  - provider adapter: 8
+  - SQLite adapter: 25
+- Clippy with warnings denied: passed on both platforms.
+- The durable replay-protection integration test verifies that a second ToolEngine
+  invocation using an already-consumed call ID is rejected before the handler
+  can run a second time.
+- GitHub Actions run #112: [Linux + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52654152424).
