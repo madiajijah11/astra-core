@@ -1482,6 +1482,11 @@ fn tool_error_code_to_db(code: ToolErrorCode) -> &'static str {
         ToolErrorCode::ConcurrencyUnavailable => "concurrency_unavailable",
         ToolErrorCode::ExecutionFailed => "execution_failed",
         ToolErrorCode::OutputTooLarge => "output_too_large",
+        ToolErrorCode::ApprovalExpired => "approval_expired",
+        ToolErrorCode::ApprovalRejected => "approval_rejected",
+        ToolErrorCode::ApprovalMismatch => "approval_mismatch",
+        ToolErrorCode::ApprovalAlreadyConsumed => "approval_already_consumed",
+        ToolErrorCode::ApprovalUnavailable => "approval_unavailable",
     }
 }
 
@@ -1497,6 +1502,11 @@ fn tool_error_code_from_db(value: &str) -> Result<ToolErrorCode> {
         "concurrency_unavailable" => Ok(ToolErrorCode::ConcurrencyUnavailable),
         "execution_failed" => Ok(ToolErrorCode::ExecutionFailed),
         "output_too_large" => Ok(ToolErrorCode::OutputTooLarge),
+        "approval_expired" => Ok(ToolErrorCode::ApprovalExpired),
+        "approval_rejected" => Ok(ToolErrorCode::ApprovalRejected),
+        "approval_mismatch" => Ok(ToolErrorCode::ApprovalMismatch),
+        "approval_already_consumed" => Ok(ToolErrorCode::ApprovalAlreadyConsumed),
+        "approval_unavailable" => Ok(ToolErrorCode::ApprovalUnavailable),
         other => bail!("SQLite returned unknown tool execution failure code '{other}'"),
     }
 }
@@ -1855,6 +1865,395 @@ impl ToolExecutionLedger for SqliteSessionStore {
         {
             bail!("only Unknown tool executions can be reconciled");
         }
+        Ok(record)
+    }
+}
+
+
+fn approval_status_to_db(status: ToolApprovalStatus) -> &'static str {
+    match status {
+        ToolApprovalStatus::Pending => "pending",
+        ToolApprovalStatus::Approved => "approved",
+        ToolApprovalStatus::Rejected => "rejected",
+        ToolApprovalStatus::Expired => "expired",
+        ToolApprovalStatus::Consumed => "consumed",
+    }
+}
+
+fn approval_status_from_db(value: &str) -> Result<ToolApprovalStatus> {
+    match value {
+        "pending" => Ok(ToolApprovalStatus::Pending),
+        "approved" => Ok(ToolApprovalStatus::Approved),
+        "rejected" => Ok(ToolApprovalStatus::Rejected),
+        "expired" => Ok(ToolApprovalStatus::Expired),
+        "consumed" => Ok(ToolApprovalStatus::Consumed),
+        other => bail!("SQLite returned unknown tool approval status '{other}'"),
+    }
+}
+
+fn approval_decision_to_db(decision: ToolApprovalDecision) -> &'static str {
+    match decision {
+        ToolApprovalDecision::Approve => "approve",
+        ToolApprovalDecision::Reject => "reject",
+    }
+}
+
+fn approval_decision_from_db(value: &str) -> Result<ToolApprovalDecision> {
+    match value {
+        "approve" => Ok(ToolApprovalDecision::Approve),
+        "reject" => Ok(ToolApprovalDecision::Reject),
+        other => bail!("SQLite returned unknown tool approval decision '{other}'"),
+    }
+}
+
+fn tool_approval_record_from_row(row: SqliteRow) -> Result<ToolApprovalRecord> {
+    let record = ToolApprovalRecord {
+        id: ToolApprovalId::new(row.try_get::<String, _>("approval_id")?)?,
+        call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
+        tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
+        agent_id: row.try_get("agent_id")?,
+        session_id: row
+            .try_get::<Option<String>, _>("session_id")?
+            .map(SessionId::new)
+            .transpose()?,
+        input_sha256: row.try_get("input_sha256")?,
+        status: approval_status_from_db(&row.try_get::<String, _>("status")?)?,
+        requested_at_ms: u64::try_from(row.try_get::<i64, _>("requested_at_ms")?)
+            .context("SQLite tool approval requested_at_ms is negative")?,
+        expires_at_ms: u64::try_from(row.try_get::<i64, _>("expires_at_ms")?)
+            .context("SQLite tool approval expires_at_ms is negative")?,
+        updated_at_ms: u64::try_from(row.try_get::<i64, _>("updated_at_ms")?)
+            .context("SQLite tool approval updated_at_ms is negative")?,
+        decision: row
+            .try_get::<Option<String>, _>("decision")?
+            .map(|value| approval_decision_from_db(&value))
+            .transpose()?,
+        approver_id: row.try_get("approver_id")?,
+        decided_at_ms: row
+            .try_get::<Option<i64>, _>("decided_at_ms")?
+            .map(|value| {
+                u64::try_from(value).context("SQLite tool approval decided_at_ms is negative")
+            })
+            .transpose()?,
+        consumed_at_ms: row
+            .try_get::<Option<i64>, _>("consumed_at_ms")?
+            .map(|value| {
+                u64::try_from(value).context("SQLite tool approval consumed_at_ms is negative")
+            })
+            .transpose()?,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+const TOOL_APPROVAL_COLUMNS: &str = "
+    approval_id, call_id, tool_id, agent_id, session_id, input_sha256, status,
+    requested_at_ms, expires_at_ms, updated_at_ms, decision, approver_id,
+    decided_at_ms, consumed_at_ms
+";
+
+async fn reserve_tool_approval_writer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    approval_id: &str,
+) -> Result<()> {
+    sqlx::query("UPDATE tool_approvals SET version = version WHERE approval_id = ?1")
+        .bind(approval_id)
+        .execute(&mut **transaction)
+        .await
+        .context("failed to reserve SQLite tool approval writer")?;
+    Ok(())
+}
+
+fn approval_store_error(code: ToolApprovalStoreErrorCode) -> ToolApprovalStoreError {
+    ToolApprovalStoreError::new(code)
+}
+
+impl SqliteSessionStore {
+    async fn read_tool_approval(
+        &self,
+        approval_id: &ToolApprovalId,
+    ) -> Result<Option<ToolApprovalRecord>> {
+        let row = sqlx::query(&format!(
+            "SELECT {TOOL_APPROVAL_COLUMNS} FROM tool_approvals WHERE approval_id = ?1"
+        ))
+        .bind(approval_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read durable tool approval")?;
+        row.map(tool_approval_record_from_row).transpose()
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolApprovalStore for SqliteSessionStore {
+    async fn create_approval(&self, record: ToolApprovalRecord) -> Result<ToolApprovalRecord> {
+        record.validate()?;
+        if record.status != ToolApprovalStatus::Pending
+            || record.decision.is_some()
+            || record.approver_id.is_some()
+            || record.decided_at_ms.is_some()
+            || record.consumed_at_ms.is_some()
+        {
+            bail!("new tool approval must begin in Pending state");
+        }
+
+        let requested_at_ms = sqlite_integer(record.requested_at_ms, "requested_at_ms")?;
+        let expires_at_ms = sqlite_integer(record.expires_at_ms, "expires_at_ms")?;
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            r#"
+            INSERT INTO tool_approvals (
+                approval_id, call_id, tool_id, agent_id, session_id, input_sha256,
+                status, requested_at_ms, expires_at_ms, updated_at_ms, decision,
+                approver_id, decided_at_ms, consumed_at_ms, version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?7, NULL, NULL, NULL, NULL, 1)
+            "#,
+        )
+        .bind(record.id.as_str())
+        .bind(record.call_id.as_str())
+        .bind(record.tool_id.as_str())
+        .bind(&record.agent_id)
+        .bind(record.session_id.as_ref().map(SessionId::as_str))
+        .bind(&record.input_sha256)
+        .bind(requested_at_ms)
+        .bind(expires_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("tool approval ID or call ID already exists")?;
+        transaction.commit().await?;
+        Ok(record)
+    }
+
+    async fn get_approval(
+        &self,
+        approval_id: ToolApprovalId,
+    ) -> Result<Option<ToolApprovalRecord>> {
+        self.read_tool_approval(&approval_id).await
+    }
+
+    async fn list_pending_approvals(
+        &self,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<ToolApprovalRecord>> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            bail!("pending approval limit must be between 1 and {MAX_PAGE_SIZE}");
+        }
+        let now_ms = sqlite_integer(now_ms, "approval query timestamp")?;
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT {TOOL_APPROVAL_COLUMNS}
+            FROM tool_approvals
+            WHERE status = 'pending' AND expires_at_ms > ?1
+            ORDER BY requested_at_ms ASC, approval_id ASC
+            LIMIT ?2
+            "#
+        ))
+        .bind(now_ms)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list pending tool approvals")?;
+        rows.into_iter().map(tool_approval_record_from_row).collect()
+    }
+
+    async fn decide_approval(
+        &self,
+        request: ToolApprovalDecisionRequest,
+    ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError> {
+        if request.validate().is_err() {
+            return Err(approval_store_error(ToolApprovalStoreErrorCode::InvalidTransition));
+        }
+        let decided_at_ms = sqlite_integer(request.decided_at_ms, "decided_at_ms")
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::InvalidTransition))?;
+        let mut transaction = self.pool.begin().await.map_err(|_| {
+            approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+        })?;
+        reserve_tool_approval_writer(&mut transaction, request.approval_id.as_str())
+            .await
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+
+        let row = sqlx::query(&format!(
+            "SELECT {TOOL_APPROVAL_COLUMNS} FROM tool_approvals WHERE approval_id = ?1"
+        ))
+        .bind(request.approval_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+        let mut record = row
+            .map(tool_approval_record_from_row)
+            .transpose()
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?
+            .ok_or_else(|| approval_store_error(ToolApprovalStoreErrorCode::NotFound))?;
+
+        if record.status == ToolApprovalStatus::Pending {
+            if request.decided_at_ms >= record.expires_at_ms {
+                sqlx::query(
+                    "UPDATE tool_approvals SET status = 'expired', updated_at_ms = ?2,
+                     version = version + 1 WHERE approval_id = ?1 AND status = 'pending'",
+                )
+                .bind(request.approval_id.as_str())
+                .bind(decided_at_ms)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+                transaction.commit().await.map_err(|_| {
+                    approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+                })?;
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::Expired));
+            }
+            if request.decided_at_ms < record.requested_at_ms {
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::InvalidTransition));
+            }
+            let status = match request.decision {
+                ToolApprovalDecision::Approve => ToolApprovalStatus::Approved,
+                ToolApprovalDecision::Reject => ToolApprovalStatus::Rejected,
+            };
+            sqlx::query(
+                "UPDATE tool_approvals SET status = ?2, decision = ?3, approver_id = ?4,
+                 decided_at_ms = ?5, updated_at_ms = ?5, version = version + 1
+                 WHERE approval_id = ?1 AND status = 'pending'",
+            )
+            .bind(request.approval_id.as_str())
+            .bind(approval_status_to_db(status))
+            .bind(approval_decision_to_db(request.decision))
+            .bind(&request.approver_id)
+            .bind(decided_at_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+            transaction.commit().await.map_err(|_| {
+                approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+            })?;
+            record.status = status;
+            record.decision = Some(request.decision);
+            record.approver_id = Some(request.approver_id);
+            record.decided_at_ms = Some(request.decided_at_ms);
+            record.updated_at_ms = request.decided_at_ms;
+            record.validate().map_err(|_| {
+                approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+            })?;
+            return Ok(record);
+        }
+
+        if record.decision == Some(request.decision)
+            && record.approver_id.as_deref() == Some(request.approver_id.as_str())
+            && record.decided_at_ms == Some(request.decided_at_ms)
+            && matches!(
+                record.status,
+                ToolApprovalStatus::Approved | ToolApprovalStatus::Rejected
+            )
+        {
+            transaction.commit().await.map_err(|_| {
+                approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+            })?;
+            return Ok(record);
+        }
+
+        let error = match record.status {
+            ToolApprovalStatus::Expired => ToolApprovalStoreErrorCode::Expired,
+            ToolApprovalStatus::Rejected => ToolApprovalStoreErrorCode::Rejected,
+            ToolApprovalStatus::Consumed => ToolApprovalStoreErrorCode::AlreadyConsumed,
+            ToolApprovalStatus::Approved => ToolApprovalStoreErrorCode::InvalidTransition,
+            ToolApprovalStatus::Pending => ToolApprovalStoreErrorCode::InvalidTransition,
+        };
+        let _ = transaction.rollback().await;
+        Err(approval_store_error(error))
+    }
+
+    async fn consume_approval(
+        &self,
+        request: ConsumeToolApprovalRequest,
+    ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError> {
+        if request.validate().is_err() {
+            return Err(approval_store_error(ToolApprovalStoreErrorCode::BindingMismatch));
+        }
+        let consumed_at_ms = sqlite_integer(request.consumed_at_ms, "consumed_at_ms")
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::InvalidTransition))?;
+        let mut transaction = self.pool.begin().await.map_err(|_| {
+            approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+        })?;
+        reserve_tool_approval_writer(&mut transaction, request.approval_id.as_str())
+            .await
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+
+        let row = sqlx::query(&format!(
+            "SELECT {TOOL_APPROVAL_COLUMNS} FROM tool_approvals WHERE approval_id = ?1"
+        ))
+        .bind(request.approval_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+        let mut record = row
+            .map(tool_approval_record_from_row)
+            .transpose()
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?
+            .ok_or_else(|| approval_store_error(ToolApprovalStoreErrorCode::NotFound))?;
+
+        if record.call_id != request.call_id
+            || record.tool_id != request.tool_id
+            || record.agent_id != request.agent_id
+            || record.session_id != request.session_id
+            || record.input_sha256 != request.input_sha256
+        {
+            return Err(approval_store_error(ToolApprovalStoreErrorCode::BindingMismatch));
+        }
+
+        match record.status {
+            ToolApprovalStatus::Pending => {
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::NotApproved));
+            }
+            ToolApprovalStatus::Rejected => {
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::Rejected));
+            }
+            ToolApprovalStatus::Expired => {
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::Expired));
+            }
+            ToolApprovalStatus::Consumed => {
+                return Err(approval_store_error(ToolApprovalStoreErrorCode::AlreadyConsumed));
+            }
+            ToolApprovalStatus::Approved => {}
+        }
+
+        if request.consumed_at_ms >= record.expires_at_ms {
+            sqlx::query(
+                "UPDATE tool_approvals SET status = 'expired', updated_at_ms = ?2,
+                 version = version + 1 WHERE approval_id = ?1 AND status = 'approved'",
+            )
+            .bind(request.approval_id.as_str())
+            .bind(consumed_at_ms)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+            transaction.commit().await.map_err(|_| {
+                approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+            })?;
+            return Err(approval_store_error(ToolApprovalStoreErrorCode::Expired));
+        }
+        if record.decided_at_ms.is_none_or(|decided| request.consumed_at_ms < decided) {
+            return Err(approval_store_error(ToolApprovalStoreErrorCode::InvalidTransition));
+        }
+
+        sqlx::query(
+            "UPDATE tool_approvals SET status = 'consumed', consumed_at_ms = ?2,
+             updated_at_ms = ?2, version = version + 1
+             WHERE approval_id = ?1 AND status = 'approved'",
+        )
+        .bind(request.approval_id.as_str())
+        .bind(consumed_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable))?;
+        transaction.commit().await.map_err(|_| {
+            approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+        })?;
+
+        record.status = ToolApprovalStatus::Consumed;
+        record.consumed_at_ms = Some(request.consumed_at_ms);
+        record.updated_at_ms = request.consumed_at_ms;
+        record.validate().map_err(|_| {
+            approval_store_error(ToolApprovalStoreErrorCode::StorageUnavailable)
+        })?;
         Ok(record)
     }
 }
