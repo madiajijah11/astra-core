@@ -8,7 +8,10 @@ use astra_core::{
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
     ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
     MessageListQuery, NewConversationMessage, NewSession, PendingTurnQuery, Session, SessionId,
-    SessionListQuery, SessionStatus, SessionStore, TurnFailureCode, TurnId, TurnStatus,
+    SessionListQuery, SessionStatus, SessionStore, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink,
+    ToolCallId, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
+    ToolExecutionLedgerStatus, ToolExecutionResolution,
+    ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -19,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -156,12 +159,17 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         0 => {
             create_schema_v1(&mut transaction).await?;
             create_schema_v2(&mut transaction).await?;
+            create_schema_v3(&mut transaction).await?;
         }
-        1 => create_schema_v2(&mut transaction).await?,
+        1 => {
+            create_schema_v2(&mut transaction).await?;
+            create_schema_v3(&mut transaction).await?;
+        }
+        2 => create_schema_v3(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -312,6 +320,80 @@ async fn create_schema_v2(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 2")?;
+
+    Ok(())
+}
+
+async fn create_schema_v3(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE tool_execution_ledger (
+            call_id TEXT PRIMARY KEY NOT NULL,
+            tool_id TEXT NOT NULL CHECK(length(tool_id) BETWEEN 1 AND 128),
+            agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
+            session_id TEXT,
+            status TEXT NOT NULL CHECK(status IN (
+                'started', 'completed', 'failed', 'denied', 'unknown',
+                'reconciled_completed', 'reconciled_failed', 'reconciled_not_executed'
+            )),
+            first_seen_at_ms INTEGER NOT NULL CHECK(first_seen_at_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= first_seen_at_ms),
+            duration_ms INTEGER CHECK(duration_ms IS NULL OR duration_ms >= 0),
+            failure_code TEXT CHECK(
+                failure_code IS NULL OR (
+                    length(failure_code) BETWEEN 1 AND 64
+                    AND failure_code NOT GLOB '*[^A-Za-z0-9_.-]*'
+                )
+            ),
+            execution_started INTEGER NOT NULL CHECK(execution_started IN (0, 1)),
+            resolution TEXT CHECK(resolution IS NULL OR resolution IN (
+                'confirmed_completed', 'confirmed_failed', 'confirmed_not_executed'
+            )),
+            CHECK(
+                (status = 'started' AND execution_started = 1 AND failure_code IS NULL AND resolution IS NULL)
+                OR
+                (status = 'completed' AND execution_started = 1 AND duration_ms IS NOT NULL
+                    AND failure_code IS NULL AND resolution IS NULL)
+                OR
+                (status = 'failed' AND failure_code IS NOT NULL AND resolution IS NULL)
+                OR
+                (status = 'denied' AND execution_started = 0 AND failure_code IS NOT NULL
+                    AND resolution IS NULL)
+                OR
+                (status = 'unknown' AND execution_started = 1 AND failure_code IS NULL
+                    AND resolution IS NULL)
+                OR
+                (status = 'reconciled_completed' AND execution_started = 1
+                    AND resolution = 'confirmed_completed')
+                OR
+                (status = 'reconciled_failed' AND execution_started = 1
+                    AND resolution = 'confirmed_failed')
+                OR
+                (status = 'reconciled_not_executed' AND execution_started = 1
+                    AND resolution = 'confirmed_not_executed')
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create tool_execution_ledger table")?;
+
+    sqlx::query(
+        r#"
+        CREATE INDEX idx_tool_execution_ledger_unresolved
+        ON tool_execution_ledger(status, first_seen_at_ms, call_id)
+        WHERE status IN ('started', 'unknown')
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create unresolved tool execution index")?;
+
+    sqlx::query("PRAGMA user_version = 3")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 3")?;
 
     Ok(())
 }
