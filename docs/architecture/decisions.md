@@ -374,3 +374,36 @@ validated float32 vectors, computes cosine similarity in Astra Core, and ranks
 by similarity, importance, recency, then MemoryId. It is correctness-first and
 does not claim vector-index performance. FTS/vector extensions and external
 vector databases remain optional adapter-side optimizations to benchmark.
+
+
+## ADR-017: Hybrid memory retrieval uses weighted Reciprocal Rank Fusion
+
+Status: Accepted for Milestone 2D.4.3
+
+Lexical relevance scores and cosine similarity scores have different ranges
+and meanings. Astra therefore does not add or linearly normalize those raw
+scores. The native MemoryRetrievalEngine combines the ranked lists with
+weighted Reciprocal Rank Fusion:
+
+`score = lexical_weight / (k + lexical_rank) + semantic_weight / (k + semantic_rank)`
+
+The default rank constant is 60; each branch weight is an integer from 1 to 10.
+The lexical and semantic branches run concurrently and each contributes at most
+100 candidates before fusion. The final result limit is 1–100.
+
+Namespace, active status, expiry, minimum importance, kind, and tag filters
+are checked consistently. Semantic candidates are post-filtered for kind/tag
+because the vector-store port's initial semantic query only needs namespace,
+expiry, and minimum importance. Text is a lexical signal, not a hard filter on
+semantic matches.
+
+If a semantic query is requested while no vector store is configured, a caller
+may explicitly permit lexical-only fallback. Storage/provider errors are never
+silently swallowed. Vector generation remains outside MemoryRetrievalEngine;
+callers pass a model-bound query vector.
+
+Both branches may observe different memory versions during concurrent edits.
+The merge keeps the newer version and discards the stale branch's rank. Equal
+versions with inconsistent records are treated as an error rather than
+silently fusing incompatible snapshots. Results expose branch ranks/scores and
+use deterministic tie-breakers.

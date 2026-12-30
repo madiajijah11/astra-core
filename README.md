@@ -398,3 +398,10 @@ provider/model/vector-space identity and a SHA-256 digest of the memory content.
 Semantic retrieval excludes stale vectors and enforces the same namespace,
 active-status, and expiry boundaries as lexical recall. The current SQLite
 semantic search is an exact scan; a vector index is a later optimization.
+
+
+Hybrid Memory Retrieval combines deterministic lexical ranking and optional
+semantic candidates with weighted Reciprocal Rank Fusion. Both branches run in
+parallel, return inspectable branch ranks/scores, and share the same namespace,
+lifecycle, expiry, and structured-filter boundaries. Lexical-only fallback is
+explicit and is used only when no vector store is configured.
