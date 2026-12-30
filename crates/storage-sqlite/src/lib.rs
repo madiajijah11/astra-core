@@ -4720,6 +4720,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_worker_cannot_write_started_or_interrupt_after_lease_takeover() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .begin_turn(begin_turn_request(
+                "turn-start-fence",
+                "session-1",
+                "user-start-fence",
+                "Fence tool admission",
+            ))
+            .await
+            .unwrap();
+
+        let turn_id = TurnId::new("turn-start-fence").unwrap();
+        let old_lease = store
+            .claim_turn_lease(turn_id.clone(), "worker-old".into(), 2_000, 100)
+            .await
+            .unwrap();
+        let current_lease = store
+            .claim_turn_lease(turn_id.clone(), "worker-current".into(), 2_100, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(old_lease.fencing_token, 1);
+        assert_eq!(current_lease.fencing_token, 2);
+
+        let call_id = ToolCallId::new("turn-start-fence-tool-1").unwrap();
+        let mut stale_started = tool_audit_event(
+            call_id.as_str(),
+            ToolAuditEventKind::Started,
+            2_200,
+            None,
+            None,
+            true,
+        );
+        stale_started.turn_id = Some(turn_id.clone());
+        stale_started.fencing_token = Some(old_lease.fencing_token);
+        assert!(ToolAuditSink::record(store.as_ref(), stale_started)
+            .await
+            .is_err());
+        assert!(ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
+            .await
+            .unwrap()
+            .is_none());
+
+        let mut current_started = tool_audit_event(
+            call_id.as_str(),
+            ToolAuditEventKind::Started,
+            2_200,
+            None,
+            None,
+            true,
+        );
+        current_started.turn_id = Some(turn_id);
+        current_started.fencing_token = Some(current_lease.fencing_token);
+        ToolAuditSink::record(store.as_ref(), current_started)
+            .await
+            .unwrap();
+
+        assert!(ToolExecutionLedger::mark_interrupted_with_lease(
+            store.as_ref(),
+            call_id.clone(),
+            2_250,
+            old_lease,
+        )
+        .await
+        .is_err());
+        let still_started = ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_started.status, ToolExecutionLedgerStatus::Started);
+
+        let interrupted = ToolExecutionLedger::mark_interrupted_with_lease(
+            store.as_ref(),
+            call_id.clone(),
+            2_250,
+            current_lease,
+        )
+        .await
+        .unwrap();
+        assert_eq!(interrupted.status, ToolExecutionLedgerStatus::Unknown);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn conversation_recovery_fences_expired_worker_and_marks_started_execution_unknown() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(open_store(&directory).await);

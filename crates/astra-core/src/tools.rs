@@ -19,7 +19,10 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use crate::{AgentId, FinishReason, ModelToolCall, ModelToolResult, SessionId, TokenUsage, TurnId};
+use crate::{
+    AgentId, ConversationTurnLease, FinishReason, ModelToolCall, ModelToolResult, SessionId,
+    TokenUsage, TurnId,
+};
 
 const MAX_TOOL_IDENTIFIER_BYTES: usize = 128;
 const MAX_TOOL_TIMEOUT_MS: u64 = 300_000;
