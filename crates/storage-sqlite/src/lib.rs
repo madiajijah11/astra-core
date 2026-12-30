@@ -4807,12 +4807,10 @@ mod tests {
         stale_started.turn_id = Some(turn_id.clone());
         stale_started.fencing_token = Some(old_lease.fencing_token);
         assert!(ToolAuditSink::record(&store, stale_started).await.is_err());
-        assert!(
-            ToolExecutionLedger::get_execution(&store, call_id.clone())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(ToolExecutionLedger::get_execution(&store, call_id.clone())
+            .await
+            .unwrap()
+            .is_none());
 
         let mut unbound_call = tool_audit_event(
             "unrelated-call",
