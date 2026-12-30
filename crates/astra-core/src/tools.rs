@@ -1148,7 +1148,6 @@ pub trait ToolApprovalStore: Send + Sync {
 
 /// Bounded-purpose in-memory audit sink for tests and local development.
 #[derive(Default)]
-#[derive(Default)]
 struct InMemoryToolAuditState {
     events: Vec<ToolAuditEvent>,
     batches: BTreeMap<(TurnId, u32), ToolBatchCheckpoint>,

@@ -1464,7 +1464,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_streamed_turn_with_a_completed_tool_call_cannot_be_replayed() {
+    #[tokio::test]
+    async fn cancelled_stream_after_checkpoint_resumes_without_reexecuting_tool() {
         let (service, provider, calls) = setup_streaming(
             vec![
                 vec![
@@ -1473,7 +1474,7 @@ mod tests {
                     stream_completed(FinishReason::Other),
                 ],
                 vec![
-                    ModelStreamEvent::TextDelta("This response must not be reached.".into()),
+                    ModelStreamEvent::TextDelta("Resumed from the result checkpoint.".into()),
                     stream_completed(FinishReason::Stop),
                 ],
             ],
@@ -1494,14 +1495,29 @@ mod tests {
         drop(stream);
 
         assert_eq!(calls.lock().await.len(), 1);
-        let replay = service.run_stream(request()).await;
-        assert!(replay
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("cannot be replayed"));
+        let mut resumed = service.run_stream(request()).await.unwrap();
+        let mut final_response = None;
+        while let Some(event) = resumed.next().await {
+            match event.unwrap() {
+                AgentToolUseStreamEvent::Completed(response) => final_response = Some(response),
+                AgentToolUseStreamEvent::ToolExecutionStarted { .. }
+                | AgentToolUseStreamEvent::ToolExecutionCompleted { .. } => {
+                    panic!("completed tool must be restored from its checkpoint");
+                }
+                AgentToolUseStreamEvent::TextDelta(_) => {}
+                AgentToolUseStreamEvent::ToolExecutionFailed { code, .. } => {
+                    panic!("unexpected tool recovery failure: {code:?}");
+                }
+            }
+        }
+
+        let response = final_response.expect("resumed model step should complete");
+        assert_eq!(response.execution.output, "Resumed from the result checkpoint.");
+        assert_eq!(response.tool_calls_requested, 1);
+        assert_eq!(response.tool_calls_executed, 1);
         assert_eq!(calls.lock().await.len(), 1);
-        assert_eq!(provider.requests.lock().await.len(), 1);
+        assert_eq!(provider.requests.lock().await.len(), 2);
+        assert_eq!(provider.requests.lock().await[1].tool_exchanges.len(), 1);
     }
 
     #[tokio::test]
