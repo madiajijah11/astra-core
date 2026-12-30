@@ -2105,8 +2105,6 @@ impl SqliteSessionStore {
     }
 }
 
-#[async_trait::async_trait]
-
 impl SqliteSessionStore {
     async fn claim_turn_lease_impl(
         &self,
@@ -2558,6 +2556,7 @@ impl SqliteSessionStore {
     }
 }
 
+#[async_trait::async_trait]
 impl ToolAuditSink for SqliteSessionStore {
     async fn lookup_execution(
         &self,
