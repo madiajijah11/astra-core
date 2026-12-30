@@ -1088,9 +1088,11 @@ mod tests {
 
         let mut output = String::new();
         let mut completion = None;
+        let mut tool_call_deltas = Vec::new();
         while let Some(event) = stream.next().await {
             match event.unwrap() {
                 ModelStreamEvent::TextDelta(delta) => output.push_str(&delta),
+                ModelStreamEvent::ToolCallDelta(delta) => tool_call_deltas.push(delta),
                 ModelStreamEvent::Completed {
                     finish_reason,
                     usage,
@@ -1098,6 +1100,7 @@ mod tests {
             }
         }
 
+        assert!(tool_call_deltas.is_empty());
         assert_eq!(output, "Hello Astra");
         let (finish_reason, usage) = completion.unwrap();
         assert_eq!(finish_reason, FinishReason::Stop);

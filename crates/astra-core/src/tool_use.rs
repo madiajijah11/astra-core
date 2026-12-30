@@ -8,7 +8,7 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, FinishReason, ModelMessage,
     ModelStreamEvent, ModelToolCall, ModelToolCallDelta, ModelToolDefinition, ModelToolExchange,
-    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolDefinition, ToolEngine, ToolErrorCode,
+    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolEngine, ToolErrorCode,
     ToolExecutionContext, ToolExecutionRequest, ToolId,
 };
 use anyhow::{anyhow, bail, Context, Result};
