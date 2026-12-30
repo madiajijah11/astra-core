@@ -1446,6 +1446,14 @@ impl ToolEngine {
         Ok(batches)
     }
 
+    /// Look up the sanitized execution record for one stable invocation identity.
+    pub async fn lookup_execution(
+        &self,
+        call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        self.audit.lookup_execution(call_id).await
+    }
+
     /// Create a durable approval request for one side-effecting invocation.
     ///
     /// The host must authenticate the eventual approver before calling
@@ -1902,6 +1910,7 @@ impl ToolEngine {
             true,
         );
         if let Some(context) = checkpoint_context {
+            let checkpointed_at_ms = completed_event.occurred_at_ms;
             let checkpoint = ToolResultCheckpoint {
                 turn_id: context.turn_id,
                 round_index: context.round_index,
@@ -1914,7 +1923,7 @@ impl ToolEngine {
                         ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true)
                     })?,
                 },
-                checkpointed_at_ms: current_unix_time_ms(),
+                checkpointed_at_ms,
             };
             self.record_completed_with_checkpoint(completed_event, checkpoint)
                 .await?;
