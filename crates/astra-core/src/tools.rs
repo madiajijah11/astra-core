@@ -1173,15 +1173,14 @@ impl ToolEngine {
         store.get_approval(approval_id).await
     }
 
-    pub async fn list_pending_approvals(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<ToolApprovalRecord>> {
+    pub async fn list_pending_approvals(&self, limit: u32) -> Result<Vec<ToolApprovalRecord>> {
         let store = self
             .approvals
             .as_ref()
             .ok_or_else(|| anyhow!("tool approval store is unavailable"))?;
-        store.list_pending_approvals(current_unix_time_ms(), limit).await
+        store
+            .list_pending_approvals(current_unix_time_ms(), limit)
+            .await
     }
 
     pub async fn execute(
