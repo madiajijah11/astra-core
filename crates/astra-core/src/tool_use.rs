@@ -269,10 +269,7 @@ impl AgentToolUseService {
     /// Tool-use outcomes are not checkpointed into the conversation store yet.
     /// A pending turn with any durable tool call must therefore fail closed rather
     /// than replaying work whose result may have been lost.
-    pub async fn ensure_stream_execution_scope_unused(
-        &self,
-        execution_scope: &str,
-    ) -> Result<()> {
+    pub async fn ensure_stream_execution_scope_unused(&self, execution_scope: &str) -> Result<()> {
         self.tools
             .ensure_execution_scope_unused(execution_scope, self.config.max_tool_calls)
             .await

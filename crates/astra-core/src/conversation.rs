@@ -4,13 +4,12 @@
 //! conversation-turn port. It never depends on a concrete provider or database.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
-    AgentToolUseEventStream, AgentToolUseService, AgentToolUseStreamEvent,
-    AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
-    ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnStore,
-    FailTurnRequest, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
-    NewConversationMessage, SessionId, SessionStatus, ToolEngine, TurnFailureCode, TurnId,
-    ToolErrorCode, ToolId, TurnStatus, MAX_PAGE_SIZE,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig,
+    AgentToolUseEventStream, AgentToolUseRequest, AgentToolUseService, AgentToolUseStreamEvent,
+    AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
+    ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
+    MessageRole, ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus,
+    ToolEngine, ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -415,8 +414,9 @@ impl ConversationService {
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
 
-        let provider_events: ConversationExecutionEventStream =
-            if let Some(tool_use) = &self.tool_use {
+        let provider_events: ConversationExecutionEventStream = if let Some(tool_use) =
+            &self.tool_use
+        {
                 let execution_scope = request.turn_id.as_str().to_owned();
                 if let Err(error) = tool_use
                     .ensure_stream_execution_scope_unused(&execution_scope)
@@ -427,50 +427,52 @@ impl ConversationService {
                         .context(
                             "tool recovery was required but the pending conversation turn could not be marked failed",
                         )?;
-                    return Err(error).context(
-                        "pending streaming tool-use turn contains earlier execution records; automatic replay is blocked",
-                    );
+                return Err(error).context(
+                    "pending streaming tool-use turn contains earlier execution records; automatic replay is blocked",
+                );
                 }
 
-                let tool_stream = match tool_use
-                    .run_stream(AgentToolUseRequest {
-                        agent_id: session.agent_id.clone(),
-                        execution_scope,
-                        history,
-                        input: request.input.clone(),
-                        session_id: Some(session.id.clone()),
-                    })
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.fail_pending_turn(&turn, "stream_execution_failed")
-                            .await
-                            .context("tool stream startup failed and its turn could not be marked failed")?;
-                        return Err(error).context("conversation tool stream startup failed");
-                    }
-                };
-                Box::pin(tool_stream.map(|event| event.map(ConversationExecutionEvent::ToolUse)))
-            } else {
-                let model_stream = match self
-                    .engine
-                    .run_stream_with_history(AgentRunHistoryRequest {
-                        agent_id: session.agent_id.clone(),
-                        history,
-                        input: request.input.clone(),
-                    })
-                    .await
-                {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.fail_pending_turn(&turn, "stream_execution_failed")
-                            .await
-                            .context("stream startup failed and its turn could not be marked failed")?;
-                        return Err(error).context("conversation stream startup failed");
-                    }
-                };
-                Box::pin(model_stream.map(|event| event.map(ConversationExecutionEvent::Model)))
+            let tool_stream = match tool_use
+                .run_stream(AgentToolUseRequest {
+                    agent_id: session.agent_id.clone(),
+                    execution_scope,
+                    history,
+                    input: request.input.clone(),
+                    session_id: Some(session.id.clone()),
+                })
+                .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.fail_pending_turn(&turn, "stream_execution_failed")
+                        .await
+                        .context(
+                            "tool stream startup failed and its turn could not be marked failed",
+                        )?;
+                    return Err(error).context("conversation tool stream startup failed");
+                }
             };
+            Box::pin(tool_stream.map(|event| event.map(ConversationExecutionEvent::ToolUse)))
+        } else {
+            let model_stream = match self
+                .engine
+                .run_stream_with_history(AgentRunHistoryRequest {
+                    agent_id: session.agent_id.clone(),
+                    history,
+                    input: request.input.clone(),
+                })
+                .await
+            {
+                Ok(stream) => stream,
+                Err(error) => {
+                    self.fail_pending_turn(&turn, "stream_execution_failed")
+                        .await
+                        .context("stream startup failed and its turn could not be marked failed")?;
+                    return Err(error).context("conversation stream startup failed");
+                }
+            };
+            Box::pin(model_stream.map(|event| event.map(ConversationExecutionEvent::Model)))
+        };
 
         let store = Arc::clone(&self.store);
         let turn_for_stream = turn.clone();
