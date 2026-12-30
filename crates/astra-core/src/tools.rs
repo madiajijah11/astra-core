@@ -752,7 +752,7 @@ impl ToolApprovalRecord {
             }
             ToolApprovalStatus::Expired => {
                 self.consumed_at_ms.is_none() && self.decision != Some(ToolApprovalDecision::Reject)
-            },
+            }
             ToolApprovalStatus::Consumed => {
                 self.decision == Some(ToolApprovalDecision::Approve)
                     && self.consumed_at_ms.is_some_and(|consumed_at_ms| {

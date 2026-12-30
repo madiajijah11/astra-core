@@ -2306,7 +2306,6 @@ mod tests {
         .unwrap()
     }
 
-
     fn approval_record(
         approval_id: &str,
         call_id: &str,
@@ -3694,7 +3693,11 @@ mod tests {
         assert_eq!(created.status, ToolApprovalStatus::Pending);
         assert_eq!(created.tool_name, "Payment capture");
         assert_eq!(
-            store.list_pending_approvals(11_000, 10).await.unwrap().len(),
+            store
+                .list_pending_approvals(11_000, 10)
+                .await
+                .unwrap()
+                .len(),
             1
         );
 
@@ -3822,11 +3825,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(expire_result.code(), ToolApprovalStoreErrorCode::Expired);
-        let expired = store
-            .get_approval(expired.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let expired = store.get_approval(expired.id).await.unwrap().unwrap();
         assert_eq!(expired.status, ToolApprovalStatus::Expired);
     }
 
@@ -3944,5 +3943,4 @@ mod tests {
         .unwrap();
         assert!(approval_table_exists);
     }
-
 }
