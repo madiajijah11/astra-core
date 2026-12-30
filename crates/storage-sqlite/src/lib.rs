@@ -901,6 +901,34 @@ async fn memory_tags_for_id_tx(
         .collect()
 }
 
+async fn memory_tags_for_ids_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    memory_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+    let mut tags_by_memory = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for chunk in memory_ids.chunks(400) {
+        let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT memory_id, tag FROM memory_tags WHERE memory_id IN (",
+        );
+        let mut separated = builder.separated(", ");
+        for memory_id in chunk {
+            separated.push_bind(memory_id);
+        }
+        separated.push_unseparated(") ORDER BY memory_id, tag");
+        let rows = builder
+            .build()
+            .fetch_all(&mut **transaction)
+            .await
+            .context("failed to read memory tags for vector search")?;
+        for row in rows {
+            let memory_id: String = row.try_get("memory_id")?;
+            let tag: String = row.try_get("tag")?;
+            tags_by_memory.entry(memory_id).or_default().push(tag);
+        }
+    }
+    Ok(tags_by_memory)
+}
+
 async fn insert_memory_tags(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     memory_id: &str,
@@ -4209,6 +4237,228 @@ impl MemoryStore for SqliteSessionStore {
             .commit()
             .await
             .context("failed to finish memory search transaction")?;
+        Ok(results)
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryVectorStore for SqliteSessionStore {
+    async fn upsert_memory_embedding(
+        &self,
+        embedding: MemoryEmbedding,
+    ) -> Result<MemoryEmbedding> {
+        embedding.validate()?;
+        let vector_blob = encode_embedding_vector(&embedding.vector);
+        let mut transaction = self.pool.begin().await?;
+
+        let memory = sqlx::query(
+            "SELECT content, status FROM memories WHERE memory_id = ?1",
+        )
+        .bind(embedding.memory_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to verify memory before embedding upsert")?
+        .with_context(|| format!("memory '{}' does not exist", embedding.memory_id))?;
+        let content: String = memory.try_get("content")?;
+        let status: String = memory.try_get("status")?;
+        if status != "active" {
+            bail!("archived memories cannot receive embeddings");
+        }
+        if memory_content_sha256(&content) != embedding.source_content_sha256 {
+            bail!("memory content changed after embedding generation; refusing stale vector");
+        }
+
+        let result = sqlx::query(
+            r#"
+            INSERT INTO memory_embeddings (
+                memory_id, provider_id, model_id, space_id, dimensions,
+                vector_blob, source_content_sha256, indexed_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(memory_id, provider_id, model_id, space_id)
+            DO UPDATE SET
+                vector_blob = excluded.vector_blob,
+                source_content_sha256 = excluded.source_content_sha256,
+                indexed_at_ms = excluded.indexed_at_ms
+            WHERE memory_embeddings.dimensions = excluded.dimensions
+            "#,
+        )
+        .bind(embedding.memory_id.as_str())
+        .bind(&embedding.model.provider_id)
+        .bind(&embedding.model.model_id)
+        .bind(&embedding.model.space_id)
+        .bind(i64::try_from(embedding.model.dimensions)?)
+        .bind(vector_blob)
+        .bind(&embedding.source_content_sha256)
+        .bind(embedding.indexed_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to persist memory embedding")?;
+
+        if result.rows_affected() != 1 {
+            bail!("embedding dimensions changed within an existing vector space");
+        }
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory embedding")?;
+        Ok(embedding)
+    }
+
+    async fn get_memory_embedding(
+        &self,
+        memory_id: MemoryId,
+        model: EmbeddingModel,
+    ) -> Result<Option<MemoryEmbedding>> {
+        model.validate()?;
+        let row = sqlx::query(
+            r#"
+            SELECT memory_id, provider_id, model_id, space_id, dimensions,
+                   vector_blob, source_content_sha256, indexed_at_ms
+            FROM memory_embeddings
+            WHERE memory_id = ?1
+              AND provider_id = ?2
+              AND model_id = ?3
+              AND space_id = ?4
+            "#,
+        )
+        .bind(memory_id.as_str())
+        .bind(&model.provider_id)
+        .bind(&model.model_id)
+        .bind(&model.space_id)
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read memory embedding")?;
+        row.map(memory_embedding_from_row).transpose()
+    }
+
+    async fn search_memory_embeddings(
+        &self,
+        query: MemoryVectorSearchQuery,
+    ) -> Result<Vec<MemoryVectorSearchResult>> {
+        query.validate()?;
+        let mut transaction = self.pool.begin().await?;
+        let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            r#"
+            SELECT
+                m.memory_id AS memory_id,
+                m.namespace_kind AS namespace_kind,
+                m.agent_id AS agent_id,
+                m.kind AS kind,
+                m.title AS title,
+                m.content AS content,
+                m.provenance_origin AS provenance_origin,
+                m.provenance_reference AS provenance_reference,
+                m.confidence AS confidence,
+                m.importance AS importance,
+                m.status AS status,
+                m.created_at_ms AS created_at_ms,
+                m.updated_at_ms AS updated_at_ms,
+                m.expires_at_ms AS expires_at_ms,
+                m.version AS version,
+                e.dimensions AS embedding_dimensions,
+                e.vector_blob AS embedding_vector_blob,
+                e.source_content_sha256 AS embedding_source_content_sha256
+            FROM memories AS m
+            INNER JOIN memory_embeddings AS e ON e.memory_id = m.memory_id
+            WHERE m.status = 'active'
+              AND (m.expires_at_ms IS NULL OR m.expires_at_ms > 
+            "#,
+        );
+        builder.push_bind(query.as_of_ms);
+        builder.push(
+            " )
+              AND e.provider_id = ",
+        );
+        builder
+            .push_bind(&query.model.provider_id)
+            .push(" AND e.model_id = ")
+            .push_bind(&query.model.model_id)
+            .push(" AND e.space_id = ")
+            .push_bind(&query.model.space_id)
+            .push(" AND e.dimensions = ")
+            .push_bind(i64::try_from(query.model.dimensions)?);
+
+        match &query.scope {
+            MemorySearchScope::Shared => {
+                builder.push(" AND m.namespace_kind = 'shared'");
+            }
+            MemorySearchScope::Agent {
+                agent_id,
+                include_shared: false,
+            } => {
+                builder
+                    .push(" AND m.namespace_kind = 'agent' AND m.agent_id = ")
+                    .push_bind(agent_id);
+            }
+            MemorySearchScope::Agent {
+                agent_id,
+                include_shared: true,
+            } => {
+                builder
+                    .push(
+                        " AND (m.namespace_kind = 'shared' OR
+                        (m.namespace_kind = 'agent' AND m.agent_id = ",
+                    )
+                    .push_bind(agent_id)
+                    .push("))");
+            }
+        }
+
+        if let Some(min_importance) = query.min_importance {
+            builder
+                .push(" AND m.importance >= ")
+                .push_bind(i64::from(min_importance));
+        }
+
+        let rows = builder
+            .build()
+            .fetch_all(&mut *transaction)
+            .await
+            .context("failed to search memory embeddings")?;
+        if rows.is_empty() {
+            transaction.commit().await?;
+            return Ok(Vec::new());
+        }
+
+        let memory_ids = rows
+            .iter()
+            .map(|row| row.try_get::<String, _>("memory_id"))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut tags_by_memory =
+            memory_tags_for_ids_tx(&mut transaction, &memory_ids).await?;
+
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let memory_id: String = row.try_get("memory_id")?;
+            let dimensions: i64 = row.try_get("embedding_dimensions")?;
+            let vector_blob: Vec<u8> = row.try_get("embedding_vector_blob")?;
+            let source_digest: String = row.try_get("embedding_source_content_sha256")?;
+            let tags = tags_by_memory.remove(&memory_id).unwrap_or_default();
+            let memory = memory_from_row(row, tags)?;
+
+            // A memory update invalidates the previous embedding until it is
+            // explicitly regenerated and upserted for the current content.
+            if source_digest != memory_content_sha256(&memory.content) {
+                continue;
+            }
+
+            let vector = decode_embedding_vector(
+                &vector_blob,
+                dimensions,
+                &query.model,
+            )?;
+            let similarity = cosine_similarity(&query.model, &query.query_vector, &vector)?;
+            let result = MemoryVectorSearchResult { memory, similarity };
+            result.validate()?;
+            results.push(result);
+        }
+
+        sort_memory_vector_search_results(&mut results);
+        results.truncate(query.limit as usize);
+        transaction
+            .commit()
+            .await
+            .context("failed to finish memory vector search transaction")?;
         Ok(results)
     }
 }
