@@ -4382,13 +4382,10 @@ mod tests {
 
         store.close().await;
         let reopened = SqliteSessionStore::open(options).await.unwrap();
-        let saved = MemoryStore::get_memory(
-            &reopened,
-            MemoryId::new("memory-shared-1").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let saved = MemoryStore::get_memory(&reopened, MemoryId::new("memory-shared-1").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(saved, created);
         reopened.close().await;
     }
@@ -4523,13 +4520,10 @@ mod tests {
         let (first, second) = tokio::join!(first, second);
         assert_ne!(first.is_ok(), second.is_ok());
 
-        let saved = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("memory-versioned").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let saved = MemoryStore::get_memory(&store, MemoryId::new("memory-versioned").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(saved.version, 2);
         assert!(saved.tags == vec!["writer-one"] || saved.tags == vec!["writer-two"]);
         assert!(saved.content.starts_with("Writer "));
