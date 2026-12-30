@@ -244,3 +244,36 @@ The model-driven tool path continues to expose ReadOnly tools only. The 2C.7
 host-initiated approval path is unchanged. This design guarantees durable
 resume from an atomically committed result, not exactly-once effects in an
 external system.
+
+
+## ADR-012: Conversation worker leases fence durable tool execution and recovery
+
+Status: Accepted for Milestone 2C.10
+
+Every ConversationService execution owns a durable, expiring lease for its
+pending TurnId. A lease carries an owner label and a monotonically increasing
+fencing token. Renewing an active lease for the same owner preserves its token;
+claiming an expired lease creates a new token. Conversation completion and
+failure require the current lease.
+
+Conversation-owned tool contexts and audit events carry the same TurnId and
+fencing token. Their deterministic ToolCallIds are bound to that TurnId. SQLite
+checks the current, unexpired fence and the turn's agent/session ownership in
+the same transaction that writes Started or a terminal ledger transition.
+Batch and result checkpoints use the same fence. A stale worker therefore
+cannot create a new execution record, complete/fail a ledger row, or commit a
+checkpoint after another worker has taken over the turn.
+
+Recovery claims a new lease for a pending turn whose previous lease is absent
+or expired. Any remaining Started records are atomically classified as Unknown
+under the recovery fence. Unknown is not equivalent to failure or proof that
+the operation did not run. An operator must inspect the external state and
+explicitly reconcile the record. A reconciled ToolCallId remains consumed.
+Recovery never invokes a handler or automatically replays a call.
+
+A lease is a durable coordination and write-fencing mechanism, not a process
+sandbox or a remote cancellation mechanism. It cannot forcibly stop an
+already-running handler or undo an external request. Model-mediated tools
+remain ReadOnly-only; side-effecting tools remain on the separate trusted-host
+approval path. The design prevents stale durable writes, not exactly-once
+external effects.

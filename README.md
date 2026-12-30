@@ -322,3 +322,38 @@ the SQLite database. They are not encrypted by this layer. Protect the database
 and its backups with appropriate filesystem permissions, disk/backup
 encryption, access controls, and retention policy. Tool handlers should avoid
 returning credentials or unnecessary sensitive data.
+
+
+## Conversation Worker Leases & Recovery — Milestone 2C.10
+
+Astra now protects durable conversation work with expiring worker leases and
+monotonically increasing fencing tokens:
+
+- ConversationService acquires a lease for each pending turn and must present
+  the current lease to complete or fail it.
+- Conversation-owned tool events and checkpoints carry the stable TurnId and
+  fencing token. SQLite checks the active fence and the turn's agent/session
+  ownership in the same transaction as each durable write.
+- A stale worker cannot create a Started record or write a terminal ledger
+  transition after another worker takes over the lease.
+- Recovery lists turns with no active lease, claims a new fence, and changes
+  remaining Started tool executions to Unknown. It never automatically retries
+  an uncertain call.
+- Unknown executions require explicit operator reconciliation. Their ToolCallId
+  remains consumed.
+
+SQLite schema v6 adds `conversation_turn_leases` and fencing-token columns to
+the durable tool batch/result checkpoint tables. Existing v5 databases migrate
+transactionally without deleting checkpoint data.
+
+The CLI requires the exact SQLite path:
+
+```powershell
+cargo run -p astra-cli -- recovery list --database-path .\data\astra.sqlite
+cargo run -p astra-cli -- recovery prepare --database-path .\data\astra.sqlite <TURN_ID>
+cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite <CALL_ID> --resolution confirmed-not-executed --confirm
+```
+
+Recovery does not restart the conversation or invoke a tool. Fencing protects
+Astra's durable state, not already-running external operations. It does not
+provide exactly-once effects for arbitrary third-party systems.
