@@ -2306,6 +2306,51 @@ mod tests {
         .unwrap()
     }
 
+
+    fn approval_record(
+        approval_id: &str,
+        call_id: &str,
+        input: serde_json::Value,
+        requested_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> ToolApprovalRecord {
+        ToolApprovalRecord {
+            id: ToolApprovalId::new(approval_id).unwrap(),
+            call_id: ToolCallId::new(call_id).unwrap(),
+            tool_id: ToolId::new("payments.capture").unwrap(),
+            tool_name: "Payment capture".into(),
+            summary: "Capture invoice INV-42 for 2500 cents".into(),
+            agent_id: "assistant".into(),
+            session_id: None,
+            input_sha256: astra_core::tool_input_sha256(&input).unwrap(),
+            status: ToolApprovalStatus::Pending,
+            requested_at_ms,
+            expires_at_ms,
+            updated_at_ms: requested_at_ms,
+            decision: None,
+            approver_id: None,
+            decided_at_ms: None,
+            consumed_at_ms: None,
+        }
+    }
+
+    fn consume_approval_request(
+        approval_id: &str,
+        call_id: &str,
+        input: serde_json::Value,
+        consumed_at_ms: u64,
+    ) -> ConsumeToolApprovalRequest {
+        ConsumeToolApprovalRequest {
+            approval_id: ToolApprovalId::new(approval_id).unwrap(),
+            call_id: ToolCallId::new(call_id).unwrap(),
+            tool_id: ToolId::new("payments.capture").unwrap(),
+            agent_id: "assistant".into(),
+            session_id: None,
+            input_sha256: astra_core::tool_input_sha256(&input).unwrap(),
+            consumed_at_ms,
+        }
+    }
+
     fn new_session(id: &str) -> NewSession {
         NewSession {
             id: SessionId::new(id).unwrap(),
@@ -2782,7 +2827,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -3627,4 +3672,277 @@ mod tests {
             astra_core::ToolExecutionLedgerStatus::Completed
         );
     }
+
+    #[tokio::test]
+    async fn durable_tool_approval_survives_reopen_and_consumes_once() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("tool-approvals.sqlite");
+        let options = SqliteStoreOptions::new(&path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+
+        let input = serde_json::json!({"amount": 25});
+        let created = store
+            .create_approval(approval_record(
+                "approval-1",
+                "turn-approval-tool-1",
+                input.clone(),
+                10_000,
+                310_000,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status, ToolApprovalStatus::Pending);
+        assert_eq!(created.tool_name, "Payment capture");
+        assert_eq!(
+            store.list_pending_approvals(11_000, 10).await.unwrap().len(),
+            1
+        );
+
+        let approved = store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id: created.id.clone(),
+                approver_id: "operator-1".into(),
+                decision: ToolApprovalDecision::Approve,
+                decided_at_ms: 12_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(approved.status, ToolApprovalStatus::Approved);
+        store.close().await;
+
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let persisted = reopened
+            .get_approval(created.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.status, ToolApprovalStatus::Approved);
+        assert_eq!(persisted.summary, "Capture invoice INV-42 for 2500 cents");
+
+        let mismatch = reopened
+            .consume_approval(consume_approval_request(
+                "approval-1",
+                "turn-approval-tool-1",
+                serde_json::json!({"amount": 26}),
+                13_000,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(mismatch.code(), ToolApprovalStoreErrorCode::BindingMismatch);
+
+        let consumed = reopened
+            .consume_approval(consume_approval_request(
+                "approval-1",
+                "turn-approval-tool-1",
+                input.clone(),
+                13_000,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(consumed.status, ToolApprovalStatus::Consumed);
+        assert_eq!(consumed.consumed_at_ms, Some(13_000));
+
+        let replay = reopened
+            .consume_approval(consume_approval_request(
+                "approval-1",
+                "turn-approval-tool-1",
+                input,
+                13_100,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(replay.code(), ToolApprovalStoreErrorCode::AlreadyConsumed);
+
+        let columns = sqlx::query("PRAGMA table_info(tool_approvals)")
+            .fetch_all(&reopened.pool)
+            .await
+            .unwrap();
+        let column_names = columns
+            .iter()
+            .map(|row| row.try_get::<String, _>("name").unwrap())
+            .collect::<Vec<_>>();
+        assert!(!column_names.iter().any(|name| name == "input_json"));
+        assert!(!column_names.iter().any(|name| name == "output_json"));
+    }
+
+    #[tokio::test]
+    async fn tool_approval_rejection_and_expiry_are_terminal() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+
+        let rejected = store
+            .create_approval(approval_record(
+                "approval-rejected",
+                "call-rejected",
+                serde_json::json!({"amount": 10}),
+                1_000,
+                301_000,
+            ))
+            .await
+            .unwrap();
+        let rejected = store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id: rejected.id.clone(),
+                approver_id: "operator-2".into(),
+                decision: ToolApprovalDecision::Reject,
+                decided_at_ms: 1_200,
+            })
+            .await
+            .unwrap();
+        assert_eq!(rejected.status, ToolApprovalStatus::Rejected);
+
+        let reject_consume = store
+            .consume_approval(consume_approval_request(
+                "approval-rejected",
+                "call-rejected",
+                serde_json::json!({"amount": 10}),
+                1_300,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(reject_consume.code(), ToolApprovalStoreErrorCode::Rejected);
+
+        let expired = store
+            .create_approval(approval_record(
+                "approval-expired",
+                "call-expired",
+                serde_json::json!({"amount": 11}),
+                2_000,
+                2_500,
+            ))
+            .await
+            .unwrap();
+        let expire_result = store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id: expired.id.clone(),
+                approver_id: "operator-2".into(),
+                decision: ToolApprovalDecision::Approve,
+                decided_at_ms: 2_500,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(expire_result.code(), ToolApprovalStoreErrorCode::Expired);
+        let expired = store
+            .get_approval(expired.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(expired.status, ToolApprovalStatus::Expired);
+    }
+
+    #[tokio::test]
+    async fn concurrent_approval_consumption_has_exactly_one_winner() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(
+            SqliteSessionStore::open(
+                SqliteStoreOptions::new(directory.path().join("concurrent-approvals.sqlite"))
+                    .with_max_connections(8)
+                    .with_busy_timeout(Duration::from_secs(20)),
+            )
+            .await
+            .unwrap(),
+        );
+        let input = serde_json::json!({"amount": 500});
+        let created = store
+            .create_approval(approval_record(
+                "approval-concurrent",
+                "call-concurrent",
+                input.clone(),
+                10_000,
+                310_000,
+            ))
+            .await
+            .unwrap();
+        store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id: created.id,
+                approver_id: "operator-3".into(),
+                decision: ToolApprovalDecision::Approve,
+                decided_at_ms: 11_000,
+            })
+            .await
+            .unwrap();
+
+        let tasks = (0..12).map(|_| {
+            let store = Arc::clone(&store);
+            let input = input.clone();
+            tokio::spawn(async move {
+                store
+                    .consume_approval(consume_approval_request(
+                        "approval-concurrent",
+                        "call-concurrent",
+                        input,
+                        12_000,
+                    ))
+                    .await
+                    .is_ok()
+            })
+        });
+        let mut successes = 0;
+        for task in tasks {
+            if task.await.unwrap() {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 1);
+        let final_record = store
+            .get_approval(ToolApprovalId::new("approval-concurrent").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_record.status, ToolApprovalStatus::Consumed);
+    }
+
+    #[tokio::test]
+    async fn migrates_v3_database_to_v4_without_losing_execution_ledger() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v3-to-v4.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO tool_execution_ledger (
+                call_id, tool_id, agent_id, session_id, status, first_seen_at_ms,
+                updated_at_ms, duration_ms, failure_code, execution_started, resolution
+            ) VALUES ('legacy-call', 'legacy-tool', 'assistant', NULL, 'started',
+                1200, 1200, NULL, NULL, 1, NULL)
+            "#,
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 4);
+
+        let execution = store
+            .get_execution(ToolCallId::new("legacy-call").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(execution.status, ToolExecutionLedgerStatus::Started);
+
+        let approval_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'tool_approvals'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(approval_table_exists);
+    }
+
 }
