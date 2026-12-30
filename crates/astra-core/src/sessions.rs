@@ -2090,7 +2090,12 @@ mod tests {
         ));
         let response = match stream.next().await.unwrap().unwrap() {
             ConversationStreamEvent::Completed(response) => response,
-            ConversationStreamEvent::TextDelta(_) => panic!("expected terminal completion"),
+            ConversationStreamEvent::TextDelta(_)
+            | ConversationStreamEvent::ToolExecutionStarted { .. }
+            | ConversationStreamEvent::ToolExecutionCompleted { .. }
+            | ConversationStreamEvent::ToolExecutionFailed { .. } => {
+                panic!("expected terminal completion")
+            }
         };
 
         assert_eq!(response.turn.status, TurnStatus::Completed);

@@ -5,7 +5,7 @@
 
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig,
-    AgentToolUseEventStream, AgentToolUseRequest, AgentToolUseService, AgentToolUseStreamEvent,
+    AgentToolUseRequest, AgentToolUseService, AgentToolUseStreamEvent,
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
     ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
     MessageRole, ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus,
@@ -366,7 +366,7 @@ impl ConversationService {
         let session = self
             .store
             .get_session(request.session_id.clone())
-            .await
+            .await?
             .with_context(|| format!("session '{}' does not exist", request.session_id))?;
         session.validate()?;
         if session.status != SessionStatus::Active {
