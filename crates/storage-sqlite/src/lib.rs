@@ -1987,7 +1987,7 @@ impl SqliteSessionStore {
         .bind(
             checkpoint
                 .fencing_token
-                .map(|value| i64::try_from(value))
+                .map(i64::try_from)
                 .transpose()?,
         )
         .bind(sqlite_integer(
@@ -2132,10 +2132,6 @@ impl SqliteSessionStore {
         let expires_at_ms = now_ms
             .checked_add(ttl_ms)
             .context("conversation lease expiry overflow")?;
-        if expires_at_ms > MAX_SQLITE_INTEGER {
-            bail!("conversation lease expiry exceeds SQLite integer range");
-        }
-
         let mut transaction = self.pool.begin().await?;
         reserve_turn_writer(&mut transaction, turn_id.as_str()).await?;
         let turn_status: Option<String> =
@@ -2246,7 +2242,7 @@ impl SqliteSessionStore {
         released_at_ms: i64,
     ) -> Result<bool> {
         lease.validate()?;
-        if released_at_ms < lease.acquired_at_ms || released_at_ms > MAX_SQLITE_INTEGER {
+        if released_at_ms < lease.acquired_at_ms {
             bail!("conversation lease release timestamp is invalid");
         }
         let release_at_ms = released_at_ms.max(
@@ -2255,9 +2251,6 @@ impl SqliteSessionStore {
                 .checked_add(1)
                 .context("conversation lease acquisition timestamp cannot be released")?,
         );
-        if release_at_ms > MAX_SQLITE_INTEGER {
-            bail!("conversation lease release timestamp exceeds SQLite integer range");
-        }
         let result = sqlx::query(
             r#"
             UPDATE conversation_turn_leases
@@ -2627,7 +2620,7 @@ impl ToolAuditSink for SqliteSessionStore {
         .bind(
             batch
                 .fencing_token
-                .map(|value| i64::try_from(value))
+                .map(i64::try_from)
                 .transpose()?,
         )
         .bind(sqlite_integer(
