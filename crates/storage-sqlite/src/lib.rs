@@ -4317,12 +4317,14 @@ impl MemoryVectorStore for SqliteSessionStore {
               AND e.provider_id = ?2
               AND e.model_id = ?3
               AND e.space_id = ?4
+              AND e.dimensions = ?5
             "#,
         )
         .bind(memory_id.as_str())
         .bind(&model.provider_id)
         .bind(&model.model_id)
         .bind(&model.space_id)
+        .bind(i64::try_from(model.dimensions)?)
         .fetch_optional(&self.pool)
         .await
         .context("failed to read memory embedding")?;
@@ -4859,6 +4861,19 @@ mod tests {
         .unwrap();
         assert_eq!(loaded, embedding);
         assert_eq!(loaded.vector.values(), &[0.25, -0.5, 0.75]);
+
+        let incompatible_model = EmbeddingModel {
+            dimensions: 2,
+            ..embedding_model()
+        };
+        let incompatible = MemoryVectorStore::get_memory_embedding(
+            &reopened,
+            MemoryId::new("vector-memory").unwrap(),
+            incompatible_model,
+        )
+        .await
+        .unwrap();
+        assert!(incompatible.is_none());
         reopened.close().await;
     }
 
