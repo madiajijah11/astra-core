@@ -4307,13 +4307,16 @@ impl MemoryVectorStore for SqliteSessionStore {
         model.validate()?;
         let row = sqlx::query(
             r#"
-            SELECT memory_id, provider_id, model_id, space_id, dimensions,
-                   vector_blob, source_content_sha256, indexed_at_ms
-            FROM memory_embeddings
-            WHERE memory_id = ?1
-              AND provider_id = ?2
-              AND model_id = ?3
-              AND space_id = ?4
+            SELECT
+                e.memory_id, e.provider_id, e.model_id, e.space_id, e.dimensions,
+                e.vector_blob, e.source_content_sha256, e.indexed_at_ms,
+                m.content AS memory_content, m.status AS memory_status
+            FROM memory_embeddings AS e
+            INNER JOIN memories AS m ON m.memory_id = e.memory_id
+            WHERE e.memory_id = ?1
+              AND e.provider_id = ?2
+              AND e.model_id = ?3
+              AND e.space_id = ?4
             "#,
         )
         .bind(memory_id.as_str())
@@ -4323,7 +4326,18 @@ impl MemoryVectorStore for SqliteSessionStore {
         .fetch_optional(&self.pool)
         .await
         .context("failed to read memory embedding")?;
-        row.map(memory_embedding_from_row).transpose()
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let status: String = row.try_get("memory_status")?;
+        let content: String = row.try_get("memory_content")?;
+        let digest: String = row.try_get("source_content_sha256")?;
+        if status != "active" || digest != memory_content_sha256(&content) {
+            return Ok(None);
+        }
+
+        Ok(Some(memory_embedding_from_row(row)?))
     }
 
     async fn search_memory_embeddings(
@@ -4539,6 +4553,44 @@ mod tests {
             importance: 4,
             created_at_ms: input.created_at_ms,
             expires_at_ms: input.expires_at_ms,
+        }
+    }
+
+    fn embedding_model() -> EmbeddingModel {
+        EmbeddingModel {
+            provider_id: "local-test".into(),
+            model_id: "tiny-embedding-v1".into(),
+            space_id: "local-test/tiny-embedding-v1".into(),
+            dimensions: 3,
+        }
+    }
+
+    fn memory_embedding(
+        memory: &MemoryRecord,
+        values: Vec<f32>,
+        indexed_at_ms: i64,
+    ) -> MemoryEmbedding {
+        MemoryEmbedding::new(
+            memory,
+            embedding_model(),
+            EmbeddingVector::new(values).unwrap(),
+            indexed_at_ms,
+        )
+        .unwrap()
+    }
+
+    fn memory_vector_query(
+        scope: MemorySearchScope,
+        query_values: Vec<f32>,
+        as_of_ms: i64,
+    ) -> MemoryVectorSearchQuery {
+        MemoryVectorSearchQuery {
+            scope,
+            model: embedding_model(),
+            query_vector: EmbeddingVector::new(query_values).unwrap(),
+            as_of_ms,
+            min_importance: None,
+            limit: 50,
         }
     }
 
@@ -4764,6 +4816,251 @@ mod tests {
                 .map(|item| item.memory.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["tie-a", "tie-b"]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_embeddings_survive_reopen_with_exact_model_and_vector_values() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("memory-embeddings.sqlite");
+        let options = SqliteStoreOptions::new(path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+        let memory = MemoryStore::create_memory(
+            &store,
+            new_memory(MemoryFixture {
+                id: "vector-memory",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Vector persistence",
+                content: "Astra stores memory vectors durably.",
+                tags: &["memory", "vector"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let embedding = memory_embedding(&memory, vec![0.25, -0.5, 0.75], 1_500);
+        let stored = MemoryVectorStore::upsert_memory_embedding(&store, embedding.clone())
+            .await
+            .unwrap();
+        assert_eq!(stored, embedding);
+
+        store.close().await;
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let loaded = MemoryVectorStore::get_memory_embedding(
+            &reopened,
+            MemoryId::new("vector-memory").unwrap(),
+            embedding_model(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(loaded, embedding);
+        assert_eq!(loaded.vector.values(), &[0.25, -0.5, 0.75]);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn semantic_search_enforces_namespaces_expiry_archive_and_stale_content() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let mut memories = Vec::new();
+        for (id, namespace, content, expires_at_ms) in [
+            (
+                "semantic-shared",
+                MemoryNamespace::Shared,
+                "Shared semantic memory.",
+                None,
+            ),
+            (
+                "semantic-agent-a",
+                MemoryNamespace::agent("agent-a").unwrap(),
+                "Private semantic memory for agent a.",
+                None,
+            ),
+            (
+                "semantic-agent-b",
+                MemoryNamespace::agent("agent-b").unwrap(),
+                "Private semantic memory for agent b.",
+                None,
+            ),
+            (
+                "semantic-expired",
+                MemoryNamespace::agent("agent-a").unwrap(),
+                "Expired semantic memory.",
+                Some(1_500),
+            ),
+        ] {
+            let memory = MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace,
+                    kind: MemoryKind::Fact,
+                    title: id,
+                    content,
+                    tags: &["semantic"],
+                    created_at_ms: 1_000,
+                    expires_at_ms,
+                }),
+            )
+            .await
+            .unwrap();
+            memories.push(memory);
+        }
+
+        for (index, memory) in memories.iter().enumerate() {
+            let vector = match index {
+                0 => vec![0.8, 0.6, 0.0],
+                1 => vec![1.0, 0.0, 0.0],
+                2 => vec![0.0, 1.0, 0.0],
+                _ => vec![0.9, 0.1, 0.0],
+            };
+            MemoryVectorStore::upsert_memory_embedding(
+                &store,
+                memory_embedding(memory, vector, 1_500),
+            )
+            .await
+            .unwrap();
+        }
+
+        let private = MemoryVectorStore::search_memory_embeddings(
+            &store,
+            memory_vector_query(
+                MemorySearchScope::agent("agent-a", false).unwrap(),
+                vec![1.0, 0.0, 0.0],
+                2_000,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].memory.id.as_str(), "semantic-agent-a");
+
+        let with_shared = MemoryVectorStore::search_memory_embeddings(
+            &store,
+            memory_vector_query(
+                MemorySearchScope::agent("agent-a", true).unwrap(),
+                vec![1.0, 0.0, 0.0],
+                2_000,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_shared.len(), 2);
+        assert_eq!(with_shared[0].memory.id.as_str(), "semantic-agent-a");
+        assert_eq!(with_shared[1].memory.id.as_str(), "semantic-shared");
+        assert!(with_shared
+            .iter()
+            .all(|item| item.memory.id.as_str() != "semantic-agent-b"
+                && item.memory.id.as_str() != "semantic-expired"));
+
+        // A content update does not delete history silently, but the prior
+        // vector is now stale and must not be returned by direct get or search.
+        MemoryStore::update_memory(
+            &store,
+            UpdateMemoryRequest {
+                id: MemoryId::new("semantic-agent-a").unwrap(),
+                expected_version: 1,
+                title: Some("Updated semantic memory".into()),
+                content: "The underlying content changed.".into(),
+                tags: vec!["semantic".into()],
+                confidence: 90,
+                importance: 4,
+                expires_at_ms: None,
+                updated_at_ms: 2_100,
+            },
+        )
+        .await
+        .unwrap();
+        let stale = MemoryVectorStore::get_memory_embedding(
+            &store,
+            MemoryId::new("semantic-agent-a").unwrap(),
+            embedding_model(),
+        )
+        .await
+        .unwrap();
+        assert!(stale.is_none());
+
+        let after_update = MemoryVectorStore::search_memory_embeddings(
+            &store,
+            memory_vector_query(
+                MemorySearchScope::agent("agent-a", true).unwrap(),
+                vec![1.0, 0.0, 0.0],
+                2_200,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after_update.len(), 1);
+        assert_eq!(after_update[0].memory.id.as_str(), "semantic-shared");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn embedding_upsert_rejects_stale_content_and_archived_memories() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let memory = MemoryStore::create_memory(
+            &store,
+            new_memory(MemoryFixture {
+                id: "stale-vector",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Stale vector",
+                content: "Original content.",
+                tags: &["memory"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let embedding = memory_embedding(&memory, vec![1.0, 0.0, 0.0], 1_500);
+
+        MemoryStore::update_memory(
+            &store,
+            UpdateMemoryRequest {
+                id: memory.id.clone(),
+                expected_version: 1,
+                title: Some("Changed".into()),
+                content: "Different content.".into(),
+                tags: vec!["memory".into()],
+                confidence: 90,
+                importance: 4,
+                expires_at_ms: None,
+                updated_at_ms: 2_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            MemoryVectorStore::upsert_memory_embedding(&store, embedding.clone())
+                .await
+                .is_err()
+        );
+
+        let current = MemoryStore::get_memory(&store, memory.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        MemoryStore::archive_memory(
+            &store,
+            ArchiveMemoryRequest {
+                id: current.id.clone(),
+                expected_version: current.version,
+                archived_at_ms: 2_500,
+            },
+        )
+        .await
+        .unwrap();
+        let archived_embedding = memory_embedding(&current, vec![0.0, 1.0, 0.0], 2_600);
+        assert!(
+            MemoryVectorStore::upsert_memory_embedding(&store, archived_embedding)
+                .await
+                .is_err()
         );
         store.close().await;
     }
@@ -5005,6 +5302,80 @@ mod tests {
         .await
         .unwrap();
         assert!(results.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn migrates_v7_database_to_v8_and_preserves_existing_memories() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v7-to-v8.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        create_schema_v7(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO memories (
+                memory_id, namespace_kind, agent_id, kind, title, content,
+                provenance_origin, provenance_reference, confidence, importance,
+                status, created_at_ms, updated_at_ms, expires_at_ms, version
+            ) VALUES (
+                'preexisting-memory', 'shared', NULL, 'fact', 'Legacy memory',
+                'A memory stored before the vector migration.',
+                'imported', 'legacy:memory', 88, 4, 'active', 1_000, 1_000, NULL, 1
+            )
+            "#,
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_tags(memory_id, tag) VALUES ('preexisting-memory', 'legacy')",
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(version, 7);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let migrated_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated_version, 8);
+        let memory = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("preexisting-memory").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(memory.content, "A memory stored before the vector migration.");
+        assert_eq!(memory.tags, vec!["legacy"]);
+
+        let vector_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'memory_embeddings'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(vector_table_exists);
         store.close().await;
     }
 
