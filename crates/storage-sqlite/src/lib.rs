@@ -4029,23 +4029,22 @@ impl MemoryStore for SqliteSessionStore {
             .map(memory_query_terms)
             .unwrap_or_default();
         for term in &search_terms {
-                builder.push(
-                    " AND (
-                        instr(lower(coalesce(title, '')), ",
-                );
-                builder
-                    .push_bind(&term)
-                    .push(") > 0 OR instr(lower(content), ")
-                    .push_bind(&term)
-                    .push(
-                        ") > 0 OR EXISTS (
-                        SELECT 1 FROM memory_tags AS query_tag
-                        WHERE query_tag.memory_id = memories.memory_id
-                          AND instr(query_tag.tag, ",
-                    )
-                    .push_bind(&term)
-                    .push(") > 0))");
-            }
+            builder.push(
+                " AND (
+                    instr(lower(coalesce(title, '')), ",
+            );
+            builder
+                .push_bind(term)
+                .push(") > 0 OR instr(lower(content), ")
+                .push_bind(term)
+                .push(
+                    ") > 0 OR EXISTS (
+                    SELECT 1 FROM memory_tags AS query_tag
+                    WHERE query_tag.memory_id = memories.memory_id
+                      AND instr(query_tag.tag, ",
+                )
+                .push_bind(term)
+                .push(") > 0))");
         }
 
         builder.push(" ORDER BY importance DESC, updated_at_ms DESC, memory_id ASC");
