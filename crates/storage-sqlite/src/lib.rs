@@ -2878,7 +2878,10 @@ mod tests {
         let path = directory.path().join("tool-ledger.sqlite");
         let options = SqliteStoreOptions::new(&path);
         let store = SqliteSessionStore::open(options.clone()).await.unwrap();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let started = tool_audit_event(
             "turn-1-tool-1",
@@ -2898,10 +2901,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unresolved.len(), 1);
-        assert_eq!(
-            unresolved[0].status,
-            ToolExecutionLedgerStatus::Started
-        );
+        assert_eq!(unresolved[0].status, ToolExecutionLedgerStatus::Started);
         assert!(unresolved[0].execution_started);
         assert_eq!(unresolved[0].first_seen_at_ms, 2_000);
 
@@ -2930,10 +2930,12 @@ mod tests {
             reconciled.resolution,
             Some(ToolExecutionResolution::ConfirmedCompleted)
         );
-        assert!(ToolExecutionLedger::list_unresolved_executions(&reopened, 10)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            ToolExecutionLedger::list_unresolved_executions(&reopened, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // The original logical call ID remains consumed after reconciliation.
         assert!(ToolAuditSink::record(&reopened, started).await.is_err());
@@ -2972,13 +2974,11 @@ mod tests {
         // Retrying the exact same terminal write is idempotent.
         ToolAuditSink::record(&store, completed).await.unwrap();
 
-        let record = ToolExecutionLedger::get_execution(
-            &store,
-            ToolCallId::new("turn-2-tool-1").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let record =
+            ToolExecutionLedger::get_execution(&store, ToolCallId::new("turn-2-tool-1").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(record.status, ToolExecutionLedgerStatus::Completed);
         assert_eq!(record.duration_ms, Some(125));
 
@@ -3001,17 +3001,14 @@ mod tests {
             false,
         );
         ToolAuditSink::record(&store, denied).await.unwrap();
-        let record = ToolExecutionLedger::get_execution(
-            &store,
-            ToolCallId::new("turn-3-tool-1").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let record =
+            ToolExecutionLedger::get_execution(&store, ToolCallId::new("turn-3-tool-1").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
 
         assert_eq!(record.status, ToolExecutionLedgerStatus::Denied);
         assert!(!record.execution_started);
         assert_eq!(record.failure_code, Some(ToolErrorCode::PolicyDenied));
     }
-
 }
