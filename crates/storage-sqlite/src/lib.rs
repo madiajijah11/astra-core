@@ -4806,11 +4806,11 @@ mod tests {
         );
         stale_started.turn_id = Some(turn_id.clone());
         stale_started.fencing_token = Some(old_lease.fencing_token);
-        assert!(ToolAuditSink::record(store.as_ref(), stale_started)
+        assert!(ToolAuditSink::record(&store, stale_started)
             .await
             .is_err());
         assert!(
-            ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
+            ToolExecutionLedger::get_execution(&store, call_id.clone())
                 .await
                 .unwrap()
                 .is_none()
@@ -4826,7 +4826,7 @@ mod tests {
         );
         unbound_call.turn_id = Some(turn_id.clone());
         unbound_call.fencing_token = Some(current_lease.fencing_token);
-        assert!(ToolAuditSink::record(store.as_ref(), unbound_call)
+        assert!(ToolAuditSink::record(&store, unbound_call)
             .await
             .is_err());
 
@@ -4841,7 +4841,7 @@ mod tests {
         wrong_owner.turn_id = Some(turn_id.clone());
         wrong_owner.fencing_token = Some(current_lease.fencing_token);
         wrong_owner.agent_id = "different-agent".into();
-        assert!(ToolAuditSink::record(store.as_ref(), wrong_owner)
+        assert!(ToolAuditSink::record(&store, wrong_owner)
             .await
             .is_err());
 
@@ -4855,26 +4855,26 @@ mod tests {
         );
         current_started.turn_id = Some(turn_id);
         current_started.fencing_token = Some(current_lease.fencing_token);
-        ToolAuditSink::record(store.as_ref(), current_started)
+        ToolAuditSink::record(&store, current_started)
             .await
             .unwrap();
 
         assert!(ToolExecutionLedger::mark_interrupted_with_lease(
-            store.as_ref(),
+            &store,
             call_id.clone(),
             2_250,
             old_lease,
         )
         .await
         .is_err());
-        let still_started = ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
+        let still_started = ToolExecutionLedger::get_execution(&store, call_id.clone())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(still_started.status, ToolExecutionLedgerStatus::Started);
 
         let interrupted = ToolExecutionLedger::mark_interrupted_with_lease(
-            store.as_ref(),
+            &store,
             call_id.clone(),
             2_250,
             current_lease,
