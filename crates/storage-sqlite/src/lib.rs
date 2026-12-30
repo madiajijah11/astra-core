@@ -2264,7 +2264,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -2808,4 +2808,210 @@ mod tests {
             .with_busy_timeout(Duration::ZERO);
         assert!(SqliteSessionStore::open(invalid).await.is_err());
     }
+
+    fn tool_audit_event(
+        call_id: &str,
+        kind: ToolAuditEventKind,
+        occurred_at_ms: u64,
+        duration_ms: Option<u64>,
+        failure_code: Option<ToolErrorCode>,
+        execution_started: bool,
+    ) -> ToolAuditEvent {
+        ToolAuditEvent {
+            call_id: ToolCallId::new(call_id).unwrap(),
+            tool_id: ToolId::new("payments.capture").unwrap(),
+            agent_id: "assistant".into(),
+            session_id: Some(SessionId::new("session-1").unwrap()),
+            kind,
+            occurred_at_ms,
+            duration_ms,
+            failure_code,
+            execution_started,
+        }
+    }
+
+    #[tokio::test]
+    async fn migrates_v2_database_to_v3_tool_ledger_without_losing_turns() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v2-to-v3.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 2);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let ledger_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'tool_execution_ledger'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(version, 3);
+        assert!(ledger_table_exists);
+        let legacy_session = store
+            .get_session(SessionId::new("legacy-session").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_session.title.as_deref(), Some("Legacy"));
+    }
+
+    #[tokio::test]
+    async fn durable_tool_ledger_survives_restart_and_reconciles_unknown_execution() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("tool-ledger.sqlite");
+        let options = SqliteStoreOptions::new(&path);
+        let store = SqliteSessionStore::open(options.clone()).await.unwrap();
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let started = tool_audit_event(
+            "turn-1-tool-1",
+            ToolAuditEventKind::Started,
+            2_000,
+            None,
+            None,
+            true,
+        );
+        ToolAuditSink::record(&store, started.clone())
+            .await
+            .unwrap();
+        store.close().await;
+
+        let reopened = SqliteSessionStore::open(options).await.unwrap();
+        let unresolved = ToolExecutionLedger::list_unresolved_executions(&reopened, 10)
+            .await
+            .unwrap();
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(
+            unresolved[0].status,
+            ToolExecutionLedgerStatus::Started
+        );
+        assert!(unresolved[0].execution_started);
+        assert_eq!(unresolved[0].first_seen_at_ms, 2_000);
+
+        let unknown = ToolExecutionLedger::mark_interrupted(
+            &reopened,
+            ToolCallId::new("turn-1-tool-1").unwrap(),
+            2_500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(unknown.status, ToolExecutionLedgerStatus::Unknown);
+
+        let reconciled = ToolExecutionLedger::reconcile_unknown(
+            &reopened,
+            ToolCallId::new("turn-1-tool-1").unwrap(),
+            ToolExecutionResolution::ConfirmedCompleted,
+            3_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reconciled.status,
+            ToolExecutionLedgerStatus::ReconciledCompleted
+        );
+        assert_eq!(
+            reconciled.resolution,
+            Some(ToolExecutionResolution::ConfirmedCompleted)
+        );
+        assert!(ToolExecutionLedger::list_unresolved_executions(&reopened, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The original logical call ID remains consumed after reconciliation.
+        assert!(ToolAuditSink::record(&reopened, started).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn durable_tool_ledger_finalizes_started_calls_and_rejects_duplicate_starts() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let started = tool_audit_event(
+            "turn-2-tool-1",
+            ToolAuditEventKind::Started,
+            4_000,
+            None,
+            None,
+            true,
+        );
+        ToolAuditSink::record(&store, started.clone())
+            .await
+            .unwrap();
+
+        let completed = tool_audit_event(
+            "turn-2-tool-1",
+            ToolAuditEventKind::Completed,
+            4_125,
+            Some(125),
+            None,
+            true,
+        );
+        ToolAuditSink::record(&store, completed.clone())
+            .await
+            .unwrap();
+
+        // Retrying the exact same terminal write is idempotent.
+        ToolAuditSink::record(&store, completed).await.unwrap();
+
+        let record = ToolExecutionLedger::get_execution(
+            &store,
+            ToolCallId::new("turn-2-tool-1").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Completed);
+        assert_eq!(record.duration_ms, Some(125));
+
+        // A repeated Started event cannot invoke the handler again.
+        assert!(ToolAuditSink::record(&store, started).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn durable_tool_ledger_records_pre_execution_denials_without_starting_them() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store.create_session(new_session("session-1")).await.unwrap();
+
+        let denied = tool_audit_event(
+            "turn-3-tool-1",
+            ToolAuditEventKind::Denied,
+            5_000,
+            None,
+            Some(ToolErrorCode::PolicyDenied),
+            false,
+        );
+        ToolAuditSink::record(&store, denied).await.unwrap();
+        let record = ToolExecutionLedger::get_execution(
+            &store,
+            ToolCallId::new("turn-3-tool-1").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Denied);
+        assert!(!record.execution_started);
+        assert_eq!(record.failure_code, Some(ToolErrorCode::PolicyDenied));
+    }
+
 }
