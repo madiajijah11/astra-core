@@ -3801,10 +3801,10 @@ impl MemoryStore for SqliteSessionStore {
         let row = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
         ))
-            .bind(id.as_str())
-            .fetch_optional(&self.pool)
-            .await
-            .context("failed to read memory record")?;
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read memory record")?;
         let Some(row) = row else {
             return Ok(None);
         };
