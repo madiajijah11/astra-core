@@ -146,7 +146,7 @@ pub struct ModelToolDefinition {
 }
 
 /// One function call returned by a model.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelToolCall {
     pub id: String,
     pub name: String,
@@ -154,7 +154,7 @@ pub struct ModelToolCall {
 }
 
 /// One normalized result sent back to the model for a previous tool call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelToolResult {
     pub tool_call_id: String,
     pub name: String,
@@ -162,7 +162,7 @@ pub struct ModelToolResult {
 }
 
 /// Assistant tool-call message and its corresponding tool results.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelToolExchange {
     pub assistant_content: String,
     pub tool_calls: Vec<ModelToolCall>,

@@ -19,7 +19,9 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use crate::{AgentId, SessionId};
+use crate::{
+    AgentId, FinishReason, ModelToolCall, ModelToolResult, SessionId, TokenUsage, TurnId,
+};
 
 const MAX_TOOL_IDENTIFIER_BYTES: usize = 128;
 const MAX_TOOL_TIMEOUT_MS: u64 = 300_000;
@@ -495,6 +497,175 @@ pub enum ToolAuditEventKind {
     Interrupted,
 }
 
+const MAX_CHECKPOINT_ARGUMENT_BYTES: usize = 1_048_576;
+const MAX_CHECKPOINT_CONTENT_BYTES: usize = 4_194_304;
+const MAX_CHECKPOINT_ASSISTANT_BYTES: usize = 1_048_576;
+const MAX_CHECKPOINT_CALLS_PER_BATCH: usize = 8;
+
+/// One fully validated model call and its deterministic Astra execution identity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCheckpointCall {
+    pub ordinal: u32,
+    pub execution_call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub model_call: ModelToolCall,
+}
+
+impl ToolCheckpointCall {
+    fn validate(&self, turn_id: &TurnId) -> Result<()> {
+        if self.ordinal == 0 {
+            bail!("tool checkpoint call ordinal must be positive");
+        }
+        let expected_id = format!("{}-tool-{}", turn_id.as_str(), self.ordinal);
+        if self.execution_call_id.as_str() != expected_id {
+            bail!("tool checkpoint execution ID does not match its turn and ordinal");
+        }
+        ToolCallId::new(self.execution_call_id.as_str())?;
+        ToolId::new(self.tool_id.as_str())?;
+        ToolCallId::new(self.model_call.id.clone())?;
+        if self.model_call.name.trim().is_empty()
+            || self.model_call.name.len() > MAX_TOOL_IDENTIFIER_BYTES
+            || !self.model_call.name.is_ascii()
+        {
+            bail!("tool checkpoint model function name is invalid");
+        }
+        if !self.model_call.arguments.is_object()
+            || serde_json::to_vec(&self.model_call.arguments)?.len() > MAX_CHECKPOINT_ARGUMENT_BYTES
+        {
+            bail!("tool checkpoint arguments are invalid or too large");
+        }
+        Ok(())
+    }
+}
+
+/// Immutable, validated tool-call batch persisted before the first handler dispatch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolBatchCheckpoint {
+    pub turn_id: TurnId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub round_index: u32,
+    pub assistant_content: String,
+    pub finish_reason: FinishReason,
+    pub usage: Option<TokenUsage>,
+    pub calls: Vec<ToolCheckpointCall>,
+    pub created_at_ms: u64,
+}
+
+impl ToolBatchCheckpoint {
+    pub fn validate(&self) -> Result<()> {
+        TurnId::new(self.turn_id.as_str())?;
+        validate_tool_identifier(&self.agent_id, "agent_id")?;
+        if let Some(session_id) = &self.session_id {
+            SessionId::new(session_id.as_str())?;
+        }
+        if self.round_index == 0 || self.calls.is_empty()
+            || self.calls.len() > MAX_CHECKPOINT_CALLS_PER_BATCH
+        {
+            bail!("tool checkpoint batch round or call count is invalid");
+        }
+        if self.assistant_content.len() > MAX_CHECKPOINT_ASSISTANT_BYTES {
+            bail!("tool checkpoint assistant content is too large");
+        }
+        if self.created_at_ms > i64::MAX as u64 {
+            bail!("tool checkpoint timestamp exceeds SQLite integer range");
+        }
+        let mut expected_ordinal = self.calls[0].ordinal;
+        let mut model_ids = BTreeSet::new();
+        let mut execution_ids = BTreeSet::new();
+        for call in &self.calls {
+            call.validate(&self.turn_id)?;
+            if call.ordinal != expected_ordinal {
+                bail!("tool checkpoint ordinals must be contiguous");
+            }
+            expected_ordinal = expected_ordinal
+                .checked_add(1)
+                .context("tool checkpoint ordinal overflowed")?;
+            if !model_ids.insert(call.model_call.id.clone())
+                || !execution_ids.insert(call.execution_call_id.clone())
+            {
+                bail!("tool checkpoint contains duplicate call IDs");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Result durably committed in the same transaction as its ledger Completed state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResultCheckpoint {
+    pub turn_id: TurnId,
+    pub round_index: u32,
+    pub ordinal: u32,
+    pub execution_call_id: ToolCallId,
+    pub result: ModelToolResult,
+    pub checkpointed_at_ms: u64,
+}
+
+impl ToolResultCheckpoint {
+    pub fn validate_against(&self, batch: &ToolBatchCheckpoint) -> Result<()> {
+        if self.turn_id != batch.turn_id || self.round_index != batch.round_index {
+            bail!("tool result checkpoint does not belong to its batch");
+        }
+        let call = batch
+            .calls
+            .iter()
+            .find(|call| call.ordinal == self.ordinal)
+            .context("tool result checkpoint references an unknown call ordinal")?;
+        if call.execution_call_id != self.execution_call_id
+            || call.model_call.id != self.result.tool_call_id
+            || call.model_call.name != self.result.name
+        {
+            bail!("tool result checkpoint identity does not match its model call");
+        }
+        if self.result.content.len() > MAX_CHECKPOINT_CONTENT_BYTES
+            || self.checkpointed_at_ms > i64::MAX as u64
+        {
+            bail!("tool result checkpoint content or timestamp is invalid");
+        }
+        serde_json::from_str::<serde_json::Value>(&self.result.content)
+            .context("tool result checkpoint content must be valid JSON")?;
+        Ok(())
+    }
+}
+
+/// A stored batch and every result checkpoint committed so far.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolBatchCheckpointState {
+    pub batch: ToolBatchCheckpoint,
+    pub results: Vec<ToolResultCheckpoint>,
+}
+
+impl ToolBatchCheckpointState {
+    pub fn validate(&self) -> Result<()> {
+        self.batch.validate()?;
+        let mut ordinals = BTreeSet::new();
+        let mut call_ids = BTreeSet::new();
+        for result in &self.results {
+            result.validate_against(&self.batch)?;
+            if !ordinals.insert(result.ordinal) || !call_ids.insert(result.execution_call_id.clone()) {
+                bail!("tool checkpoint batch contains duplicate results");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn result_for(&self, ordinal: u32) -> Option<&ToolResultCheckpoint> {
+        self.results.iter().find(|result| result.ordinal == ordinal)
+    }
+}
+
+/// Context attached to one ToolEngine invocation so completion and output can
+/// be checkpointed atomically by the audit/storage adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolExecutionCheckpointContext {
+    pub turn_id: TurnId,
+    pub round_index: u32,
+    pub ordinal: u32,
+    pub model_tool_call_id: String,
+    pub model_tool_name: String,
+}
+
 /// Sanitized event. Input and output payloads, credentials, and raw diagnostics
 /// are deliberately excluded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -528,6 +699,29 @@ pub trait ToolAuditSink: Send + Sync {
         _call_id: ToolCallId,
     ) -> Result<Option<ToolExecutionLedgerRecord>> {
         bail!("tool audit sink does not support execution lookup");
+    }
+
+    /// Persist a validated call batch before dispatch. Repeating the identical
+    /// batch is idempotent; changing an existing batch is rejected.
+    async fn save_tool_batch_checkpoint(&self, _batch: ToolBatchCheckpoint) -> Result<()> {
+        bail!("tool audit sink does not support durable batch checkpoints");
+    }
+
+    /// Load durable batches and the results atomically committed for a turn.
+    async fn list_tool_batch_checkpoints(
+        &self,
+        _turn_id: TurnId,
+    ) -> Result<Vec<ToolBatchCheckpointState>> {
+        bail!("tool audit sink does not support durable checkpoint lookup");
+    }
+
+    /// Atomically record ledger completion and the matching tool result.
+    async fn record_completed_with_checkpoint(
+        &self,
+        _event: ToolAuditEvent,
+        _checkpoint: ToolResultCheckpoint,
+    ) -> Result<()> {
+        bail!("tool audit sink does not support atomic tool result checkpoints");
     }
 }
 
@@ -954,8 +1148,23 @@ pub trait ToolApprovalStore: Send + Sync {
 
 /// Bounded-purpose in-memory audit sink for tests and local development.
 #[derive(Default)]
+#[derive(Default)]
+struct InMemoryToolAuditState {
+    events: Vec<ToolAuditEvent>,
+    batches: BTreeMap<(TurnId, u32), ToolBatchCheckpoint>,
+    results: BTreeMap<ToolCallId, ToolResultCheckpoint>,
+}
+
 pub struct InMemoryToolAuditSink {
-    events: Mutex<Vec<ToolAuditEvent>>,
+    state: Mutex<InMemoryToolAuditState>,
+}
+
+impl Default for InMemoryToolAuditSink {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(InMemoryToolAuditState::default()),
+        }
+    }
 }
 
 impl InMemoryToolAuditSink {
@@ -964,14 +1173,14 @@ impl InMemoryToolAuditSink {
     }
 
     pub async fn events(&self) -> Vec<ToolAuditEvent> {
-        self.events.lock().await.clone()
+        self.state.lock().await.events.clone()
     }
 }
 
 #[async_trait]
 impl ToolAuditSink for InMemoryToolAuditSink {
     async fn record(&self, event: ToolAuditEvent) -> Result<()> {
-        self.events.lock().await.push(event);
+        self.state.lock().await.events.push(event);
         Ok(())
     }
 
@@ -979,9 +1188,9 @@ impl ToolAuditSink for InMemoryToolAuditSink {
         &self,
         call_id: ToolCallId,
     ) -> Result<Option<ToolExecutionLedgerRecord>> {
-        let events = self.events.lock().await;
+        let state = self.state.lock().await;
         let mut record: Option<ToolExecutionLedgerRecord> = None;
-        for event in events.iter().filter(|event| event.call_id == call_id) {
+        for event in state.events.iter().filter(|event| event.call_id == call_id) {
             match event.kind {
                 ToolAuditEventKind::Started => {
                     record = Some(ToolExecutionLedgerRecord {
@@ -1039,6 +1248,88 @@ impl ToolAuditSink for InMemoryToolAuditSink {
             record.validate()?;
         }
         Ok(record)
+    }
+
+    async fn save_tool_batch_checkpoint(&self, batch: ToolBatchCheckpoint) -> Result<()> {
+        batch.validate()?;
+        let mut state = self.state.lock().await;
+        let key = (batch.turn_id.clone(), batch.round_index);
+        match state.batches.get(&key) {
+            Some(existing) if existing == &batch => Ok(()),
+            Some(_) => bail!("tool checkpoint batch already exists with different content"),
+            None => {
+                state.batches.insert(key, batch);
+                Ok(())
+            }
+        }
+    }
+
+    async fn list_tool_batch_checkpoints(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<Vec<ToolBatchCheckpointState>> {
+        let state = self.state.lock().await;
+        let mut batches = Vec::new();
+        for batch in state.batches.values().filter(|batch| batch.turn_id == turn_id) {
+            let results = state
+                .results
+                .values()
+                .filter(|result| {
+                    result.turn_id == batch.turn_id && result.round_index == batch.round_index
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let checkpoint = ToolBatchCheckpointState {
+                batch: batch.clone(),
+                results,
+            };
+            checkpoint.validate()?;
+            batches.push(checkpoint);
+        }
+        Ok(batches)
+    }
+
+    async fn record_completed_with_checkpoint(
+        &self,
+        event: ToolAuditEvent,
+        checkpoint: ToolResultCheckpoint,
+    ) -> Result<()> {
+        if event.kind != ToolAuditEventKind::Completed || !event.execution_started {
+            bail!("atomic result checkpoint requires a Completed execution event");
+        }
+        let mut state = self.state.lock().await;
+        let batch = state
+            .batches
+            .get(&(checkpoint.turn_id.clone(), checkpoint.round_index))
+            .context("tool result checkpoint batch does not exist")?;
+        checkpoint.validate_against(batch)?;
+        if event.call_id != checkpoint.execution_call_id
+            || event.tool_id != batch.calls.iter()
+                .find(|call| call.ordinal == checkpoint.ordinal)
+                .context("tool checkpoint ordinal is missing")?.tool_id
+        {
+            bail!("completed audit event does not match the result checkpoint");
+        }
+        if !state.events.iter().any(|existing| {
+            existing.call_id == event.call_id && existing.kind == ToolAuditEventKind::Started
+        }) {
+            bail!("tool result checkpoint has no matching Started audit event");
+        }
+        if let Some(existing) = state.results.get(&checkpoint.execution_call_id) {
+            if existing == &checkpoint
+                && state.events.iter().any(|event| {
+                    event.call_id == checkpoint.execution_call_id
+                        && event.kind == ToolAuditEventKind::Completed
+                        && event.occurred_at_ms == checkpoint.checkpointed_at_ms
+                })
+            {
+                return Ok(());
+            }
+            bail!("tool result checkpoint already exists with different content");
+        }
+        state.results.insert(checkpoint.execution_call_id.clone(), checkpoint);
+        state.events.push(event);
+        Ok(())
     }
 }
 
@@ -1130,6 +1421,29 @@ impl ToolEngine {
             }
         }
         Ok(())
+    }
+
+    /// Store a complete validated model tool-call batch before any handler runs.
+    pub async fn save_tool_batch_checkpoint(&self, batch: ToolBatchCheckpoint) -> Result<()> {
+        batch.validate()?;
+        self.audit.save_tool_batch_checkpoint(batch).await
+    }
+
+    /// Load the checkpointed batches for a pending turn in deterministic order.
+    pub async fn list_tool_batch_checkpoints(
+        &self,
+        turn_id: TurnId,
+    ) -> Result<Vec<ToolBatchCheckpointState>> {
+        let batches = self.audit.list_tool_batch_checkpoints(turn_id).await?;
+        let mut previous_round = 0;
+        for batch in &batches {
+            batch.validate()?;
+            if batch.batch.round_index <= previous_round {
+                bail!("tool checkpoint rounds are not strictly increasing");
+            }
+            previous_round = batch.batch.round_index;
+        }
+        Ok(batches)
     }
 
     /// Create a durable approval request for one side-effecting invocation.
@@ -1293,7 +1607,17 @@ impl ToolEngine {
         &self,
         request: ToolExecutionRequest,
     ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
-        self.execute_internal(request, None).await
+        self.execute_internal(request, None, None).await
+    }
+
+    /// Execute a tool whose successful output must be committed atomically with
+    /// its Completed audit transition.
+    pub async fn execute_with_checkpoint(
+        &self,
+        request: ToolExecutionRequest,
+        checkpoint: ToolExecutionCheckpointContext,
+    ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
+        self.execute_internal(request, None, Some(checkpoint)).await
     }
 
     /// Execute a side-effecting tool after consuming one matching, unexpired,
@@ -1304,7 +1628,7 @@ impl ToolEngine {
         request: ToolExecutionRequest,
         approval_id: ToolApprovalId,
     ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
-        self.execute_internal(request, Some((approval_id, current_unix_time_ms())))
+        self.execute_internal(request, Some((approval_id, current_unix_time_ms())), None)
             .await
     }
 
@@ -1312,6 +1636,7 @@ impl ToolEngine {
         &self,
         request: ToolExecutionRequest,
         approval: Option<(ToolApprovalId, u64)>,
+        checkpoint_context: Option<ToolExecutionCheckpointContext>,
     ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
         if ToolId::new(request.tool_id.as_str()).is_err()
             || ToolCallId::new(request.context.call_id.as_str()).is_err()
@@ -1568,18 +1893,34 @@ impl ToolEngine {
         }
 
         let duration_ms = elapsed_ms(started);
-        self.record_event(
-            audit_event(
-                &request.context,
-                &request.tool_id,
-                ToolAuditEventKind::Completed,
-                Some(duration_ms),
-                None,
-                true,
-            ),
+        let completed_event = audit_event(
+            &request.context,
+            &request.tool_id,
+            ToolAuditEventKind::Completed,
+            Some(duration_ms),
+            None,
             true,
-        )
-        .await?;
+        );
+        if let Some(context) = checkpoint_context {
+            let checkpoint = ToolResultCheckpoint {
+                turn_id: context.turn_id,
+                round_index: context.round_index,
+                ordinal: context.ordinal,
+                execution_call_id: request.context.call_id.clone(),
+                result: ModelToolResult {
+                    tool_call_id: context.model_tool_call_id,
+                    name: context.model_tool_name,
+                    content: String::from_utf8(output_bytes).map_err(|_| {
+                        ToolExecutionError::new(ToolErrorCode::ExecutionFailed, true)
+                    })?,
+                },
+                checkpointed_at_ms: current_unix_time_ms(),
+            };
+            self.record_completed_with_checkpoint(completed_event, checkpoint)
+                .await?;
+        } else {
+            self.record_event(completed_event, true).await?;
+        }
         in_flight.complete();
 
         Ok(ToolExecutionResult {
@@ -1588,6 +1929,25 @@ impl ToolEngine {
             output,
             duration_ms,
         })
+    }
+
+    async fn record_completed_with_checkpoint(
+        &self,
+        event: ToolAuditEvent,
+        checkpoint: ToolResultCheckpoint,
+    ) -> std::result::Result<(), ToolExecutionError> {
+        match tokio::time::timeout(
+            AUDIT_WRITE_TIMEOUT,
+            self.audit.record_completed_with_checkpoint(event, checkpoint),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(ToolExecutionError::new(
+                ToolErrorCode::AuditUnavailable,
+                true,
+            )),
+        }
     }
 
     async fn record_failure(

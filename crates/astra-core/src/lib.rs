@@ -31,10 +31,12 @@ pub use tools::{
     ToolAllowlistPolicy, ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId,
     ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError,
     ToolApprovalStoreErrorCode, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolCallId,
-    ToolDefinition, ToolDiscoveryRequest, ToolEngine, ToolErrorCode, ToolExecutionClass,
-    ToolExecutionContext, ToolExecutionError, ToolExecutionLedger, ToolExecutionLedgerRecord,
-    ToolExecutionLedgerStatus, ToolExecutionRequest, ToolExecutionResolution, ToolExecutionResult,
-    ToolHandler, ToolId, ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolRegistry,
+    ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCheckpointCall, ToolDefinition,
+    ToolDiscoveryRequest, ToolEngine, ToolErrorCode, ToolExecutionCheckpointContext,
+    ToolExecutionClass, ToolExecutionContext, ToolExecutionError, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionRequest,
+    ToolExecutionResolution, ToolExecutionResult, ToolHandler, ToolId, ToolPolicy,
+    ToolPolicyDecision, ToolPolicyRequest, ToolRegistry, ToolResultCheckpoint,
 };
 
 pub use sessions::{
