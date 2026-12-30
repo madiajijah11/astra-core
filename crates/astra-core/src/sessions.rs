@@ -1735,6 +1735,7 @@ mod tests {
                     input_tokens: 12,
                     output_tokens: 5,
                 }),
+                tool_calls: Vec::new(),
             })
         }
 

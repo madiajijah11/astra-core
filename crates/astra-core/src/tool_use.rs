@@ -6,12 +6,12 @@
 //! excluded until a durable execution ledger can make crash recovery safe.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage, ModelToolDefinition,
-    ModelToolExchange, ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolEngine,
-    ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage, ModelToolCall,
+    ModelToolDefinition, ModelToolExchange, ModelToolResult, SessionId, TokenUsage,
+    ToolCallId, ToolEngine, ToolErrorCode, ToolExecutionContext, ToolExecutionRequest,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{
     collections::{BTreeMap, HashSet},
     sync::Arc,
@@ -123,6 +123,7 @@ impl AgentToolUseService {
     pub async fn run(&self, request: AgentToolUseRequest) -> Result<AgentToolUseResponse> {
         let history_request = request.to_history_request();
         history_request.validate()?;
+        let timeout_agent_id = history_request.agent_id.clone();
         let timeout_seconds = self
             .engine
             .agent_timeout_seconds(&request.agent_id)
@@ -137,7 +138,7 @@ impl AgentToolUseService {
         .with_context(|| {
             format!(
                 "agent '{}' exceeded its {} second total tool-use timeout",
-                history_request.agent_id, timeout_seconds
+                timeout_agent_id, timeout_seconds
             )
         })?
     }
@@ -180,9 +181,8 @@ impl AgentToolUseService {
         let mut tool_calls_executed = 0_u32;
         let mut total_usage = TokenUsage::default();
         let mut has_usage = false;
-        let mut final_execution = None;
 
-        loop {
+        let mut execution = loop {
             let step = self
                 .engine
                 .run_tool_model_step(
@@ -206,8 +206,7 @@ impl AgentToolUseService {
                 if step.execution.output.trim().is_empty() {
                     bail!("agent returned an empty final response after tool orchestration");
                 }
-                final_execution = Some(step.execution);
-                break;
+                break step.execution;
             }
 
             if tool_rounds >= self.config.max_tool_rounds {
@@ -311,9 +310,7 @@ impl AgentToolUseService {
             tool_calls_requested = tool_calls_requested.saturating_add(requested_this_round);
         }
 
-        let mut execution = final_execution.ok_or_else(|| {
-            anyhow!("tool orchestration ended without a final assistant response")
-        })?;
+        };
         execution.duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         execution.usage = has_usage.then_some(total_usage);
 
@@ -335,7 +332,7 @@ mod tests {
         ToolDefinition, ToolEngine, ToolExecutionClass, ToolHandler, ToolId, ToolPolicy,
         ToolRegistry,
     };
-    use anyhow::{bail, Result};
+    use anyhow::Result;
     use async_trait::async_trait;
     use serde_json::{json, Value};
     use std::collections::VecDeque;
