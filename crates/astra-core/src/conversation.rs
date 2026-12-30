@@ -242,7 +242,6 @@ impl ConversationService {
         Ok(())
     }
 
-
     /// Execute a conversation turn, persisting the user input before model execution
     /// and the assistant result atomically with the completed turn.
     ///
