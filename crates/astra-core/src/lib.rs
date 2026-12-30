@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod conversation;
 pub mod events;
+pub mod memory;
 pub mod recovery;
 pub mod runtime;
 pub mod sessions;
@@ -50,4 +51,12 @@ pub use sessions::{
     FailTurnRequest, MessageId, MessageListQuery, NewConversationMessage, NewSession,
     PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
     TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
+};
+
+pub use memory::{
+    InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance, MemoryRecord, MemorySearchQuery,
+    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
+    NewMemory, UpdateMemoryRequest, ArchiveMemoryRequest, MAX_MEMORY_CONTENT_BYTES,
+    MAX_MEMORY_SEARCH_RESULTS,
 };
