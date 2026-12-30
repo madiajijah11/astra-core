@@ -6,11 +6,11 @@
 
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
 use crate::{
-    ConversationTurn, ConversationTurnLease, ConversationTurnStore, PendingTurnQuery, TurnId,
-    ToolCallId, ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
+    ConversationTurn, ConversationTurnLease, ConversationTurnStore, PendingTurnQuery, ToolCallId,
+    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, TurnId,
 };
+use anyhow::{bail, Context, Result};
 
 /// Maximum deterministic tool-call ordinals reserved by one conversation turn.
 pub const MAX_TOOL_CALLS_PER_TURN: u32 = 32;
