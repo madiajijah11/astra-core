@@ -4851,6 +4851,20 @@ mod tests {
             .await
             .unwrap();
 
+        let mut stale_completed = tool_audit_event(
+            call_id.as_str(),
+            ToolAuditEventKind::Completed,
+            2_250,
+            Some(50),
+            None,
+            true,
+        );
+        stale_completed.turn_id = Some(old_lease.turn_id.clone());
+        stale_completed.fencing_token = Some(old_lease.fencing_token);
+        assert!(ToolAuditSink::record(&store, stale_completed)
+            .await
+            .is_err());
+
         assert!(ToolExecutionLedger::mark_interrupted_with_lease(
             &store,
             call_id.clone(),
