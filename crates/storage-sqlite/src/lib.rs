@@ -3816,7 +3816,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -4552,9 +4552,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v4_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v5_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("v3-to-v4.sqlite");
+        let path = directory.path().join("v3-to-v5.sqlite");
         let legacy = create_v1_database(&path, false).await;
         let mut transaction = legacy.begin().await.unwrap();
         create_schema_v2(&mut transaction).await.unwrap();
@@ -4582,7 +4582,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
@@ -4601,5 +4601,15 @@ mod tests {
         .await
         .unwrap();
         assert!(approval_table_exists);
+
+        let checkpoint_tables_exist: bool = sqlx::query_scalar(
+            "SELECT
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_execution_batches')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_execution_results')",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(checkpoint_tables_exist);
     }
 }
