@@ -5356,14 +5356,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(migrated_version, 8);
-        let memory = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("preexisting-memory").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(memory.content, "A memory stored before the vector migration.");
+        let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            memory.content,
+            "A memory stored before the vector migration."
+        );
         assert_eq!(memory.tags, vec!["legacy"]);
 
         let vector_table_exists: bool = sqlx::query_scalar(
