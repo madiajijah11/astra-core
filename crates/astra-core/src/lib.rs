@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod conversation;
 pub mod events;
+pub mod embeddings;
 pub mod memory;
 pub mod recovery;
 pub mod runtime;
@@ -59,4 +60,10 @@ pub use memory::{
     MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchResult, MemorySearchScope,
     MemoryStatus, MemoryStore, NewMemory, UpdateMemoryRequest, MAX_MEMORY_CONTENT_BYTES,
     MAX_MEMORY_SEARCH_RESULTS,
+};
+
+pub use embeddings::{
+    cosine_similarity, EmbeddingEngine, EmbeddingModel, EmbeddingProvider,
+    EmbeddingPurpose, EmbeddingRequest, EmbeddingResponse, EmbeddingVector,
+    MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
 };
