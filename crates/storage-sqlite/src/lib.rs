@@ -3567,6 +3567,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn durable_interrupted_tool_execution_transitions_started_to_unknown() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+
+        let started = tool_audit_event(
+            "turn-interrupted-tool-1",
+            ToolAuditEventKind::Started,
+            8_000,
+            None,
+            None,
+            true,
+        );
+        ToolAuditSink::record(&store, started.clone())
+            .await
+            .unwrap();
+
+        let interrupted = tool_audit_event(
+            "turn-interrupted-tool-1",
+            ToolAuditEventKind::Interrupted,
+            8_125,
+            None,
+            None,
+            true,
+        );
+        ToolAuditSink::record(&store, interrupted.clone())
+            .await
+            .unwrap();
+        ToolAuditSink::record(&store, interrupted)
+            .await
+            .unwrap();
+
+        let record = ToolAuditSink::lookup_execution(
+            &store,
+            ToolCallId::new("turn-interrupted-tool-1").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.status, ToolExecutionLedgerStatus::Unknown);
+        assert!(record.execution_started);
+        assert_eq!(record.updated_at_ms, 8_125);
+        assert!(record.failure_code.is_none());
+        assert!(record.resolution.is_none());
+
+        // The stable execution ID remains consumed after interruption.
+        assert!(ToolAuditSink::record(&store, started).await.is_err());
+    }
+
+    #[tokio::test]
     async fn durable_tool_ledger_records_pre_execution_denials_without_starting_them() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
