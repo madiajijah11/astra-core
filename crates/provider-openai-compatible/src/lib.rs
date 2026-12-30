@@ -617,52 +617,51 @@ fn parse_stream_frame(frame: &str) -> Result<Option<ParsedStreamFrame>> {
     let payload: ChatCompletionStreamChunk =
         serde_json::from_str(frame).context("provider returned an invalid SSE JSON frame")?;
 
-    let (delta, tool_call_deltas, finish_reason) =
-        match payload.choices.into_iter().next() {
-            Some(choice) => {
-                let delta = choice.delta;
-                let content = delta.as_ref().and_then(|delta| delta.content.clone());
-                let tool_call_deltas = delta
-                    .map(|delta| {
-                        delta
-                            .tool_calls
-                            .into_iter()
-                            .map(|call| {
-                                if call
-                                    .call_type
-                                    .as_deref()
-                                    .is_some_and(|kind| kind != "function")
-                                {
-                                    bail!("provider returned an unsupported streaming tool-call type");
-                                }
-                                if call.index >= 32 {
-                                    bail!("provider streaming tool-call index exceeded the maximum");
-                                }
-                                let function = call.function;
-                                Ok(ModelToolCallDelta {
-                                    index: call.index,
-                                    id: call.id,
-                                    name: function.as_ref().and_then(|function| function.name.clone()),
-                                    arguments_delta: function
-                                        .and_then(|function| function.arguments)
-                                        .unwrap_or_default(),
-                                })
+    let (delta, tool_call_deltas, finish_reason) = match payload.choices.into_iter().next() {
+        Some(choice) => {
+            let delta = choice.delta;
+            let content = delta.as_ref().and_then(|delta| delta.content.clone());
+            let tool_call_deltas = delta
+                .map(|delta| {
+                    delta
+                        .tool_calls
+                        .into_iter()
+                        .map(|call| {
+                            if call
+                                .call_type
+                                .as_deref()
+                                .is_some_and(|kind| kind != "function")
+                            {
+                                bail!("provider returned an unsupported streaming tool-call type");
+                            }
+                            if call.index >= 32 {
+                                bail!("provider streaming tool-call index exceeded the maximum");
+                            }
+                            let function = call.function;
+                            Ok(ModelToolCallDelta {
+                                index: call.index,
+                                id: call.id,
+                                name: function.as_ref().and_then(|function| function.name.clone()),
+                                arguments_delta: function
+                                    .and_then(|function| function.arguments)
+                                    .unwrap_or_default(),
                             })
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .transpose()?
-                    .unwrap_or_default();
-                (
-                    content,
-                    tool_call_deltas,
-                    choice
-                        .finish_reason
-                        .as_deref()
-                        .map(|reason| normalize_finish_reason(Some(reason))),
-                )
-            }
-            None => (None, Vec::new(), None),
-        };
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .transpose()?
+                .unwrap_or_default();
+            (
+                content,
+                tool_call_deltas,
+                choice
+                    .finish_reason
+                    .as_deref()
+                    .map(|reason| normalize_finish_reason(Some(reason))),
+            )
+        }
+        None => (None, Vec::new(), None),
+    };
     let usage = payload.usage.map(|usage| TokenUsage {
         input_tokens: usage.prompt_tokens,
         output_tokens: usage.completion_tokens,
