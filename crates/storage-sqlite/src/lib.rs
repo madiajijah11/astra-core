@@ -338,6 +338,8 @@ async fn create_schema_v3(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         CREATE TABLE tool_execution_ledger (
             call_id TEXT PRIMARY KEY NOT NULL,
             tool_id TEXT NOT NULL CHECK(length(tool_id) BETWEEN 1 AND 128),
+            tool_name TEXT NOT NULL CHECK(length(trim(tool_name)) BETWEEN 1 AND 128),
+            summary TEXT NOT NULL CHECK(length(trim(summary)) BETWEEN 1 AND 512),
             agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
             session_id TEXT,
             status TEXT NOT NULL CHECK(status IN (
@@ -423,7 +425,10 @@ async fn create_schema_v4(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
                 'pending', 'approved', 'rejected', 'expired', 'consumed'
             )),
             requested_at_ms INTEGER NOT NULL CHECK(requested_at_ms >= 0),
-            expires_at_ms INTEGER NOT NULL CHECK(expires_at_ms > requested_at_ms),
+            expires_at_ms INTEGER NOT NULL CHECK(
+                expires_at_ms > requested_at_ms
+                AND expires_at_ms - requested_at_ms <= 900000
+            ),
             updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= requested_at_ms),
             decision TEXT CHECK(decision IS NULL OR decision IN ('approve', 'reject')),
             approver_id TEXT CHECK(
@@ -1559,6 +1564,8 @@ fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecution
     let record = ToolExecutionLedgerRecord {
         call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
         tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
+        tool_name: row.try_get("tool_name")?,
+        summary: row.try_get("summary")?,
         agent_id: row.try_get("agent_id")?,
         session_id: row
             .try_get::<Option<String>, _>("session_id")?
@@ -1946,8 +1953,8 @@ fn tool_approval_record_from_row(row: SqliteRow) -> Result<ToolApprovalRecord> {
 }
 
 const TOOL_APPROVAL_COLUMNS: &str = "
-    approval_id, call_id, tool_id, agent_id, session_id, input_sha256, status,
-    requested_at_ms, expires_at_ms, updated_at_ms, decision, approver_id,
+    approval_id, call_id, tool_id, tool_name, summary, agent_id, session_id, input_sha256,
+    status, requested_at_ms, expires_at_ms, updated_at_ms, decision, approver_id,
     decided_at_ms, consumed_at_ms
 ";
 
@@ -2002,15 +2009,18 @@ impl ToolApprovalStore for SqliteSessionStore {
         sqlx::query(
             r#"
             INSERT INTO tool_approvals (
-                approval_id, call_id, tool_id, agent_id, session_id, input_sha256,
-                status, requested_at_ms, expires_at_ms, updated_at_ms, decision,
-                approver_id, decided_at_ms, consumed_at_ms, version
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?7, NULL, NULL, NULL, NULL, 1)
+                approval_id, call_id, tool_id, tool_name, summary, agent_id, session_id,
+                input_sha256, status, requested_at_ms, expires_at_ms, updated_at_ms,
+                decision, approver_id, decided_at_ms, consumed_at_ms, version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?9,
+                NULL, NULL, NULL, NULL, 1)
             "#,
         )
         .bind(record.id.as_str())
         .bind(record.call_id.as_str())
         .bind(record.tool_id.as_str())
+        .bind(&record.tool_name)
+        .bind(&record.summary)
         .bind(&record.agent_id)
         .bind(record.session_id.as_ref().map(SessionId::as_str))
         .bind(&record.input_sha256)
