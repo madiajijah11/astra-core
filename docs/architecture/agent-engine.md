@@ -169,3 +169,95 @@ This ledger provides at-most-once admission for one call ID, not exactly-once
 external effects. It stores no tool input/output payloads, secrets, or raw
 handler diagnostics. Side-effecting tools remain filtered from model discovery
 until a separate approval and safe exposure milestone.
+
+## Human approval for controlled side-effecting tools
+
+Milestone 2C.7 adds a durable approval boundary without widening model tool
+discovery. AgentToolUseService continues to advertise only read-only definitions.
+A side-effecting tool is initiated by trusted host code, not selected for execution
+by the model.
+
+A native side-effecting handler must implement ToolHandler::approval_summary.
+The method receives the schema-validated argument object and returns a bounded,
+redacted preview intended for a human approval surface. The default method
+fails closed. The host does not submit arbitrary model-authored summary text.
+
+ToolEngine::request_approval binds the request to:
+- the single-use ToolCallId,
+- the registered ToolId,
+- agent and optional session identity,
+- the handler-generated preview,
+- SHA-256 of canonicalized JSON arguments,
+- a maximum 15-minute expiry.
+
+JSON object keys are recursively sorted before hashing. Equivalent objects with
+different key insertion order have the same digest; any changed value produces
+a different digest. Raw arguments and outputs are not persisted in the approval
+record.
+
+A trusted host authenticates the human approver and then calls
+ToolEngine::decide_approval. The engine stores the decision, approver identity,
+and internally generated timestamp. The engine itself does not authenticate
+the human identity and no public unauthenticated approval endpoint is provided.
+
+ToolEngine::execute always rejects side-effecting tools. The explicit
+execute_approved path revalidates the input and policy, consumes the matching
+unexpired approval atomically, then writes the durable ToolExecutionLedger
+Started event before entering the handler. The approval is single-use and is
+bound to the exact call/tool/agent/session/argument digest. Repeated identical
+decisions by the same approver are idempotent; conflicting decisions and
+replayed/consumed approvals fail closed.
+
+There is a deliberate fail-closed boundary between approval consumption and
+the durable Started write. If the audit store is unavailable in that interval,
+the approval can be consumed even though the handler is not called. The
+approval must not be silently restored or retried. Once Started is committed,
+an interrupted effect follows the Milestone 2C.6 Unknown/reconciliation protocol.
+This is single-use admission, not an atomic transaction with an external system
+and not exactly-once execution.
+
+## Human approval for controlled side-effecting tools
+
+Milestone 2C.7 adds a durable approval boundary without widening model tool
+discovery. AgentToolUseService continues to advertise only read-only definitions.
+A side-effecting tool is initiated by trusted host code, not selected for execution
+by the model.
+
+A native side-effecting handler must implement ToolHandler::approval_summary.
+The method receives the schema-validated argument object and returns a bounded,
+redacted preview intended for a human approval surface. The default method
+fails closed. The host does not submit arbitrary model-authored summary text.
+
+ToolEngine::request_approval binds the request to:
+- the single-use ToolCallId,
+- the registered ToolId,
+- agent and optional session identity,
+- the handler-generated preview,
+- SHA-256 of canonicalized JSON arguments,
+- a maximum 15-minute expiry.
+
+JSON object keys are recursively sorted before hashing. Equivalent objects with
+different key insertion order have the same digest; any changed value produces
+a different digest. Raw arguments and outputs are not persisted in the approval
+record.
+
+A trusted host authenticates the human approver and then calls
+ToolEngine::decide_approval. The engine stores the decision, approver identity,
+and internally generated timestamp. The engine itself does not authenticate
+the human identity and no public unauthenticated approval endpoint is provided.
+
+ToolEngine::execute always rejects side-effecting tools. The explicit
+execute_approved path revalidates the input and policy, consumes the matching
+unexpired approval atomically, then writes the durable ToolExecutionLedger
+Started event before entering the handler. The approval is single-use and is
+bound to the exact call/tool/agent/session/argument digest. Repeated identical
+decisions by the same approver are idempotent; conflicting decisions and
+replayed/consumed approvals fail closed.
+
+There is a deliberate fail-closed boundary between approval consumption and
+the durable Started write. If the audit store is unavailable in that interval,
+the approval can be consumed even though the handler is not called. The
+approval must not be silently restored or retried. Once Started is committed,
+an interrupted effect follows the Milestone 2C.6 Unknown/reconciliation protocol.
+This is single-use admission, not an atomic transaction with an external system
+and not exactly-once execution.

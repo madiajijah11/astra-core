@@ -5,7 +5,8 @@
 Connect the native Agent Engine to the governed Tool Engine through a bounded,
 provider-neutral, sequential model/tool/model loop. A model must never gain tool
 execution authority merely because a handler is registered or its definition is
-visible.
+visible. Side-effecting tools remain unavailable to model discovery after 2C.7;
+approval is only a trusted-host execution path.
 
 ## Scope
 

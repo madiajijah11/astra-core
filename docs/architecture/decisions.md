@@ -87,3 +87,59 @@ call ID remains consumed.
 This design guarantees at-most-once admission per call ID, not exactly-once
 external effects. Model-mediated side-effecting tools remain disabled pending
 a separate approval/exposure design.
+
+## ADR-009: Human approval bound to immutable tool invocation
+
+Status: Accepted for Milestone 2C.7
+
+Model tool discovery remains read-only. Side-effecting actions are initiated
+only by trusted host code and require a one-time durable approval tied to a
+specific ToolCallId, ToolId, agent/session, and SHA-256 digest of canonical JSON
+arguments. A trusted native handler generates the redacted human preview;
+the model cannot author the preview.
+
+Approval expiry is limited to 15 minutes. Decision, approver identity, and
+timestamps are persisted. Identical decision retries by the same approver are
+idempotent. The host application must authenticate the human approver before
+calling the Tool Engine; Astra does not treat a supplied approver ID as proof
+of authentication and does not expose an unauthenticated approval endpoint.
+
+The Tool Engine consumes the approval before writing the durable execution
+Started record and before calling the handler. If the subsequent Started write
+fails, the approval remains consumed and the handler is not called. This
+intentional fail-closed gap avoids unapproved replay. Once Started is committed,
+the existing Unknown/reconciliation procedure applies after interruption.
+The design guarantees single-use admission per approval and CallId, not
+exactly-once external side effects.
+
+Side-effecting tools remain hidden from model discovery. Exposing them to a
+model requires a later, separate approval UX, execution-context, and recovery
+review.
+
+## ADR-009: Human approval bound to immutable tool invocation
+
+Status: Accepted for Milestone 2C.7
+
+Model tool discovery remains read-only. Side-effecting actions are initiated
+only by trusted host code and require a one-time durable approval tied to a
+specific ToolCallId, ToolId, agent/session, and SHA-256 digest of canonical JSON
+arguments. A trusted native handler generates the redacted human preview;
+the model cannot author the preview.
+
+Approval expiry is limited to 15 minutes. Decision, approver identity, and
+timestamps are persisted. Identical decision retries by the same approver are
+idempotent. The host application must authenticate the human approver before
+calling the Tool Engine; Astra does not treat a supplied approver ID as proof
+of authentication and does not expose an unauthenticated approval endpoint.
+
+The Tool Engine consumes the approval before writing the durable execution
+Started record and before calling the handler. If the subsequent Started write
+fails, the approval remains consumed and the handler is not called. This
+intentional fail-closed gap avoids unapproved replay. Once Started is committed,
+the existing Unknown/reconciliation procedure applies after interruption.
+The design guarantees single-use admission per approval and CallId, not
+exactly-once external side effects.
+
+Side-effecting tools remain hidden from model discovery. Exposing them to a
+model requires a later, separate approval UX, execution-context, and recovery
+review.
