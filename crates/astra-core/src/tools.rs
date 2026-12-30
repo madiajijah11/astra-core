@@ -680,6 +680,10 @@ pub struct ToolApprovalRecord {
     pub id: ToolApprovalId,
     pub call_id: ToolCallId,
     pub tool_id: ToolId,
+    /// Snapshot of the registered display name at request time.
+    pub tool_name: String,
+    /// Human-readable, redacted summary supplied by the trusted host.
+    pub summary: String,
     pub agent_id: AgentId,
     pub session_id: Option<SessionId>,
     pub input_sha256: String,
@@ -698,6 +702,18 @@ impl ToolApprovalRecord {
         ToolApprovalId::new(self.id.as_str())?;
         ToolCallId::new(self.call_id.as_str())?;
         ToolId::new(self.tool_id.as_str())?;
+        if self.tool_name.trim().is_empty()
+            || self.tool_name.len() > 128
+            || self.tool_name.chars().any(char::is_control)
+        {
+            bail!("tool approval tool_name is invalid");
+        }
+        if self.summary.trim().is_empty()
+            || self.summary.len() > 512
+            || self.summary.chars().any(char::is_control)
+        {
+            bail!("tool approval summary must contain 1 to 512 printable characters");
+        }
         validate_tool_identifier(&self.agent_id, "agent_id")?;
         if let Some(session_id) = &self.session_id {
             validate_tool_identifier(session_id.as_str(), "session_id")?;
@@ -747,6 +763,14 @@ impl ToolApprovalRecord {
         }
         Ok(())
     }
+}
+
+fn current_unix_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }
 
 fn validate_input_digest(digest: &str) -> Result<()> {
@@ -997,15 +1021,23 @@ impl ToolEngine {
         &self,
         request: ToolExecutionRequest,
         approval_id: ToolApprovalId,
-        requested_at_ms: u64,
-        expires_at_ms: u64,
+        summary: String,
+        ttl: Duration,
     ) -> std::result::Result<ToolApprovalRecord, ToolExecutionError> {
+        let requested_at_ms = current_unix_time_ms();
+        let ttl_ms = ttl.as_millis().min(u64::MAX as u128) as u64;
+        let Some(expires_at_ms) = requested_at_ms.checked_add(ttl_ms) else {
+            return Err(ToolExecutionError::new(
+                ToolErrorCode::InvalidInvocation,
+                false,
+            ));
+        };
         if ToolId::new(request.tool_id.as_str()).is_err()
             || ToolCallId::new(request.context.call_id.as_str()).is_err()
             || validate_tool_identifier(&request.context.agent_id, "agent_id").is_err()
             || ToolApprovalId::new(approval_id.as_str()).is_err()
-            || expires_at_ms <= requested_at_ms
-            || expires_at_ms - requested_at_ms > MAX_TOOL_APPROVAL_TTL_MS
+            || ttl_ms == 0
+            || ttl_ms > MAX_TOOL_APPROVAL_TTL_MS
         {
             return Err(ToolExecutionError::new(
                 ToolErrorCode::InvalidInvocation,
@@ -1067,6 +1099,8 @@ impl ToolEngine {
             id: approval_id,
             call_id: request.context.call_id,
             tool_id: request.tool_id,
+            tool_name: tool.definition.name.clone(),
+            summary,
             agent_id: request.context.agent_id,
             session_id: request.context.session_id,
             input_sha256,
@@ -1095,12 +1129,21 @@ impl ToolEngine {
     /// human approver. This method does not authenticate the supplied identity.
     pub async fn decide_approval(
         &self,
-        request: ToolApprovalDecisionRequest,
+        approval_id: ToolApprovalId,
+        approver_id: String,
+        decision: ToolApprovalDecision,
     ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError> {
         let store = self.approvals.as_ref().ok_or_else(|| {
             ToolApprovalStoreError::new(ToolApprovalStoreErrorCode::StorageUnavailable)
         })?;
-        store.decide_approval(request).await
+        store
+            .decide_approval(ToolApprovalDecisionRequest {
+                approval_id,
+                approver_id,
+                decision,
+                decided_at_ms: current_unix_time_ms(),
+            })
+            .await
     }
 
     pub async fn get_approval(
@@ -1140,9 +1183,8 @@ impl ToolEngine {
         &self,
         request: ToolExecutionRequest,
         approval_id: ToolApprovalId,
-        consumed_at_ms: u64,
     ) -> std::result::Result<ToolExecutionResult, ToolExecutionError> {
-        self.execute_internal(request, Some((approval_id, consumed_at_ms)))
+        self.execute_internal(request, Some((approval_id, current_unix_time_ms())))
             .await
     }
 
