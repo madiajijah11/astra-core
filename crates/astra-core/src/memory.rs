@@ -150,16 +150,16 @@ impl MemoryRecord {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(self.id.as_str(), "memory_id")?;
         self.namespace.validate()?;
-        validate_memory_fields(
-            self.title.as_deref(),
-            &self.content,
-            &self.tags,
-            &self.provenance,
-            self.confidence,
-            self.importance,
-            self.created_at_ms,
-            self.expires_at_ms,
-        )?;
+        validate_memory_fields(MemoryFields {
+            title: self.title.as_deref(),
+            content: &self.content,
+            tags: &self.tags,
+            provenance: &self.provenance,
+            confidence: self.confidence,
+            importance: self.importance,
+            created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        })?;
         if self.updated_at_ms < self.created_at_ms {
             bail!("memory.updated_at_ms must not precede created_at_ms");
         }
@@ -190,16 +190,16 @@ impl NewMemory {
     pub fn validate(&self) -> Result<()> {
         validate_identifier(self.id.as_str(), "memory_id")?;
         self.namespace.validate()?;
-        validate_memory_fields(
-            self.title.as_deref(),
-            &self.content,
-            &self.tags,
-            &self.provenance,
-            self.confidence,
-            self.importance,
-            self.created_at_ms,
-            self.expires_at_ms,
-        )
+        validate_memory_fields(MemoryFields {
+            title: self.title.as_deref(),
+            content: &self.content,
+            tags: &self.tags,
+            provenance: &self.provenance,
+            confidence: self.confidence,
+            importance: self.importance,
+            created_at_ms: self.created_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        })
     }
 
     /// Canonicalize tags before persistence so adapters share one representation.
@@ -254,19 +254,19 @@ impl UpdateMemoryRequest {
         if self.expected_version == 0 {
             bail!("memory.expected_version must be greater than zero");
         }
-        validate_memory_fields(
-            self.title.as_deref(),
-            &self.content,
-            &self.tags,
-            &MemoryProvenance {
+        validate_memory_fields(MemoryFields {
+            title: self.title.as_deref(),
+            content: &self.content,
+            tags: &self.tags,
+            provenance: &MemoryProvenance {
                 origin: MemoryOrigin::UserProvided,
                 reference: None,
             },
-            self.confidence,
-            self.importance,
-            self.updated_at_ms,
-            self.expires_at_ms,
-        )?;
+            confidence: self.confidence,
+            importance: self.importance,
+            created_at_ms: self.updated_at_ms,
+            expires_at_ms: self.expires_at_ms,
+        })?;
         Ok(())
     }
 
@@ -682,52 +682,58 @@ fn query_terms(query: &str) -> Vec<String> {
     terms.into_iter().collect()
 }
 
-fn validate_memory_fields(
-    title: Option<&str>,
-    content: &str,
-    tags: &[String],
-    provenance: &MemoryProvenance,
+struct MemoryFields<'a> {
+    title: Option<&'a str>,
+    content: &'a str,
+    tags: &'a [String],
+    provenance: &'a MemoryProvenance,
     confidence: u8,
     importance: u8,
     created_at_ms: i64,
     expires_at_ms: Option<i64>,
-) -> Result<()> {
-    if let Some(title) = title {
+}
+
+fn validate_memory_fields(fields: MemoryFields<'_>) -> Result<()> {
+    if let Some(title) = fields.title {
         validate_bounded_text(title, "memory.title", MAX_MEMORY_TITLE_CHARS, false)?;
     }
-    if content.trim().is_empty() {
+    if fields.content.trim().is_empty() {
         bail!("memory.content must not be empty");
     }
-    if content.len() > MAX_MEMORY_CONTENT_BYTES {
+    if fields.content.len() > MAX_MEMORY_CONTENT_BYTES {
         bail!("memory.content must not exceed {MAX_MEMORY_CONTENT_BYTES} bytes");
     }
-    if content
+    if fields
+        .content
         .chars()
         .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
     {
         bail!("memory.content must not contain disallowed control characters");
     }
-    if tags.len() > MAX_MEMORY_TAGS {
+    if fields.tags.len() > MAX_MEMORY_TAGS {
         bail!("memory.tags must not exceed {MAX_MEMORY_TAGS} entries");
     }
     let mut unique_tags = BTreeSet::new();
-    for tag in tags {
+    for tag in fields.tags {
         validate_tag(tag)?;
         if !unique_tags.insert(tag.to_lowercase()) {
             bail!("memory.tags must not contain duplicates");
         }
     }
-    provenance.validate()?;
-    if confidence > 100 {
+    fields.provenance.validate()?;
+    if fields.confidence > 100 {
         bail!("memory.confidence must be between 0 and 100");
     }
-    if !(1..=5).contains(&importance) {
+    if !(1..=5).contains(&fields.importance) {
         bail!("memory.importance must be between 1 and 5");
     }
-    if created_at_ms < 0 {
+    if fields.created_at_ms < 0 {
         bail!("memory.created_at_ms must not be negative");
     }
-    if expires_at_ms.is_some_and(|expires_at_ms| expires_at_ms <= created_at_ms) {
+    if fields
+        .expires_at_ms
+        .is_some_and(|expires_at_ms| expires_at_ms <= fields.created_at_ms)
+    {
         bail!("memory.expires_at_ms must be later than created_at_ms");
     }
     Ok(())
