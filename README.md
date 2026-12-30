@@ -405,3 +405,11 @@ semantic candidates with weighted Reciprocal Rank Fusion. Both branches run in
 parallel, return inspectable branch ranks/scores, and share the same namespace,
 lifecycle, expiry, and structured-filter boundaries. Lexical-only fallback is
 explicit and is used only when no vector store is configured.
+
+
+### Memory relationships and supersession
+
+Memory records can carry explicit `RelatedTo`, `Contradicts`, `DerivedFrom`, and
+`Supersedes` links. Supersession archives the older record atomically with its
+relation, preserving history rather than silently overwriting it. Private-agent
+relationships cannot cross namespace boundaries.

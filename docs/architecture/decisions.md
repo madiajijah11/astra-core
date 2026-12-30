@@ -407,3 +407,30 @@ The merge keeps the newer version and discards the stale branch's rank. Equal
 versions with inconsistent records are treated as an error rather than
 silently fusing incompatible snapshots. Results expose branch ranks/scores and
 use deterministic tie-breakers.
+
+
+## ADR-018: Memory relationships are explicit, namespace-local, and supersession is atomic
+
+Status: Accepted for Milestone 2D.5.1
+
+Astra Core stores explicit relationships between memory records:
+RelatedTo, Contradicts, DerivedFrom, and Supersedes. The relation direction is
+meaningful for DerivedFrom (source was derived from target) and Supersedes
+(source is the newer replacement for target). RelatedTo and Contradicts are
+symmetric and canonicalized by MemoryId so reverse duplicates cannot be added.
+
+A relationship may only connect records in the exact same MemoryNamespace.
+This prevents an Agent-private record from linking to Shared or to another
+agent's private record. Both endpoints must be Active when a non-supersession
+relation is created.
+
+Supersession is a single explicit operation that atomically inserts a
+Supersedes relation and archives the target memory using optimistic
+versioning. It does not delete or rewrite the target content. A stable relation
+ID makes an identical retry idempotent; reusing that ID with different
+endpoints is a conflict. A superseding source must be a distinct Active memory
+in the same namespace.
+
+This milestone does not automatically detect contradictions, deduplicate
+records, merge content, or decide which statement is true. Contradicts is an
+explicit annotation from a trusted caller; it is not a model inference.
