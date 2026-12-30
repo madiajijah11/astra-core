@@ -16,7 +16,7 @@ use reqwest::{
     Client, Url,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{env, fs, net::IpAddr, path::Path, time::Duration};
 
 /// Non-secret configuration for an OpenAI Chat Completions-compatible endpoint.
@@ -871,6 +871,100 @@ mod tests {
         assert_eq!(captured.body["max_tokens"], 128);
         assert_eq!(captured.body["messages"][0]["role"], "system");
         assert_eq!(captured.body["messages"][1]["content"], "Hello from Astra");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn encodes_tool_schemas_and_exchanges_and_parses_tool_calls() {
+        let response_body = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-next",
+                        "type": "function",
+                        "function": {
+                            "name": "astra_tool_0",
+                            "arguments": "{\"query\":\"next\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": 18,
+                "completion_tokens": 4
+            }
+        });
+        let (base_url, state, server) = start_mock_server(StatusCode::OK, response_body).await;
+        let provider =
+            OpenAiCompatibleProvider::with_api_key(config(base_url), "secret-test-api-key")
+                .unwrap();
+
+        let response = provider
+            .generate(ModelRequest {
+                model: "test-model".into(),
+                messages: vec![
+                    ModelMessage {
+                        role: MessageRole::System,
+                        content: "System".into(),
+                    },
+                    ModelMessage {
+                        role: MessageRole::User,
+                        content: "Find Astra".into(),
+                    },
+                ],
+                temperature: None,
+                max_output_tokens: 64,
+                tools: vec![ModelToolDefinition {
+                    name: "astra_tool_0".into(),
+                    description: "Read-only lookup".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "query": { "type": "string" } },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                }],
+                tool_exchanges: vec![ModelToolExchange {
+                    assistant_content: String::new(),
+                    tool_calls: vec![ModelToolCall {
+                        id: "call-previous".into(),
+                        name: "astra_tool_0".into(),
+                        arguments: json!({"query": "Astra"}),
+                    }],
+                    results: vec![ModelToolResult {
+                        tool_call_id: "call-previous".into(),
+                        name: "astra_tool_0".into(),
+                        content: "{\"matches\":[\"Astra Core\"]}".into(),
+                    }],
+                }],
+            })
+            .await
+            .expect("tool-call response");
+
+        assert_eq!(response.content, "");
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call-next");
+        assert_eq!(response.tool_calls[0].name, "astra_tool_0");
+        assert_eq!(response.tool_calls[0].arguments["query"], "next");
+        assert_eq!(response.usage.unwrap().input_tokens, 18);
+
+        let captured = state.captured.lock().await.clone().unwrap();
+        assert_eq!(captured.body["tools"][0]["type"], "function");
+        assert_eq!(captured.body["tools"][0]["function"]["name"], "astra_tool_0");
+        assert_eq!(captured.body["messages"][2]["role"], "assistant");
+        assert_eq!(
+            captured.body["messages"][2]["tool_calls"][0]["id"],
+            "call-previous"
+        );
+        assert_eq!(captured.body["messages"][3]["role"], "tool");
+        assert_eq!(
+            captured.body["messages"][3]["tool_call_id"],
+            "call-previous"
+        );
 
         server.abort();
     }

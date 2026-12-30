@@ -6,7 +6,7 @@
 //! excluded until a durable execution ledger can make crash recovery safe.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage, ModelRole,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage,
     ModelToolDefinition, ModelToolExchange, ModelToolResult, SessionId, TokenUsage,
     ToolCallId, ToolEngine, ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
 };
@@ -339,7 +339,7 @@ mod tests {
     use crate::{
         AgentProfile, FinishReason, GenerationConfig, ModelProvider, ModelRequest,
         ModelResponse, ModelRoute, ToolAllowlistPolicy, ToolAuditSink, ToolDefinition,
-        ToolExecutionClass, ToolHandler, ToolId, ToolPolicy, ToolPolicyDecision, ToolRegistry,
+        ToolExecutionClass, ToolHandler, ToolId, ToolPolicy, ToolRegistry,
         InMemoryToolAuditSink, ToolEngine,
     };
     use anyhow::{bail, Result};

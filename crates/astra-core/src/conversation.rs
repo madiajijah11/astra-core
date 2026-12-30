@@ -4,11 +4,12 @@
 //! conversation-turn port. It never depends on a concrete provider or database.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, AssistantExecutionMetadata,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig,
+    AgentToolUseRequest, AgentToolUseService, AssistantExecutionMetadata,
     BeginTurnRequest, CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnStore, FailTurnRequest, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
     NewConversationMessage, SessionId, SessionStatus, TurnFailureCode, TurnId, TurnStatus,
-    MAX_PAGE_SIZE,
+    MAX_PAGE_SIZE, ToolEngine,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -102,6 +103,7 @@ pub type ConversationEventStream =
 #[derive(Clone)]
 pub struct ConversationService {
     engine: Arc<AgentEngine>,
+    tool_use: Option<Arc<AgentToolUseService>>,
     store: Arc<dyn ConversationTurnStore>,
     config: ConversationServiceConfig,
     active_sessions: Arc<Mutex<HashSet<SessionId>>>,
@@ -134,10 +136,32 @@ impl ConversationService {
         config.validate()?;
         Ok(Self {
             engine,
+            tool_use: None,
             store,
             config,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    /// Construct a conversation service with bounded, read-only model tool use.
+    ///
+    /// The tool-use service only advertises policy-approved read-only tools.
+    /// Streaming conversations remain text-only in this milestone.
+    pub fn with_tool_engine(
+        engine: Arc<AgentEngine>,
+        store: Arc<dyn ConversationTurnStore>,
+        tool_engine: Arc<ToolEngine>,
+        config: ConversationServiceConfig,
+        tool_use_config: AgentToolUseConfig,
+    ) -> Result<Self> {
+        let tool_use = Arc::new(AgentToolUseService::with_config(
+            Arc::clone(&engine),
+            tool_engine,
+            tool_use_config,
+        )?);
+        let mut service = Self::with_config(engine, store, config)?;
+        service.tool_use = Some(tool_use);
+        Ok(service)
     }
 
     fn reserve_session(&self, session_id: &SessionId) -> Result<ActiveSessionGuard> {
@@ -218,15 +242,27 @@ impl ConversationService {
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
 
-        let execution = match self
-            .engine
-            .run_with_history(AgentRunHistoryRequest {
-                agent_id: session.agent_id,
-                history,
-                input: request.input,
-            })
-            .await
-        {
+        let execution_result = if let Some(tool_use) = &self.tool_use {
+            tool_use
+                .run(AgentToolUseRequest {
+                    agent_id: session.agent_id.clone(),
+                    history,
+                    input: request.input,
+                    session_id: Some(session.id.clone()),
+                })
+                .await
+                .map(|result| result.execution)
+        } else {
+            self.engine
+                .run_with_history(AgentRunHistoryRequest {
+                    agent_id: session.agent_id,
+                    history,
+                    input: request.input,
+                })
+                .await
+        };
+
+        let execution = match execution_result {
             Ok(result) => result,
             Err(error) => {
                 self.fail_pending_turn(&turn, "agent_execution_failed")
@@ -277,6 +313,9 @@ impl ConversationService {
     }
 
     /// Stream a durable conversation turn.
+    ///
+    /// Streaming remains text-only in the current tool-use milestone. Configuring
+    /// a Tool Engine affects run(), not this streaming path.
     ///
     /// Text deltas are forwarded immediately but remain transient. The assistant
     /// message is committed only after the provider emits its terminal Completed
