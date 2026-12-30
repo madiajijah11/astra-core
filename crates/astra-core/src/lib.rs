@@ -7,11 +7,13 @@ pub mod events;
 pub mod runtime;
 pub mod sessions;
 pub mod tools;
+pub mod tool_use;
 
 pub use agent::{
     AgentEngine, AgentId, AgentProfile, AgentRunHistoryRequest, AgentRunRequest, AgentRunResult,
     FinishReason, GenerationConfig, MessageRole, ModelEventStream, ModelMessage, ModelProvider,
-    ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, TokenUsage,
+    ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, ModelToolCall, ModelToolDefinition,
+    ModelToolExchange, ModelToolResult, TokenUsage,
 };
 pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
 pub use conversation::{
@@ -20,12 +22,15 @@ pub use conversation::{
 };
 pub use events::{CoreEvent, EventBus};
 pub use runtime::{AstraRuntime, RuntimeState};
+pub use tool_use::{
+    AgentToolUseConfig, AgentToolUseRequest, AgentToolUseResponse, AgentToolUseService,
+};
 pub use tools::{
     DefaultDenyToolPolicy, InMemoryToolAuditSink, ToolAllowlistPolicy, ToolAuditEvent,
     ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolDefinition, ToolEngine, ToolErrorCode,
-    ToolExecutionClass, ToolExecutionContext, ToolExecutionError, ToolExecutionRequest,
-    ToolExecutionResult, ToolHandler, ToolId, ToolPolicy, ToolPolicyDecision, ToolPolicyRequest,
-    ToolRegistry,
+    ToolDiscoveryRequest, ToolExecutionClass, ToolExecutionContext, ToolExecutionError,
+    ToolExecutionRequest, ToolExecutionResult, ToolHandler, ToolId, ToolPolicy,
+    ToolPolicyDecision, ToolPolicyRequest, ToolRegistry,
 };
 
 pub use sessions::{

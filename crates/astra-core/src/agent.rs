@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -134,6 +135,40 @@ pub struct ModelMessage {
     pub content: String,
 }
 
+/// One provider-neutral function definition exposed to a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelToolDefinition {
+    /// Provider-facing function name. The Tool Use service creates stable,
+    /// protocol-safe aliases and maps them back to registered ToolIds.
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// One function call returned by a model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// One normalized result sent back to the model for a previous tool call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelToolResult {
+    pub tool_call_id: String,
+    pub name: String,
+    pub content: String,
+}
+
+/// Assistant tool-call message and its corresponding tool results.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelToolExchange {
+    pub assistant_content: String,
+    pub tool_calls: Vec<ModelToolCall>,
+    pub results: Vec<ModelToolResult>,
+}
+
 /// One non-streaming generation request.
 #[derive(Debug, Clone)]
 pub struct ModelRequest {
@@ -141,6 +176,10 @@ pub struct ModelRequest {
     pub messages: Vec<ModelMessage>,
     pub temperature: Option<f32>,
     pub max_output_tokens: u32,
+    /// Tools offered to the model for this generation.
+    pub tools: Vec<ModelToolDefinition>,
+    /// Completed assistant-tool-result exchanges from earlier loop iterations.
+    pub tool_exchanges: Vec<ModelToolExchange>,
 }
 
 /// Why a model stopped generating.
@@ -163,9 +202,11 @@ pub struct TokenUsage {
 /// Provider-neutral generation response.
 #[derive(Debug, Clone)]
 pub struct ModelResponse {
+    /// Assistant text. It may be empty when the response contains tool calls.
     pub content: String,
     pub finish_reason: FinishReason,
     pub usage: Option<TokenUsage>,
+    pub tool_calls: Vec<ModelToolCall>,
 }
 
 /// One normalized event emitted during a streaming model generation.
@@ -261,6 +302,11 @@ pub struct AgentRunResult {
     pub duration_ms: u64,
 }
 
+pub(crate) struct AgentToolModelStep {
+    pub execution: AgentRunResult,
+    pub tool_calls: Vec<ModelToolCall>,
+}
+
 /// In-memory registry and execution engine.
 ///
 /// Registry locks are held only while cloning the selected profile/provider;
@@ -346,6 +392,67 @@ impl AgentEngine {
         self.resolve_agent(agent_id).await.map(|_| ())
     }
 
+    /// Return the registered profile's execution timeout.
+    pub async fn agent_timeout_seconds(&self, agent_id: &str) -> Result<u64> {
+        self.resolve_agent(agent_id)
+            .await
+            .map(|(profile, _)| profile.timeout_seconds)
+    }
+
+    /// Execute one non-streaming model step with provider-neutral tool context.
+    ///
+    /// This is crate-visible so the bounded Tool Use orchestrator can own the
+    /// model/tool/model loop while AgentEngine remains the provider boundary.
+    pub(crate) async fn run_tool_model_step(
+        &self,
+        request: AgentRunHistoryRequest,
+        tools: Vec<ModelToolDefinition>,
+        tool_exchanges: Vec<ModelToolExchange>,
+    ) -> Result<AgentToolModelStep> {
+        request.validate()?;
+        let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
+        let provider_id = provider.provider_id().to_owned();
+        let model = profile.model.model.clone();
+        let mut model_request = Self::build_model_request(&profile, request.input);
+        if !request.history.is_empty() {
+            let current_input = model_request
+                .messages
+                .pop()
+                .context("agent request is missing its current user message")?;
+            model_request.messages.extend(request.history);
+            model_request.messages.push(current_input);
+        }
+        model_request.tools = tools;
+        model_request.tool_exchanges = tool_exchanges;
+
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(profile.timeout_seconds),
+            provider.generate(model_request),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "agent '{}' exceeded its {} second execution timeout",
+                profile.id, profile.timeout_seconds
+            )
+        })??;
+        let duration_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+
+        Ok(AgentToolModelStep {
+            execution: AgentRunResult {
+                agent_id: profile.id.clone(),
+                provider: provider_id,
+                model,
+                output: response.content,
+                finish_reason: response.finish_reason,
+                usage: response.usage,
+                duration_ms,
+            },
+            tool_calls: response.tool_calls,
+        })
+    }
+
     fn build_model_request(profile: &AgentProfile, input: String) -> ModelRequest {
         ModelRequest {
             model: profile.model.model.clone(),
@@ -361,6 +468,8 @@ impl AgentEngine {
             ],
             temperature: profile.generation.temperature,
             max_output_tokens: profile.generation.max_output_tokens,
+            tools: Vec::new(),
+            tool_exchanges: Vec::new(),
         }
     }
 
@@ -517,6 +626,7 @@ mod tests {
                     input_tokens: 12,
                     output_tokens: 5,
                 }),
+                tool_calls: Vec::new(),
             })
         }
     }
@@ -857,6 +967,7 @@ mod tests {
                 content: "late response".into(),
                 finish_reason: FinishReason::Stop,
                 usage: None,
+                tool_calls: Vec::new(),
             })
         }
     }

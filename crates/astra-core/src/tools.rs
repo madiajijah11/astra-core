@@ -339,9 +339,24 @@ pub struct ToolPolicyRequest {
     pub execution_class: ToolExecutionClass,
 }
 
+/// Request to discover a tool before its definition is sent to a model.
+#[derive(Debug, Clone)]
+pub struct ToolDiscoveryRequest {
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub execution_class: ToolExecutionClass,
+}
+
 #[async_trait]
 pub trait ToolPolicy: Send + Sync {
     async fn authorize(&self, request: &ToolPolicyRequest) -> Result<ToolPolicyDecision>;
+
+    /// Tool definitions are hidden unless a policy explicitly permits discovery.
+    /// This default keeps existing custom policies deny-by-default for discovery.
+    async fn discover(&self, _request: &ToolDiscoveryRequest) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// A safe policy for initial deployments: every invocation is denied.
@@ -380,6 +395,12 @@ impl ToolPolicy for ToolAllowlistPolicy {
         } else {
             Ok(ToolPolicyDecision::Deny)
         }
+    }
+
+    async fn discover(&self, request: &ToolDiscoveryRequest) -> Result<bool> {
+        Ok(self
+            .allowed
+            .contains(&(request.agent_id.clone(), request.tool_id.clone())))
     }
 }
 
@@ -520,6 +541,39 @@ impl ToolEngine {
             policy,
             audit,
         }
+    }
+
+    /// Return only read-only tool definitions explicitly approved for discovery.
+    ///
+    /// Execution authorization is checked again by execute(); discovery is not
+    /// an execution grant.
+    pub async fn available_read_only_definitions(
+        &self,
+        agent_id: &str,
+        session_id: Option<SessionId>,
+    ) -> Vec<ToolDefinition> {
+        if validate_tool_identifier(agent_id, "agent_id").is_err() {
+            return Vec::new();
+        }
+
+        let definitions = self.registry.list_definitions().await;
+        let mut available = Vec::new();
+        for definition in definitions {
+            if definition.execution_class != ToolExecutionClass::ReadOnly {
+                continue;
+            }
+
+            let request = ToolDiscoveryRequest {
+                tool_id: definition.id.clone(),
+                agent_id: agent_id.to_owned(),
+                session_id: session_id.clone(),
+                execution_class: definition.execution_class,
+            };
+            if matches!(self.policy.discover(&request).await, Ok(true)) {
+                available.push(definition);
+            }
+        }
+        available
     }
 
     pub async fn execute(
