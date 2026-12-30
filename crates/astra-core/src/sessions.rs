@@ -2240,47 +2240,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_stream_marks_tool_turn_recovery_required_instead_of_replaying() {
+    #[tokio::test]
+    async fn conversation_stream_resumes_after_checkpoint_without_duplicate_tool_execution() {
         let store = Arc::new(MemorySessionStore::default());
         store
             .create_session(new_session("session-1"))
             .await
             .unwrap();
-        let (service, provider, calls) = conversation_tool_stream_service(Arc::clone(&store)).await;
+        let (service, provider, calls) =
+            conversation_tool_stream_service(Arc::clone(&store)).await;
         let request = conversation_request(
-            "turn-stream-tool-cancel",
-            "user-stream-tool-cancel",
-            "assistant-stream-tool-cancel",
-            "Look up Astra then cancel",
+            "turn-stream-tool-checkpoint",
+            "user-stream-tool-checkpoint",
+            "assistant-stream-tool-checkpoint",
+            "Look up Astra and resume",
         );
 
-        let mut stream = service.run_stream(request.clone()).await.unwrap();
+        let mut interrupted = service.run_stream(request.clone()).await.unwrap();
         assert!(matches!(
-            stream.next().await.unwrap().unwrap(),
+            interrupted.next().await.unwrap().unwrap(),
             ConversationStreamEvent::ToolExecutionStarted { .. }
         ));
         assert!(matches!(
-            stream.next().await.unwrap().unwrap(),
+            interrupted.next().await.unwrap().unwrap(),
             ConversationStreamEvent::ToolExecutionCompleted { .. }
         ));
-        drop(stream);
+        drop(interrupted);
 
         assert_eq!(calls.lock().await.len(), 1);
-        let replay = service.run_stream(request).await;
-        assert!(replay.is_err());
-        assert_eq!(calls.lock().await.len(), 1);
-        assert_eq!(provider.requests.lock().await.len(), 1);
-
-        let turn = store
-            .get_turn(TurnId::new("turn-stream-tool-cancel").unwrap())
+        let pending = store
+            .get_turn(TurnId::new("turn-stream-tool-checkpoint").unwrap())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(turn.status, TurnStatus::Failed);
-        assert_eq!(
-            turn.failure_code.as_ref().unwrap().as_str(),
-            "tool_recovery_required"
-        );
+        assert_eq!(pending.status, TurnStatus::Pending);
+
+        let mut resumed = service.run_stream(request).await.unwrap();
+        let mut terminal = None;
+        while let Some(event) = resumed.next().await {
+            match event.unwrap() {
+                ConversationStreamEvent::Completed(response) => terminal = Some(response),
+                ConversationStreamEvent::ToolExecutionFailed { code, .. } => {
+                    panic!("unexpected recovered tool failure: {code:?}");
+                }
+                ConversationStreamEvent::TextDelta(_)
+                | ConversationStreamEvent::ToolExecutionStarted { .. }
+                | ConversationStreamEvent::ToolExecutionCompleted { .. } => {}
+            }
+        }
+
+        let response = terminal.expect("resumed conversation should complete");
+        assert_eq!(response.turn.status, TurnStatus::Completed);
+        assert_eq!(response.execution.output, "Astra found the requested record.");
+        assert_eq!(calls.lock().await.len(), 1);
+        assert_eq!(provider.requests.lock().await.len(), 2);
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id.as_str(), "user-stream-tool-checkpoint");
+        assert_eq!(messages[1].id.as_str(), "assistant-stream-tool-checkpoint");
+        assert_eq!(messages[1].content, "Astra found the requested record.");
     }
 
     #[tokio::test]
