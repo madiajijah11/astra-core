@@ -63,7 +63,9 @@ pub use memory::{
 };
 
 pub use embeddings::{
-    cosine_similarity, EmbeddingEngine, EmbeddingModel, EmbeddingProvider, EmbeddingPurpose,
-    EmbeddingRequest, EmbeddingResponse, EmbeddingVector, MAX_EMBEDDING_BATCH_SIZE,
+    cosine_similarity, memory_content_sha256, sort_memory_vector_search_results,
+    EmbeddingEngine, EmbeddingModel, EmbeddingProvider, EmbeddingPurpose, EmbeddingRequest,
+    EmbeddingResponse, EmbeddingVector, MemoryEmbedding, MemoryVectorSearchQuery,
+    MemoryVectorSearchResult, MemoryVectorStore, MAX_EMBEDDING_BATCH_SIZE,
     MAX_EMBEDDING_DIMENSIONS, MAX_EMBEDDING_INPUT_BYTES,
 };

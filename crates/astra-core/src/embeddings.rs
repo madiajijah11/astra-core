@@ -3,9 +3,11 @@
 //! The core validates embedding identity, batch shape, dimensions, and vector
 //! values. Concrete model APIs and credentials belong in provider adapters.
 
+use crate::{MemoryId, MemoryRecord, MemorySearchScope, MemoryStatus, MAX_MEMORY_SEARCH_RESULTS};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
+use std::{cmp::Ordering, sync::Arc};
 
 pub const MAX_EMBEDDING_DIMENSIONS: usize = 4_096;
 pub const MAX_EMBEDDING_BATCH_SIZE: usize = 128;
@@ -258,6 +260,159 @@ pub fn cosine_similarity(
         bail!("embedding cosine similarity is not finite");
     }
     Ok(similarity.clamp(-1.0, 1.0) as f32)
+}
+
+/// Durable vector for one memory, bound to the exact model/space and source content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryEmbedding {
+    pub memory_id: MemoryId,
+    pub model: EmbeddingModel,
+    pub vector: EmbeddingVector,
+    /// SHA-256 of the exact memory content used to produce this vector.
+    pub source_content_sha256: String,
+    pub indexed_at_ms: i64,
+}
+
+impl MemoryEmbedding {
+    pub fn new(
+        memory: &MemoryRecord,
+        model: EmbeddingModel,
+        vector: EmbeddingVector,
+        indexed_at_ms: i64,
+    ) -> Result<Self> {
+        memory.validate()?;
+        if memory.status != MemoryStatus::Active {
+            bail!("archived memories cannot receive new embeddings");
+        }
+        model.validate()?;
+        vector.validate_for(&model)?;
+        if indexed_at_ms < 0 {
+            bail!("memory_embedding.indexed_at_ms must not be negative");
+        }
+        let embedding = Self {
+            memory_id: memory.id.clone(),
+            model,
+            vector,
+            source_content_sha256: memory_content_sha256(&memory.content),
+            indexed_at_ms,
+        };
+        embedding.validate()?;
+        Ok(embedding)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.model.validate()?;
+        self.vector.validate_for(&self.model)?;
+        validate_sha256(&self.source_content_sha256, "memory_embedding.source_content_sha256")?;
+        if self.indexed_at_ms < 0 {
+            bail!("memory_embedding.indexed_at_ms must not be negative");
+        }
+        Ok(())
+    }
+}
+
+/// Explicit, bounded semantic retrieval request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryVectorSearchQuery {
+    pub scope: MemorySearchScope,
+    pub model: EmbeddingModel,
+    pub query_vector: EmbeddingVector,
+    pub as_of_ms: i64,
+    pub min_importance: Option<u8>,
+    pub limit: u32,
+}
+
+impl MemoryVectorSearchQuery {
+    pub fn validate(&self) -> Result<()> {
+        self.scope.validate()?;
+        self.model.validate()?;
+        self.query_vector.validate_for(&self.model)?;
+        if self.as_of_ms < 0 {
+            bail!("memory_vector_search.as_of_ms must not be negative");
+        }
+        if !(1..=MAX_MEMORY_SEARCH_RESULTS).contains(&self.limit) {
+            bail!(
+                "memory_vector_search.limit must be between 1 and {MAX_MEMORY_SEARCH_RESULTS}"
+            );
+        }
+        if self
+            .min_importance
+            .is_some_and(|value| !(1..=5).contains(&value))
+        {
+            bail!("memory_vector_search.min_importance must be between 1 and 5");
+        }
+        Ok(())
+    }
+}
+
+/// One semantic result. Scores are cosine similarities in [-1, 1].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemoryVectorSearchResult {
+    pub memory: MemoryRecord,
+    pub similarity: f32,
+}
+
+impl MemoryVectorSearchResult {
+    pub fn validate(&self) -> Result<()> {
+        self.memory.validate()?;
+        if !self.similarity.is_finite() || !(-1.0..=1.0).contains(&self.similarity) {
+            bail!("memory_vector_search.similarity must be finite and between -1 and 1");
+        }
+        Ok(())
+    }
+}
+
+/// Durable vector persistence and semantic search port.
+///
+/// Implementations must exclude archived, expired, out-of-scope, and
+/// content-stale vectors. A vector is stale when its source digest no longer
+/// matches the current memory content.
+#[async_trait]
+pub trait MemoryVectorStore: Send + Sync {
+    async fn upsert_memory_embedding(
+        &self,
+        embedding: MemoryEmbedding,
+    ) -> Result<MemoryEmbedding>;
+
+    async fn get_memory_embedding(
+        &self,
+        memory_id: MemoryId,
+        model: EmbeddingModel,
+    ) -> Result<Option<MemoryEmbedding>>;
+
+    async fn search_memory_embeddings(
+        &self,
+        query: MemoryVectorSearchQuery,
+    ) -> Result<Vec<MemoryVectorSearchResult>>;
+}
+
+/// Stable lowercase SHA-256 digest for memory source content.
+pub fn memory_content_sha256(content: &str) -> String {
+    format!("{:x}", Sha256::digest(content.as_bytes()))
+}
+
+fn validate_sha256(value: &str, field: &str) -> Result<()> {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        bail!("{field} must be a lowercase SHA-256 hex digest");
+    }
+    Ok(())
+}
+
+/// Stable semantic ordering: similarity, importance, recency, then MemoryId.
+pub fn sort_memory_vector_search_results(results: &mut [MemoryVectorSearchResult]) {
+    results.sort_by(|left, right| {
+        right
+            .similarity
+            .partial_cmp(&left.similarity)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| right.memory.importance.cmp(&left.memory.importance))
+            .then_with(|| right.memory.updated_at_ms.cmp(&left.memory.updated_at_ms))
+            .then_with(|| left.memory.id.cmp(&right.memory.id))
+    });
 }
 
 fn validate_embedding_id(value: &str, field: &str) -> Result<()> {
