@@ -800,7 +800,8 @@ mod tests {
     use super::*;
     use crate::{
         AgentProfile, FinishReason, GenerationConfig, InMemoryToolAuditSink, ModelProvider,
-        ModelRequest, ModelResponse, ModelRoute, ModelToolCall, ToolAllowlistPolicy, ToolAuditSink,
+        ModelEventStream, ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent,
+        ModelToolCall, ModelToolCallDelta, ToolAllowlistPolicy, ToolAuditSink,
         ToolDefinition, ToolEngine, ToolExecutionClass, ToolHandler, ToolId, ToolPolicy,
         ToolRegistry,
     };
@@ -828,6 +829,35 @@ mod tests {
                 .await
                 .pop_front()
                 .ok_or_else(|| anyhow!("no scripted model response remains"))
+        }
+    }
+
+    struct ScriptedStreamingProvider {
+        steps: Mutex<VecDeque<Vec<ModelStreamEvent>>>,
+        requests: Mutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ScriptedStreamingProvider {
+        fn provider_id(&self) -> &str {
+            "streaming-tool-loop-mock"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            bail!("streaming tool-use tests must call stream")
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<ModelEventStream> {
+            self.requests.lock().await.push(request);
+            let events = self
+                .steps
+                .lock()
+                .await
+                .pop_front()
+                .ok_or_else(|| anyhow!("no scripted streaming step remains"))?;
+            Ok(Box::pin(futures_util::stream::iter(
+                events.into_iter().map(Ok),
+            )))
         }
     }
 
@@ -976,6 +1006,83 @@ mod tests {
         )
     }
 
+    async fn setup_streaming(
+        steps: Vec<Vec<ModelStreamEvent>>,
+        allowed: bool,
+        class: ToolExecutionClass,
+    ) -> (
+        AgentToolUseService,
+        Arc<ScriptedStreamingProvider>,
+        Arc<tokio::sync::Mutex<Vec<Value>>>,
+    ) {
+        let provider = Arc::new(ScriptedStreamingProvider {
+            steps: Mutex::new(steps.into()),
+            requests: Mutex::new(Vec::new()),
+        });
+        let engine = Arc::new(AgentEngine::new());
+        let mut streaming_profile = profile();
+        streaming_profile.model.provider = "streaming-tool-loop-mock".into();
+        engine
+            .register_provider(provider.clone())
+            .await
+            .expect("register streaming mock provider");
+        engine
+            .register_agent(streaming_profile)
+            .await
+            .expect("register streaming agent");
+
+        let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let registry = ToolRegistry::new();
+        registry
+            .register(tool_handler("knowledge.lookup", class, calls.clone()))
+            .await
+            .expect("register streaming mock tool");
+
+        let policy: Arc<dyn ToolPolicy> = if allowed {
+            Arc::new(ToolAllowlistPolicy::new([(
+                "assistant".into(),
+                ToolId::new("knowledge.lookup").expect("tool ID"),
+            )]))
+        } else {
+            Arc::new(crate::DefaultDenyToolPolicy)
+        };
+        let audit: Arc<dyn ToolAuditSink> = Arc::new(InMemoryToolAuditSink::new());
+        let tool_engine = Arc::new(ToolEngine::new(registry, policy, audit));
+        (
+            AgentToolUseService::new(engine, tool_engine),
+            provider,
+            calls,
+        )
+    }
+
+    fn streamed_call_start(index: u32, id: &str, name: &str, arguments: &str) -> ModelStreamEvent {
+        ModelStreamEvent::ToolCallDelta(ModelToolCallDelta {
+            index,
+            id: Some(id.into()),
+            name: Some(name.into()),
+            arguments_delta: arguments.into(),
+        })
+    }
+
+    fn streamed_call_arguments(index: u32, arguments: &str) -> ModelStreamEvent {
+        ModelStreamEvent::ToolCallDelta(ModelToolCallDelta {
+            index,
+            id: None,
+            name: None,
+            arguments_delta: arguments.into(),
+        })
+    }
+
+    fn stream_completed(finish_reason: FinishReason) -> ModelStreamEvent {
+        ModelStreamEvent::Completed {
+            finish_reason,
+            usage: Some(TokenUsage {
+                input_tokens: 10,
+                output_tokens: 3,
+            }),
+        }
+    }
+
     fn request() -> AgentToolUseRequest {
         AgentToolUseRequest {
             agent_id: "assistant".into(),
@@ -1014,6 +1121,132 @@ mod tests {
         let tool_output: Value =
             serde_json::from_str(&requests[1].tool_exchanges[0].results[0].content).unwrap();
         assert_eq!(tool_output["matches"][0], "Astra Core");
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_calls_are_assembled_and_returned_to_the_next_model_step() {
+        let (service, provider, calls) = setup_streaming(
+            vec![
+                vec![
+                    streamed_call_start(0, "provider-call-1", "astra_tool_0", "{\"query\":"),
+                    streamed_call_arguments(0, "\"Astra\"}"),
+                    stream_completed(FinishReason::ToolCalls),
+                ],
+                vec![
+                    ModelStreamEvent::TextDelta("Found Astra Core.".into()),
+                    stream_completed(FinishReason::Stop),
+                ],
+            ],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut stream = service.run_stream(request()).await.unwrap();
+        let mut started = 0;
+        let mut completed_tools = 0;
+        let mut final_output = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                AgentToolUseStreamEvent::ToolExecutionStarted { tool_name, .. } => {
+                    assert_eq!(tool_name, "Knowledge lookup");
+                    started += 1;
+                }
+                AgentToolUseStreamEvent::ToolExecutionCompleted { .. } => {
+                    completed_tools += 1;
+                }
+                AgentToolUseStreamEvent::Completed(response) => {
+                    final_output = Some(response);
+                }
+                AgentToolUseStreamEvent::TextDelta(_) => {}
+                AgentToolUseStreamEvent::ToolExecutionFailed { code, .. } => {
+                    panic!("unexpected tool failure: {code:?}");
+                }
+            }
+        }
+
+        let response = final_output.expect("final model completion");
+        assert_eq!(response.execution.output, "Found Astra Core.");
+        assert_eq!(response.execution.finish_reason, FinishReason::Stop);
+        assert_eq!(response.tool_rounds, 1);
+        assert_eq!(response.tool_calls_requested, 1);
+        assert_eq!(response.tool_calls_executed, 1);
+        assert_eq!(started, 1);
+        assert_eq!(completed_tools, 1);
+        assert_eq!(calls.lock().await.as_slice(), &[json!({"query": "Astra"})]);
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tools.len(), 1);
+        assert_eq!(requests[0].tools[0].name, "astra_tool_0");
+        assert_eq!(requests[1].tool_exchanges.len(), 1);
+        assert_eq!(
+            requests[1].tool_exchanges[0].tool_calls[0].arguments,
+            json!({"query": "Astra"})
+        );
+        let tool_result: Value =
+            serde_json::from_str(&requests[1].tool_exchanges[0].results[0].content).unwrap();
+        assert_eq!(tool_result["matches"][0], "Astra Core");
+    }
+
+    #[tokio::test]
+    async fn streamed_tool_call_without_terminal_completion_is_never_dispatched() {
+        let (service, _provider, calls) = setup_streaming(
+            vec![vec![
+                streamed_call_start(0, "provider-call-incomplete", "astra_tool_0", "{\"query\":"),
+                streamed_call_arguments(0, "\"Astra\"}"),
+                // EOF without Completed: the provider did not confirm a complete batch.
+            ]],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut stream = service.run_stream(request()).await.unwrap();
+        let first = stream.next().await.expect("stream failure event");
+        assert!(first.is_err());
+        assert!(calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_streamed_turn_with_a_completed_tool_call_cannot_be_replayed() {
+        let (service, provider, calls) = setup_streaming(
+            vec![
+                vec![
+                    streamed_call_start(0, "provider-call-cancel", "astra_tool_0", "{\"query\":"),
+                    streamed_call_arguments(0, "\"Astra\"}"),
+                    stream_completed(FinishReason::ToolCalls),
+                ],
+                vec![
+                    ModelStreamEvent::TextDelta("This response must not be reached.".into()),
+                    stream_completed(FinishReason::Stop),
+                ],
+            ],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut stream = service.run_stream(request()).await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            AgentToolUseStreamEvent::ToolExecutionStarted { .. }
+        ));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            AgentToolUseStreamEvent::ToolExecutionCompleted { .. }
+        ));
+        drop(stream);
+
+        assert_eq!(calls.lock().await.len(), 1);
+        let replay = service.run_stream(request()).await;
+        assert!(replay
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("cannot be replayed"));
+        assert_eq!(calls.lock().await.len(), 1);
+        assert_eq!(provider.requests.lock().await.len(), 1);
     }
 
     #[tokio::test]
