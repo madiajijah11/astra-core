@@ -1623,6 +1623,53 @@ impl ConversationTurnStore for SqliteSessionStore {
             .context("failed to commit failed conversation turn")?;
         Ok(failed)
     }
+
+    async fn claim_turn_lease(
+        &self,
+        turn_id: TurnId,
+        owner_id: String,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<ConversationTurnLease> {
+        self.claim_turn_lease_impl(turn_id, owner_id, now_ms, ttl_ms).await
+    }
+
+    async fn get_turn_lease(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
+        self.get_turn_lease_impl(turn_id).await
+    }
+
+    async fn release_turn_lease(
+        &self,
+        lease: ConversationTurnLease,
+        released_at_ms: i64,
+    ) -> Result<bool> {
+        self.release_turn_lease_impl(lease, released_at_ms).await
+    }
+
+    async fn complete_turn_with_lease(
+        &self,
+        request: CompleteTurnRequest,
+        lease: ConversationTurnLease,
+    ) -> Result<ConversationTurn> {
+        self.complete_turn_with_lease_impl(request, lease).await
+    }
+
+    async fn fail_turn_with_lease(
+        &self,
+        request: FailTurnRequest,
+        lease: ConversationTurnLease,
+    ) -> Result<ConversationTurn> {
+        self.fail_turn_with_lease_impl(request, lease).await
+    }
+
+    async fn list_recoverable_pending_turns(
+        &self,
+        query: PendingTurnQuery,
+        now_ms: i64,
+    ) -> Result<Vec<ConversationTurn>> {
+        self.list_recoverable_pending_turns_impl(query, now_ms).await
+    }
+
 }
 
 fn sqlite_integer(value: u64, field: &str) -> Result<i64> {
@@ -1974,7 +2021,7 @@ impl SqliteSessionStore {
 
         if result.rows_affected() == 1 {
             r
-    async fn claim_turn_lease(
+    async fn claim_turn_lease_impl(
         &self,
         turn_id: TurnId,
         owner_id: String,
@@ -2076,7 +2123,7 @@ impl SqliteSessionStore {
         Ok(lease)
     }
 
-    async fn get_turn_lease(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
+    async fn get_turn_lease_impl(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
         let row = sqlx::query(
             "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
              FROM conversation_turn_leases WHERE turn_id = ?1",
@@ -2088,7 +2135,7 @@ impl SqliteSessionStore {
         row.map(turn_lease_from_row).transpose()
     }
 
-    async fn release_turn_lease(
+    async fn release_turn_lease_impl(
         &self,
         lease: ConversationTurnLease,
         released_at_ms: i64,
@@ -2121,7 +2168,7 @@ impl SqliteSessionStore {
         Ok(result.rows_affected() == 1)
     }
 
-    async fn list_recoverable_pending_turns(
+    async fn list_recoverable_pending_turns_impl(
         &self,
         query: PendingTurnQuery,
         now_ms: i64,
@@ -2157,7 +2204,7 @@ impl SqliteSessionStore {
         rows.into_iter().map(turn_from_row).collect()
     }
 
-    async fn complete_turn_with_lease(
+    async fn complete_turn_with_lease_impl(
         &self,
         request: CompleteTurnRequest,
         lease: ConversationTurnLease,
@@ -2326,7 +2373,7 @@ impl SqliteSessionStore {
         Ok(completed)
     }
 
-        async fn fail_turn_with_lease(
+        async fn fail_turn_with_lease_impl(
         &self,
         request: FailTurnRequest,
         lease: ConversationTurnLease,
