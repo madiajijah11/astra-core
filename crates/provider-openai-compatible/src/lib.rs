@@ -959,7 +959,10 @@ mod tests {
 
         let captured = state.captured.lock().await.clone().unwrap();
         assert_eq!(captured.body["tools"][0]["type"], "function");
-        assert_eq!(captured.body["tools"][0]["function"]["name"], "astra_tool_0");
+        assert_eq!(
+            captured.body["tools"][0]["function"]["name"],
+            "astra_tool_0"
+        );
         assert_eq!(captured.body["messages"][2]["role"], "assistant");
         assert_eq!(
             captured.body["messages"][2]["tool_calls"][0]["id"],

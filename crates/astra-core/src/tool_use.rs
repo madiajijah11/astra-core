@@ -618,12 +618,9 @@ mod tests {
             max_tool_calls: 1,
             max_tool_calls_per_round: 1,
         };
-        let service = AgentToolUseService::with_config(
-            service.engine.clone(),
-            service.tools.clone(),
-            config,
-        )
-        .expect("valid config");
+        let service =
+            AgentToolUseService::with_config(service.engine.clone(), service.tools.clone(), config)
+                .expect("valid config");
         assert!(service.run(request()).await.is_err());
         assert!(calls.lock().await.is_empty());
     }
