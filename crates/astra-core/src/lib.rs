@@ -7,6 +7,7 @@ pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod recovery;
+pub mod retrieval;
 pub mod runtime;
 pub mod sessions;
 pub mod tool_use;
@@ -68,4 +69,9 @@ pub use embeddings::{
     EmbeddingVector, MemoryEmbedding, MemoryVectorSearchQuery, MemoryVectorSearchResult,
     MemoryVectorStore, MAX_EMBEDDING_BATCH_SIZE, MAX_EMBEDDING_DIMENSIONS,
     MAX_EMBEDDING_INPUT_BYTES,
+};
+
+pub use retrieval::{
+    MemoryHybridSearchQuery, MemoryHybridSearchResult, MemoryRetrievalEngine,
+    DEFAULT_RRF_RANK_CONSTANT, MAX_HYBRID_CANDIDATES_PER_BRANCH,
 };
