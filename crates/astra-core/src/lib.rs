@@ -29,9 +29,12 @@ pub use tools::{
     DefaultDenyToolPolicy, InMemoryToolAuditSink, ToolAllowlistPolicy, ToolAuditEvent,
     ToolAuditEventKind, ToolAuditSink, ToolCallId, ToolDefinition, ToolDiscoveryRequest,
     ToolEngine, ToolErrorCode, ToolExecutionClass, ToolExecutionContext, ToolExecutionError,
-    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
-    ToolExecutionRequest, ToolExecutionResolution, ToolExecutionResult, ToolHandler, ToolId,
-    ToolPolicy, ToolPolicyDecision, ToolPolicyRequest, ToolRegistry,
+    ConsumeToolApprovalRequest, ToolApprovalDecision, ToolApprovalDecisionRequest,
+    ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore,
+    ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionRequest,
+    ToolExecutionResolution, ToolExecutionResult, ToolHandler, ToolId, ToolPolicy,
+    ToolPolicyDecision, ToolPolicyRequest, ToolRegistry, tool_input_sha256,
 };
 
 pub use sessions::{

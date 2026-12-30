@@ -8,7 +8,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use boon::{Compiler, Draft, SchemaIndex, Schemas, SchemeUrlLoader};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -418,6 +419,11 @@ pub enum ToolErrorCode {
     ConcurrencyUnavailable,
     ExecutionFailed,
     OutputTooLarge,
+    ApprovalExpired,
+    ApprovalRejected,
+    ApprovalMismatch,
+    ApprovalAlreadyConsumed,
+    ApprovalUnavailable,
 }
 
 /// Sanitized execution error. It deliberately carries no handler or policy
@@ -623,6 +629,288 @@ pub trait ToolExecutionLedger: ToolAuditSink {
     ) -> Result<ToolExecutionLedgerRecord>;
 }
 
+const MAX_TOOL_APPROVAL_TTL_MS: u64 = 15 * 60 * 1_000;
+
+/// Stable identifier for one human approval request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ToolApprovalId(String);
+
+impl ToolApprovalId {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        validate_tool_identifier(&value, "approval_id")?;
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ToolApprovalId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Lifecycle state of one approval bound to one immutable tool invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    Consumed,
+}
+
+/// Human decision attached to a pending approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolApprovalDecision {
+    Approve,
+    Reject,
+}
+
+/// Durable approval metadata. Raw tool arguments are not stored; only a SHA-256
+/// digest binds the approval to the exact argument object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolApprovalRecord {
+    pub id: ToolApprovalId,
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub input_sha256: String,
+    pub status: ToolApprovalStatus,
+    pub requested_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub decision: Option<ToolApprovalDecision>,
+    pub approver_id: Option<String>,
+    pub decided_at_ms: Option<u64>,
+    pub consumed_at_ms: Option<u64>,
+}
+
+impl ToolApprovalRecord {
+    pub fn validate(&self) -> Result<()> {
+        ToolApprovalId::new(self.id.as_str())?;
+        ToolCallId::new(self.call_id.as_str())?;
+        ToolId::new(self.tool_id.as_str())?;
+        validate_tool_identifier(&self.agent_id, "agent_id")?;
+        if let Some(session_id) = &self.session_id {
+            validate_tool_identifier(session_id.as_str(), "session_id")?;
+        }
+        validate_input_digest(&self.input_sha256)?;
+        if self.expires_at_ms <= self.requested_at_ms
+            || self.expires_at_ms - self.requested_at_ms > MAX_TOOL_APPROVAL_TTL_MS
+            || self.updated_at_ms < self.requested_at_ms
+        {
+            bail!("tool approval timestamps or expiry are invalid");
+        }
+        if let Some(approver_id) = &self.approver_id {
+            validate_tool_identifier(approver_id, "approver_id")?;
+        }
+
+        let decision_pair_valid = match (
+            self.decision,
+            self.approver_id.as_ref(),
+            self.decided_at_ms,
+        ) {
+            (None, None, None) => true,
+            (Some(_), Some(_), Some(decided_at_ms)) => {
+                decided_at_ms >= self.requested_at_ms && decided_at_ms <= self.updated_at_ms
+            }
+            _ => false,
+        };
+        if !decision_pair_valid {
+            bail!("tool approval decision metadata is inconsistent");
+        }
+
+        let valid = match self.status {
+            ToolApprovalStatus::Pending => {
+                self.decision.is_none() && self.consumed_at_ms.is_none()
+            }
+            ToolApprovalStatus::Approved => {
+                self.decision == Some(ToolApprovalDecision::Approve)
+                    && self.consumed_at_ms.is_none()
+            }
+            ToolApprovalStatus::Rejected => {
+                self.decision == Some(ToolApprovalDecision::Reject)
+                    && self.consumed_at_ms.is_none()
+            }
+            ToolApprovalStatus::Expired => {
+                self.consumed_at_ms.is_none()
+                    && self.decision != Some(ToolApprovalDecision::Reject)
+            }
+            ToolApprovalStatus::Consumed => {
+                self.decision == Some(ToolApprovalDecision::Approve)
+                    && self.consumed_at_ms.is_some_and(|consumed_at_ms| {
+                        Some(consumed_at_ms) >= self.decided_at_ms
+                            && consumed_at_ms < self.expires_at_ms
+                            && consumed_at_ms <= self.updated_at_ms
+                    })
+            }
+        };
+        if !valid {
+            bail!("tool approval fields do not match its lifecycle status");
+        }
+        Ok(())
+    }
+}
+
+fn validate_input_digest(digest: &str) -> Result<()> {
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        bail!("tool approval input digest must be 64 lowercase hexadecimal characters");
+    }
+    Ok(())
+}
+
+/// Recursively sort object keys before hashing so semantically identical JSON
+/// objects produce the same digest regardless of insertion order.
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        Value::Object(object) => {
+            let mut keys = object.keys().collect::<Vec<_>>();
+            keys.sort_unstable();
+            let mut canonical = Map::new();
+            for key in keys {
+                canonical.insert(key.clone(), canonicalize_json(&object[key]));
+            }
+            Value::Object(canonical)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Bind an approval to the exact validated JSON argument object.
+pub fn tool_input_sha256(input: &Value) -> Result<String> {
+    if !input.is_object() {
+        bail!("tool approval input must be a JSON object");
+    }
+    let canonical = canonicalize_json(input);
+    let bytes = serde_json::to_vec(&canonical)
+        .context("tool approval input could not be serialized")?;
+    let digest = Sha256::digest(bytes);
+    let mut encoded = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
+    }
+    Ok(encoded)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolApprovalDecisionRequest {
+    pub approval_id: ToolApprovalId,
+    pub approver_id: String,
+    pub decision: ToolApprovalDecision,
+    pub decided_at_ms: u64,
+}
+
+impl ToolApprovalDecisionRequest {
+    pub fn validate(&self) -> Result<()> {
+        ToolApprovalId::new(self.approval_id.as_str())?;
+        validate_tool_identifier(&self.approver_id, "approver_id")?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumeToolApprovalRequest {
+    pub approval_id: ToolApprovalId,
+    pub call_id: ToolCallId,
+    pub tool_id: ToolId,
+    pub agent_id: AgentId,
+    pub session_id: Option<SessionId>,
+    pub input_sha256: String,
+    pub consumed_at_ms: u64,
+}
+
+impl ConsumeToolApprovalRequest {
+    pub fn validate(&self) -> Result<()> {
+        ToolApprovalId::new(self.approval_id.as_str())?;
+        ToolCallId::new(self.call_id.as_str())?;
+        ToolId::new(self.tool_id.as_str())?;
+        validate_tool_identifier(&self.agent_id, "agent_id")?;
+        if let Some(session_id) = &self.session_id {
+            validate_tool_identifier(session_id.as_str(), "session_id")?;
+        }
+        validate_input_digest(&self.input_sha256)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolApprovalStoreErrorCode {
+    NotFound,
+    Expired,
+    Rejected,
+    NotApproved,
+    AlreadyConsumed,
+    BindingMismatch,
+    InvalidTransition,
+    StorageUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolApprovalStoreError {
+    code: ToolApprovalStoreErrorCode,
+}
+
+impl ToolApprovalStoreError {
+    pub fn new(code: ToolApprovalStoreErrorCode) -> Self {
+        Self { code }
+    }
+
+    pub fn code(&self) -> ToolApprovalStoreErrorCode {
+        self.code
+    }
+}
+
+impl fmt::Display for ToolApprovalStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "tool approval operation failed ({:?})", self.code)
+    }
+}
+
+impl Error for ToolApprovalStoreError {}
+
+#[async_trait]
+pub trait ToolApprovalStore: Send + Sync {
+    async fn create_approval(&self, record: ToolApprovalRecord) -> Result<ToolApprovalRecord>;
+
+    async fn get_approval(
+        &self,
+        approval_id: ToolApprovalId,
+    ) -> Result<Option<ToolApprovalRecord>>;
+
+    /// Return unexpired pending requests in creation order.
+    async fn list_pending_approvals(
+        &self,
+        now_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<ToolApprovalRecord>>;
+
+    /// Decide a pending request. An identical decision retry is idempotent.
+    async fn decide_approval(
+        &self,
+        request: ToolApprovalDecisionRequest,
+    ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError>;
+
+    /// Atomically consume an approved request after matching every bound field.
+    async fn consume_approval(
+        &self,
+        request: ConsumeToolApprovalRequest,
+    ) -> std::result::Result<ToolApprovalRecord, ToolApprovalStoreError>;
+}
+
 /// Bounded-purpose in-memory audit sink for tests and local development.
 #[derive(Default)]
 pub struct InMemoryToolAuditSink {
@@ -653,6 +941,7 @@ pub struct ToolEngine {
     registry: ToolRegistry,
     policy: Arc<dyn ToolPolicy>,
     audit: Arc<dyn ToolAuditSink>,
+    approvals: Option<Arc<dyn ToolApprovalStore>>,
 }
 
 impl ToolEngine {
@@ -665,7 +954,15 @@ impl ToolEngine {
             registry,
             policy,
             audit,
+            approvals: None,
         }
+    }
+
+    /// Install a durable approval store. Required before side-effecting tools
+    /// can receive approval requests or execute after approval.
+    pub fn with_approval_store(mut self, approvals: Arc<dyn ToolApprovalStore>) -> Self {
+        self.approvals = Some(approvals);
+        self
     }
 
     /// Return only read-only tool definitions explicitly approved for discovery.
