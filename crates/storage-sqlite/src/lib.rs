@@ -5406,7 +5406,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 7);
+        assert_eq!(migrated_version, 8);
 
         let session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -5773,7 +5773,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -6373,7 +6373,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -6451,7 +6451,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -7486,7 +7486,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 8);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
