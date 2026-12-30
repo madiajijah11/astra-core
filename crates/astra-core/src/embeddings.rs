@@ -220,7 +220,14 @@ impl EmbeddingEngine {
 ///
 /// Callers must also ensure both vectors belong to the same EmbeddingModel
 /// space; vector values alone cannot establish model compatibility.
-pub fn cosine_similarity(left: &EmbeddingVector, right: &EmbeddingVector) -> Result<f32> {
+pub fn cosine_similarity(
+    model: &EmbeddingModel,
+    left: &EmbeddingVector,
+    right: &EmbeddingVector,
+) -> Result<f32> {
+    model.validate()?;
+    left.validate_for(model)?;
+    right.validate_for(model)?;
     if left.dimensions() != right.dimensions() {
         bail!(
             "cannot compare embedding vectors with different dimensions: {} and {}",
@@ -340,10 +347,11 @@ mod tests {
         let orthogonal = EmbeddingVector::new(vec![0.0, 1.0, 0.0]).unwrap();
         let opposite = EmbeddingVector::new(vec![-1.0, 0.0, 0.0]).unwrap();
 
-        assert!((cosine_similarity(&parallel, &same).unwrap() - 1.0).abs() < 1e-6);
-        assert!(cosine_similarity(&parallel, &orthogonal).unwrap().abs() < 1e-6);
-        assert!((cosine_similarity(&parallel, &opposite).unwrap() + 1.0).abs() < 1e-6);
-        assert!(cosine_similarity(&parallel, &EmbeddingVector::new(vec![1.0]).unwrap()).is_err());
+        let model = model();
+        assert!((cosine_similarity(&model, &parallel, &same).unwrap() - 1.0).abs() < 1e-6);
+        assert!(cosine_similarity(&model, &parallel, &orthogonal).unwrap().abs() < 1e-6);
+        assert!((cosine_similarity(&model, &parallel, &opposite).unwrap() + 1.0).abs() < 1e-6);
+        assert!(cosine_similarity(&model, &parallel, &EmbeddingVector::new(vec![1.0]).unwrap()).is_err());
     }
 
     #[tokio::test]
