@@ -840,6 +840,55 @@ mod tests {
             .unwrap()
     }
 
+    async fn mock_stream_tool_completion(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        Json(request_body): Json<Value>,
+    ) -> Response<Body> {
+        let authorization = headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        *state.captured.lock().await = Some(CapturedRequest {
+            authorization,
+            body: request_body,
+        });
+
+        let body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-streamed","type":"function","function":{"name":"astra_tool_0","arguments":"{\"query\":"}}]},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Astra\"}"}}]},"finish_reason":null}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":18,"completion_tokens":4}}"#,
+            "\n\n",
+            "data: [DONE]\n\n"
+        );
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn start_mock_stream_tool_server() -> (String, MockState, JoinHandle<()>) {
+        let state = MockState {
+            status: StatusCode::OK,
+            response_body: Value::Null,
+            captured: Arc::new(Mutex::new(None)),
+        };
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_stream_tool_completion))
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        (format!("http://{address}/v1"), state, task)
+    }
+
     async fn start_mock_stream_server() -> (String, MockState, JoinHandle<()>) {
         let state = MockState {
             status: StatusCode::OK,
@@ -1113,6 +1162,80 @@ mod tests {
         );
         assert!(captured.body["stream"].as_bool().unwrap_or(false));
         assert_eq!(captured.body["model"], "test-model");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_function_call_fragments_and_includes_tool_definitions() {
+        let (base_url, state, server) = start_mock_stream_tool_server().await;
+        let provider =
+            OpenAiCompatibleProvider::with_api_key(config(base_url), "secret-test-api-key")
+                .unwrap();
+
+        let mut stream = provider
+            .stream(ModelRequest {
+                model: "test-model".into(),
+                messages: vec![
+                    ModelMessage {
+                        role: MessageRole::System,
+                        content: "System".into(),
+                    },
+                    ModelMessage {
+                        role: MessageRole::User,
+                        content: "Find Astra".into(),
+                    },
+                ],
+                temperature: None,
+                max_output_tokens: 64,
+                tools: vec![ModelToolDefinition {
+                    name: "astra_tool_0".into(),
+                    description: "Read-only lookup".into(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": { "query": { "type": "string" } },
+                        "required": ["query"],
+                        "additionalProperties": false
+                    }),
+                }],
+                tool_exchanges: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let mut deltas = Vec::new();
+        let mut completion = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelStreamEvent::ToolCallDelta(delta) => deltas.push(delta),
+                ModelStreamEvent::TextDelta(_) => panic!("unexpected text in tool-only fixture"),
+                ModelStreamEvent::Completed {
+                    finish_reason,
+                    usage,
+                } => completion = Some((finish_reason, usage)),
+            }
+        }
+
+        assert_eq!(deltas.len(), 2);
+        assert_eq!(deltas[0].index, 0);
+        assert_eq!(deltas[0].id.as_deref(), Some("call-streamed"));
+        assert_eq!(deltas[0].name.as_deref(), Some("astra_tool_0"));
+        assert_eq!(deltas[0].arguments_delta, "{\"query\":");
+        assert_eq!(deltas[1].index, 0);
+        assert!(deltas[1].id.is_none());
+        assert!(deltas[1].name.is_none());
+        assert_eq!(deltas[1].arguments_delta, "\"Astra\"}");
+        let (finish_reason, usage) = completion.unwrap();
+        assert_eq!(finish_reason, FinishReason::Other);
+        assert_eq!(usage.unwrap().input_tokens, 18);
+
+        let captured = state.captured.lock().await.clone().unwrap();
+        assert_eq!(
+            captured.authorization.as_deref(),
+            Some("Bearer secret-test-api-key")
+        );
+        assert!(captured.body["stream"].as_bool().unwrap_or(false));
+        assert_eq!(captured.body["tools"][0]["function"]["name"], "astra_tool_0");
 
         server.abort();
     }
