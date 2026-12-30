@@ -2945,7 +2945,10 @@ mod tests {
     async fn durable_tool_ledger_finalizes_started_calls_and_rejects_duplicate_starts() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let started = tool_audit_event(
             "turn-2-tool-1",
@@ -2990,7 +2993,10 @@ mod tests {
     async fn durable_tool_ledger_records_pre_execution_denials_without_starting_them() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
 
         let denied = tool_audit_event(
             "turn-3-tool-1",
