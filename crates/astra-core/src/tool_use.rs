@@ -6,14 +6,18 @@
 //! excluded until a durable execution ledger can make crash recovery safe.
 
 use crate::{
-    AgentEngine, AgentRunHistoryRequest, AgentRunResult, ModelMessage, ModelToolDefinition,
-    ModelToolExchange, ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolEngine,
-    ToolErrorCode, ToolExecutionContext, ToolExecutionRequest,
+    AgentEngine, AgentRunHistoryRequest, AgentRunResult, FinishReason, ModelMessage,
+    ModelStreamEvent, ModelToolCall, ModelToolCallDelta, ModelToolDefinition, ModelToolExchange,
+    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolDefinition, ToolEngine,
+    ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
 };
 use anyhow::{anyhow, bail, Context, Result};
-use serde_json::json;
+use futures_core::Stream;
+use futures_util::StreamExt;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -102,6 +106,113 @@ pub struct AgentToolUseResponse {
     pub tool_calls_executed: u32,
 }
 
+/// Event emitted by bounded streaming tool orchestration.
+#[derive(Debug, Clone)]
+pub enum AgentToolUseStreamEvent {
+    TextDelta(String),
+    ToolExecutionStarted {
+        tool_id: ToolId,
+        tool_name: String,
+    },
+    ToolExecutionCompleted {
+        tool_id: ToolId,
+        tool_name: String,
+        duration_ms: u64,
+    },
+    ToolExecutionFailed {
+        tool_id: ToolId,
+        tool_name: String,
+        code: ToolErrorCode,
+        execution_started: bool,
+    },
+    Completed(Box<AgentToolUseResponse>),
+}
+
+/// Owned stream returned by AgentToolUseService::run_stream.
+pub type AgentToolUseEventStream =
+    Pin<Box<dyn Stream<Item = Result<AgentToolUseStreamEvent>> + Send + 'static>>;
+
+const MAX_STREAM_TOOL_ARGUMENT_BYTES: usize = 1_048_576;
+
+#[derive(Default)]
+struct PendingStreamToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
+}
+
+impl PendingStreamToolCall {
+    fn append(&mut self, delta: ModelToolCallDelta) -> Result<()> {
+        if let Some(id) = delta.id {
+            set_consistent_fragment(&mut self.id, id, "tool-call ID")?;
+        }
+        if let Some(name) = delta.name {
+            set_consistent_fragment(&mut self.name, name, "tool function name")?;
+        }
+        let new_len = self
+            .arguments
+            .len()
+            .checked_add(delta.arguments_delta.len())
+            .context("streamed tool arguments length overflowed")?;
+        if new_len > MAX_STREAM_TOOL_ARGUMENT_BYTES {
+            bail!("streamed tool arguments exceeded the maximum size");
+        }
+        self.arguments.push_str(&delta.arguments_delta);
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ModelToolCall> {
+        let id = self.id.context("streamed tool call is missing its ID")?;
+        ToolCallId::new(id.clone()).context("provider returned an invalid streamed tool-call ID")?;
+        let name = self
+            .name
+            .filter(|name| !name.trim().is_empty())
+            .context("streamed tool call is missing its function name")?;
+        let arguments: Value = serde_json::from_str(&self.arguments)
+            .context("provider returned incomplete or invalid streamed tool arguments")?;
+        if !arguments.is_object() {
+            bail!("streamed tool-call arguments must be a JSON object");
+        }
+        Ok(ModelToolCall {
+            id,
+            name,
+            arguments,
+        })
+    }
+}
+
+fn set_consistent_fragment(
+    target: &mut Option<String>,
+    value: String,
+    field: &str,
+) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("streamed {field} must not be empty");
+    }
+    match target {
+        Some(existing) if existing != &value => {
+            bail!("provider changed the streamed {field} during one tool call");
+        }
+        Some(_) => {}
+        None => *target = Some(value),
+    }
+    Ok(())
+}
+
+fn finish_stream_tool_calls(
+    pending: std::collections::BTreeMap<u32, PendingStreamToolCall>,
+) -> Result<Vec<ModelToolCall>> {
+    let count = pending.len();
+    let mut calls = Vec::with_capacity(count);
+    for (expected_index, (index, call)) in pending.into_iter().enumerate() {
+        if index != expected_index as u32 {
+            bail!("provider streamed non-contiguous tool-call indexes");
+        }
+        calls.push(call.finish()?);
+    }
+    Ok(calls)
+}
+
 /// Coordinates AgentEngine with the governed ToolEngine.
 ///
 /// The service has no provider-specific behavior. The selected ModelProvider
@@ -154,6 +265,359 @@ impl AgentToolUseService {
                 timeout_agent_id, timeout_seconds
             )
         })?
+    }
+
+    /// Run the bounded model/tool/model loop while forwarding text and tool status.
+    ///
+    /// Tool calls are assembled only from complete provider events. No native
+    /// handler is dispatched until the provider emits its terminal completion.
+    pub async fn run_stream(
+        &self,
+        request: AgentToolUseRequest,
+    ) -> Result<AgentToolUseEventStream> {
+        request.validate()?;
+        let history_request = request.to_history_request();
+        history_request.validate()?;
+        let timeout_seconds = self
+            .engine
+            .agent_timeout_seconds(&request.agent_id)
+            .await
+            .context("failed to resolve agent streaming timeout")?;
+
+        self.tools
+            .ensure_execution_scope_unused(&request.execution_scope, self.config.max_tool_calls)
+            .await
+            .context("pending tool-use turn contains prior execution records and cannot be replayed")?;
+
+        let definitions = self
+            .tools
+            .available_read_only_definitions(&request.agent_id, request.session_id.clone())
+            .await
+            .into_iter()
+            .take(MAX_EXPOSED_TOOLS)
+            .collect::<Vec<_>>();
+
+        let mut alias_to_definition = BTreeMap::new();
+        let mut model_tools = Vec::with_capacity(definitions.len());
+        for (index, definition) in definitions.iter().enumerate() {
+            let alias = format!("astra_tool_{index}");
+            alias_to_definition.insert(alias.clone(), definition.clone());
+            model_tools.push(ModelToolDefinition {
+                name: alias,
+                description: format!("{}: {}", definition.name, definition.description),
+                parameters: definition.input_schema.clone(),
+            });
+        }
+
+        let service = self.clone();
+        let request_for_stream = request.clone();
+        let history_for_stream = history_request;
+        let tools_for_stream = model_tools;
+        let aliases_for_stream = alias_to_definition;
+        let started = Instant::now();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+        let stream = async_stream::stream! {
+            let mut exchanges = Vec::new();
+            let mut seen_call_ids = HashSet::new();
+            let mut tool_rounds = 0_u32;
+            let mut tool_calls_requested = 0_u32;
+            let mut tool_calls_executed = 0_u32;
+            let mut total_usage = TokenUsage::default();
+            let mut has_usage = false;
+            let mut complete_output = String::new();
+
+            loop {
+                let step_stream = tokio::time::timeout_at(
+                    deadline,
+                    service.engine.run_tool_model_stream_step(
+                        history_for_stream.clone(),
+                        tools_for_stream.clone(),
+                        exchanges.clone(),
+                    ),
+                )
+                .await;
+                let mut step_stream = match step_stream {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => {
+                        yield Err(error.context("streaming model generation failed during tool orchestration"));
+                        return;
+                    }
+                    Err(_) => {
+                        yield Err(anyhow!("agent exceeded its total streaming tool-use timeout"));
+                        return;
+                    }
+                };
+
+                let mut step_text = String::new();
+                let mut pending_calls = std::collections::BTreeMap::new();
+                let mut finish_reason = FinishReason::Other;
+                let mut step_usage = None;
+                let mut received_terminal = false;
+
+                loop {
+                    let next = tokio::time::timeout_at(deadline, step_stream.next()).await;
+                    let next = match next {
+                        Ok(next) => next,
+                        Err(_) => {
+                            yield Err(anyhow!("agent exceeded its total streaming tool-use timeout"));
+                            return;
+                        }
+                    };
+                    match next {
+                        Some(Ok(ModelStreamEvent::TextDelta(delta))) => {
+                            if !delta.is_empty() {
+                                step_text.push_str(&delta);
+                                complete_output.push_str(&delta);
+                                yield Ok(AgentToolUseStreamEvent::TextDelta(delta));
+                            }
+                        }
+                        Some(Ok(ModelStreamEvent::ToolCallDelta(delta))) => {
+                            if delta.index >= service.config.max_tool_calls_per_round {
+                                yield Err(anyhow!("provider exceeded the configured per-round tool-call limit"));
+                                return;
+                            }
+                            if !pending_calls.contains_key(&delta.index)
+                                && pending_calls.len() >= service.config.max_tool_calls_per_round as usize
+                            {
+                                yield Err(anyhow!("provider exceeded the configured per-round tool-call limit"));
+                                return;
+                            }
+                            if let Err(error) = pending_calls
+                                .entry(delta.index)
+                                .or_insert_with(PendingStreamToolCall::default)
+                                .append(delta)
+                            {
+                                yield Err(error);
+                                return;
+                            }
+                        }
+                        Some(Ok(ModelStreamEvent::Completed { finish_reason: reason, usage })) => {
+                            finish_reason = reason;
+                            step_usage = usage;
+                            received_terminal = true;
+                            break;
+                        }
+                        Some(Err(error)) => {
+                            yield Err(error.context("provider streaming tool-use step failed"));
+                            return;
+                        }
+                        None => break,
+                    }
+                }
+
+                if !received_terminal {
+                    yield Err(anyhow!("provider tool-use stream ended without terminal completion"));
+                    return;
+                }
+
+                if let Some(usage) = step_usage {
+                    has_usage = true;
+                    total_usage.input_tokens =
+                        total_usage.input_tokens.saturating_add(usage.input_tokens);
+                    total_usage.output_tokens =
+                        total_usage.output_tokens.saturating_add(usage.output_tokens);
+                }
+
+                let tool_calls = match finish_stream_tool_calls(pending_calls) {
+                    Ok(calls) => calls,
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                };
+
+                if tool_calls.is_empty() {
+                    if step_text.trim().is_empty() {
+                        yield Err(anyhow!("agent returned an empty final streamed response"));
+                        return;
+                    }
+                    let execution = AgentRunResult {
+                        agent_id: request_for_stream.agent_id.clone(),
+                        provider: match service.engine.agent_model_route(&request_for_stream.agent_id).await {
+                            Ok(route) => route.provider,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        },
+                        model: match service.engine.agent_model_route(&request_for_stream.agent_id).await {
+                            Ok(route) => route.model,
+                            Err(error) => {
+                                yield Err(error);
+                                return;
+                            }
+                        },
+                        output: complete_output,
+                        finish_reason,
+                        usage: has_usage.then_some(total_usage),
+                        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    };
+                    yield Ok(AgentToolUseStreamEvent::Completed(Box::new(
+                        AgentToolUseResponse {
+                            execution,
+                            tool_rounds,
+                            tool_calls_requested,
+                            tool_calls_executed,
+                        },
+                    )));
+                    return;
+                }
+
+                if tool_rounds >= service.config.max_tool_rounds {
+                    yield Err(anyhow!("agent exceeded the configured maximum tool-use rounds"));
+                    return;
+                }
+                let requested_this_round = match u32::try_from(tool_calls.len()) {
+                    Ok(count) => count,
+                    Err(_) => {
+                        yield Err(anyhow!("provider returned too many tool calls"));
+                        return;
+                    }
+                };
+                if requested_this_round > service.config.max_tool_calls_per_round
+                    || tool_calls_requested.saturating_add(requested_this_round)
+                        > service.config.max_tool_calls
+                {
+                    yield Err(anyhow!("agent exceeded the configured maximum tool-call count"));
+                    return;
+                }
+
+                // Validate the entire completed batch before executing its first call.
+                for call in &tool_calls {
+                    if ToolCallId::new(call.id.clone()).is_err() {
+                        yield Err(anyhow!("provider returned an invalid streamed tool-call ID"));
+                        return;
+                    }
+                    if !seen_call_ids.insert(call.id.clone()) {
+                        yield Err(anyhow!("provider returned a duplicate streamed tool-call ID"));
+                        return;
+                    }
+                    if !aliases_for_stream.contains_key(&call.name) {
+                        yield Err(anyhow!("model requested a tool that was not advertised to this agent"));
+                        return;
+                    }
+                    if !call.arguments.is_object() {
+                        yield Err(anyhow!("model streamed non-object tool arguments"));
+                        return;
+                    }
+                }
+
+                let mut results = Vec::with_capacity(tool_calls.len());
+                for (call_index, call) in tool_calls.iter().enumerate() {
+                    let Some(definition) = aliases_for_stream.get(&call.name) else {
+                        yield Err(anyhow!("model requested an unavailable tool"));
+                        return;
+                    };
+                    let ordinal = tool_calls_requested.saturating_add(call_index as u32 + 1);
+                    let call_id = match ToolCallId::new(format!(
+                        "{}-tool-{ordinal}",
+                        request_for_stream.execution_scope
+                    )) {
+                        Ok(call_id) => call_id,
+                        Err(error) => {
+                            yield Err(error.context("could not construct stable streamed tool-call ID"));
+                            return;
+                        }
+                    };
+                    let context = ToolExecutionContext {
+                        call_id,
+                        agent_id: request_for_stream.agent_id.clone(),
+                        session_id: request_for_stream.session_id.clone(),
+                    };
+                    yield Ok(AgentToolUseStreamEvent::ToolExecutionStarted {
+                        tool_id: definition.id.clone(),
+                        tool_name: definition.name.clone(),
+                    });
+
+                    let execution = tokio::time::timeout_at(
+                        deadline,
+                        service.tools.execute(ToolExecutionRequest {
+                            tool_id: definition.id.clone(),
+                            context,
+                            input: call.arguments.clone(),
+                        }),
+                    )
+                    .await;
+                    let execution = match execution {
+                        Ok(result) => result,
+                        Err(_) => {
+                            yield Err(anyhow!("agent exceeded its total streaming tool-use timeout during native tool execution"));
+                            return;
+                        }
+                    };
+
+                    let content = match execution {
+                        Ok(result) => {
+                            tool_calls_executed = tool_calls_executed.saturating_add(1);
+                            yield Ok(AgentToolUseStreamEvent::ToolExecutionCompleted {
+                                tool_id: definition.id.clone(),
+                                tool_name: definition.name.clone(),
+                                duration_ms: result.duration_ms,
+                            });
+                            match serde_json::to_string(&result.output) {
+                                Ok(content) => content,
+                                Err(error) => {
+                                    yield Err(error.into());
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            yield Ok(AgentToolUseStreamEvent::ToolExecutionFailed {
+                                tool_id: definition.id.clone(),
+                                tool_name: definition.name.clone(),
+                                code: error.code(),
+                                execution_started: error.execution_started(),
+                            });
+                            if error.execution_started()
+                                || matches!(
+                                    error.code(),
+                                    ToolErrorCode::PolicyUnavailable
+                                        | ToolErrorCode::AuditUnavailable
+                                        | ToolErrorCode::DeadlineExceeded
+                                )
+                            {
+                                yield Err(anyhow!(
+                                    "streamed tool orchestration stopped safely ({:?}, execution_started={})",
+                                    error.code(),
+                                    error.execution_started()
+                                ));
+                                return;
+                            }
+                            match serde_json::to_string(&json!({
+                                "error": {
+                                    "code": error.code(),
+                                    "execution_started": false
+                                }
+                            })) {
+                                Ok(content) => content,
+                                Err(encode_error) => {
+                                    yield Err(encode_error.into());
+                                    return;
+                                }
+                            }
+                        }
+                    };
+
+                    results.push(ModelToolResult {
+                        tool_call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        content,
+                    });
+                }
+
+                exchanges.push(ModelToolExchange {
+                    assistant_content: step_text,
+                    tool_calls,
+                    results,
+                });
+                tool_rounds = tool_rounds.saturating_add(1);
+                tool_calls_requested =
+                    tool_calls_requested.saturating_add(requested_this_round);
+            }
+        };
+        Ok(Box::pin(stream))
     }
 
     async fn run_inner(
