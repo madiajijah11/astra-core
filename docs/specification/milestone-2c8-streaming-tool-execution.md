@@ -186,3 +186,8 @@ Validated on Ubuntu latest and Windows Server 2022 with Rust 1.100.1:
   - SQLite adapter: 30
 - Clippy with warnings denied: passed on both platforms.
 - GitHub Actions run #159: [Linux + Windows CI](https://github.com/madiajijah11/astra-core/actions/runs/52665665456).
+
+## Follow-on milestone
+
+Milestone 2C.9 adds durable batch and result checkpoints to the 2C.8 streaming
+path. See the 2C.9 specification for transactional persistence and resume.

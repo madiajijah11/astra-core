@@ -177,35 +177,70 @@ This is fail-closed replay prevention, not exactly-once external effects.
 Automatic continuation after a completed tool call requires a future durable
 tool-result checkpoint design.
 
-## ADR-010: Streaming tool calls are assembled before dispatch and never blindly replayed
+## ADR-011: Tool result checkpoints commit atomically with execution completion
 
-Status: Accepted for Milestone 2C.8
+Status: Accepted for Milestone 2C.9
 
-Provider streaming adapters emit provider-neutral fragments only. The
-AgentToolUseService assembles each call by index and validates the full
-assistant batch after a terminal completion event. No handler is invoked for a
-partial call, truncated stream, malformed argument object, duplicate call ID,
-non-contiguous index, or alias not advertised to the model.
+A model tool-call batch is immutable and persisted before the first handler
+dispatch. It binds the durable TurnId/round, agent and session, the complete
+validated model-call set, the registered ToolIds, and deterministic execution
+CallIds. This makes an interrupted batch discoverable before a handler is
+re-entered.
 
-Model-driven streaming orchestration is ReadOnly-only. SideEffecting actions
-remain host-initiated through the separate approval boundary in ADR-009.
+For a successful checkpoint-aware execution, the ToolAuditSink receives both
+the Completed event and the corresponding ToolResultCheckpoint. SQLite updates
+the ledger row and inserts the result row in one transaction. The result must
+match the batch's tool ID, ordinal, provider call ID, and function alias. An
+identical retry is idempotent; a conflicting checkpoint is rejected.
 
-Tool calls execute sequentially through ToolEngine. ConversationService
-persists only the final assistant response and completed turn atomically.
-Provider deltas, partial assistant text, and intermediate tool exchanges are
-transient until that terminal commit.
+Resume restores results only when the result checkpoint and Completed ledger
+record agree. A call with no ledger row and no result is eligible for first
+execution. Any ledger record without a result checkpoint, any result without
+a matching Completed ledger record, or any orphan execution record fails
+closed with tool_recovery_required. A handler that may have run is never
+blindly retried.
 
-A cancelled or timed-out in-flight handler may have performed its operation.
-After Started, the execution guard attempts to transition the durable ledger
-to Unknown using an Interrupted event. If the process terminates before that
-write completes, the Started row remains subject to explicit 2C.6 recovery.
+Tool result checkpoints and batch arguments are persisted as JSON in SQLite.
+The application does not encrypt these payloads. The deployment is responsible
+for protecting database files and backups, limiting access, and defining
+retention. Tool authors must not return credentials or unnecessary sensitive
+data as tool outputs.
 
-Tool results are not yet durable checkpoints. If a pending turn has any
-execution record for its deterministic TurnId/ordinal CallId range, retries
-fail closed with tool_recovery_required. This avoids repeating an operation
-whose result may have been lost. A turn with no execution record remains
-resumable through its stable turn and message identities.
+The model-driven tool path continues to expose ReadOnly tools only. The 2C.7
+host-initiated approval path is unchanged. This design guarantees durable
+resume from an atomically committed result, not exactly-once effects in an
+external system.
 
-This is fail-closed replay prevention, not exactly-once external effects.
-Automatic continuation after a completed tool call requires a future durable
-tool-result checkpoint design.
+## ADR-011: Tool result checkpoints commit atomically with execution completion
+
+Status: Accepted for Milestone 2C.9
+
+A model tool-call batch is immutable and persisted before the first handler
+dispatch. It binds the durable TurnId/round, agent and session, the complete
+validated model-call set, the registered ToolIds, and deterministic execution
+CallIds. This makes an interrupted batch discoverable before a handler is
+re-entered.
+
+For a successful checkpoint-aware execution, the ToolAuditSink receives both
+the Completed event and the corresponding ToolResultCheckpoint. SQLite updates
+the ledger row and inserts the result row in one transaction. The result must
+match the batch's tool ID, ordinal, provider call ID, and function alias. An
+identical retry is idempotent; a conflicting checkpoint is rejected.
+
+Resume restores results only when the result checkpoint and Completed ledger
+record agree. A call with no ledger row and no result is eligible for first
+execution. Any ledger record without a result checkpoint, any result without
+a matching Completed ledger record, or any orphan execution record fails
+closed with tool_recovery_required. A handler that may have run is never
+blindly retried.
+
+Tool result checkpoints and batch arguments are persisted as JSON in SQLite.
+The application does not encrypt these payloads. The deployment is responsible
+for protecting database files and backups, limiting access, and defining
+retention. Tool authors must not return credentials or unnecessary sensitive
+data as tool outputs.
+
+The model-driven tool path continues to expose ReadOnly tools only. The 2C.7
+host-initiated approval path is unchanged. This design guarantees durable
+resume from an atomically committed result, not exactly-once effects in an
+external system.

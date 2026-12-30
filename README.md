@@ -263,39 +263,62 @@ state. This milestone does not add tool-result checkpoints, automatic retries,
 parallel tool calls, model-directed side effects, or exactly-once guarantees
 for external systems.
 
-## Streaming Tool Execution & Recovery — Milestone 2C.8
+## Durable Tool Result Checkpointing & Resume — Milestone 2C.9
 
-The optional ConversationService tool-use path now supports streaming
-model/tool/model orchestration for policy-approved ReadOnly tools:
+Streaming tool-use turns now persist enough state to continue after interruption:
 
-- Provider-neutral ModelToolCallDelta events carry indexed fragments of call
-  IDs, function names, and JSON arguments. Provider fragments are assembled
-  in memory; no tool executes until the model stream emits terminal completion.
-- The complete batch is checked for contiguous indexes, valid unique IDs,
-  advertised aliases, object arguments, and configured round/call limits
-  before its first dispatch.
-- ReadOnly tools execute sequentially through ToolEngine and return as
-  structured tool exchanges to the next model step. SideEffecting tools remain
-  absent from model discovery; the 2C.7 trusted-host approval path stays
-  separate.
-- ConversationService forwards text and transient tool status events and
-  persists only the final assistant message with atomic turn completion.
-- A cancelled in-flight handler is marked Unknown through the Interrupted
-  audit event when the process runtime is still available. A hard process crash
-  may leave Started for the existing explicit 2C.6 recovery procedure.
-- Tool execution records are not yet result checkpoints. If a pending turn has
-  any call record, a retry fails closed with tool_recovery_required rather than
-  replaying a possibly completed operation. A turn with no tool execution
-  record can still resume with its stable TurnId and message IDs.
+- A complete, validated model tool-call batch is saved before the first handler
+  is dispatched. The batch binds the TurnId, agent/session, round, model call
+  IDs, deterministic Astra execution IDs, tool IDs, arguments, and assistant
+  content for that round.
+- Each successful tool output is stored in the same SQLite transaction that
+  changes the matching execution-ledger row from Started to Completed.
+- On resume, previously checkpointed results are restored into the model/tool
+  exchange. Only calls with no result checkpoint and no execution-ledger row
+  are eligible for dispatch.
+- An execution record without its result checkpoint, a result without a
+  matching Completed ledger row, changed tool bindings, or inconsistent
+  checkpoints fail closed with tool_recovery_required.
+- The final assistant response is still persisted atomically with completion
+  of the conversation turn.
 
-The streaming path requires an audit sink that supports execution lookup.
-SQLite and the in-memory test sink implement this port; a custom sink that
-keeps the default unsupported lookup fails closed before model generation.
-The in-memory sink is process-local and is not a substitute for durable SQLite
-recovery in production.
+SQLite schema v5 adds tool_execution_batches and
+tool_execution_results; legacy databases migrate transactionally. The
+in-memory audit sink implements the same contract for tests only and does not
+survive process restart.
 
-A ToolExecutionStarted stream notification is a transient dispatch status, not
-a durable success receipt. The durable ledger is authoritative for execution
-state. This milestone does not add tool-result checkpoints, automatic retries,
-parallel tool calls, model-directed side effects, or exactly-once guarantees
-for external systems.
+**Checkpoint privacy:** batch arguments and tool result JSON are persisted in
+the SQLite database. They are not encrypted by this layer. Protect the database
+and its backups with appropriate filesystem permissions, disk/backup
+encryption, access controls, and retention policy. Tool handlers should avoid
+returning credentials or unnecessary sensitive data.
+
+## Durable Tool Result Checkpointing & Resume — Milestone 2C.9
+
+Streaming tool-use turns now persist enough state to continue after interruption:
+
+- A complete, validated model tool-call batch is saved before the first handler
+  is dispatched. The batch binds the TurnId, agent/session, round, model call
+  IDs, deterministic Astra execution IDs, tool IDs, arguments, and assistant
+  content for that round.
+- Each successful tool output is stored in the same SQLite transaction that
+  changes the matching execution-ledger row from Started to Completed.
+- On resume, previously checkpointed results are restored into the model/tool
+  exchange. Only calls with no result checkpoint and no execution-ledger row
+  are eligible for dispatch.
+- An execution record without its result checkpoint, a result without a
+  matching Completed ledger row, changed tool bindings, or inconsistent
+  checkpoints fail closed with tool_recovery_required.
+- The final assistant response is still persisted atomically with completion
+  of the conversation turn.
+
+SQLite schema v5 adds tool_execution_batches and
+tool_execution_results; legacy databases migrate transactionally. The
+in-memory audit sink implements the same contract for tests only and does not
+survive process restart.
+
+**Checkpoint privacy:** batch arguments and tool result JSON are persisted in
+the SQLite database. They are not encrypted by this layer. Protect the database
+and its backups with appropriate filesystem permissions, disk/backup
+encryption, access controls, and retention policy. Tool handlers should avoid
+returning credentials or unnecessary sensitive data.

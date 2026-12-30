@@ -310,50 +310,114 @@ milestone can persist tool results and resume from the next orchestration step;
 2C.8 does not claim that capability or exactly-once execution of external
 effects.
 
-## Streaming tool execution and interruption recovery
+## Durable tool result checkpointing and resume
 
-Milestone 2C.8 extends the explicit ConversationService ToolEngine opt-in with
-streaming model/tool/model orchestration. ModelProvider streams provider-neutral
-ModelToolCallDelta values containing a call index and optional ID/name plus
-argument fragments. The provider adapter does not invoke tools.
+Milestone 2C.9 turns the 2C.8 streaming tool loop into a checkpointed
+model/tool/model state machine.
 
-AgentToolUseService owns fragment assembly and enforces:
-- A bounded argument buffer per call.
-- Stable ID and name fragments for each index.
-- A terminal provider completion before JSON parsing or dispatch.
-- Valid object JSON, contiguous indexes, unique call IDs, and aliases advertised
-  by the current read-only discovery snapshot.
-- The configured call, round, and total execution deadlines.
-- Sequential ToolEngine dispatch for ReadOnly tools only.
+Before dispatching a validated assistant tool-call batch,
+AgentToolUseService writes a ToolBatchCheckpoint through ToolAuditSink.
+It records stable TurnId/round ownership, agent/session, assistant content,
+finish reason and usage, the validated model tool calls, their registered
+ToolIds, and deterministic per-call execution IDs. Batch identity is
+immutable; an identical save is idempotent and a conflicting save fails.
 
-No partial function call is executable. EOF, malformed JSON, changed metadata,
-unadvertised aliases, or a missing terminal completion fail before the batch is
-dispatched. SideEffecting tools remain excluded from model discovery. 2C.7
-approval continues to serve trusted-host initiated side effects only.
+A successful checkpoint-aware ToolEngine invocation builds a
+ToolResultCheckpoint. The storage adapter commits that result and the
+execution-ledger Started-to-Completed transition in one transaction. Thus a
+reader cannot observe a Completed execution without its corresponding result
+checkpoint, or a result checkpoint whose ledger transition rolled back.
 
-ConversationService.run_stream forwards text and transient tool status events.
-The assistant response and durable turn completion are committed together only
-after the final model step has completed. Tool output exchanges are passed to
-the next model step in memory; they are not yet durable checkpoints.
+On resume, AgentToolUseService:
+- Loads and validates every stored batch in round/ordinal order.
+- Verifies TurnId, agent/session ownership, tool alias-to-ToolId binding,
+  unique provider call IDs, and matching execution-ledger state.
+- Restores results whose ledger rows are Completed.
+- Executes only calls with no result checkpoint and no execution-ledger row.
+- Rejects a ledger row without a result checkpoint, a result without a
+  Completed ledger row, orphan execution records, and inconsistent checkpoint
+  history as tool_recovery_required.
+- Reconstructs previous ModelToolExchange values and requests the next model
+  response without redispatching completed calls.
 
-Each logical tool call uses the stable TurnId plus a one-based ordinal as its
-ToolCallId. Before resuming a pending tool-use turn, AgentToolUseService checks
-all possible call IDs for that scope through ToolAuditSink.lookup_execution.
-The SQLite and in-memory sinks implement this read. A custom sink with no
-lookup support fails closed. If any call record exists, the pending turn is
-marked tool_recovery_required and is not replayed, because the completed tool
-result may not have been checkpointed for the next model step.
+The final assistant message and durable conversation-turn completion remain a
+single atomic ConversationService operation. Intermediate tool batches/results
+are durable, but partial assistant response text is not independently written
+as a conversation message.
 
-ToolEngine arms an in-flight execution guard after the durable Started event.
-When a handler future is cancelled or its deadline/output boundary makes the
-outcome uncertain, the guard attempts an Interrupted audit write. SQLite
-transitions Started to Unknown. If the process crashes before the guard's
-asynchronous audit write completes, the row remains Started and is handled by
-the existing 2C.6 operator recovery flow. Neither state triggers automatic
-replay.
+SQLite schema v5 introduces tool_execution_batches and
+tool_execution_results. Migrations from schema versions 0 through 4 remain
+transactional. The result table references both the batch and the execution
+ledger. record_completed_with_checkpoint updates the ledger and inserts the
+result under the same SQL transaction.
 
-A call record is enough to block replay, including Completed, Failed, Denied,
-Started, or Unknown. This is deliberately conservative. A future checkpoint
-milestone can persist tool results and resume from the next orchestration step;
-2C.8 does not claim that capability or exactly-once execution of external
-effects.
+**Data handling:** checkpoint tables persist model call arguments and JSON
+tool outputs. These payloads may contain user data. This implementation does
+not encrypt them at the application layer; SQLite inherits the host's file
+permissions and storage protection. Deployments should protect the database
+and backups, apply retention rules, and avoid returning credentials or
+unnecessary sensitive data from tools. The process-local in-memory sink is
+for tests and is not a durable recovery store.
+
+A handler whose execution record exists without a result checkpoint remains
+ambiguous and is never replayed. This is deliberately conservative: a crash
+may have happened after a handler reached an external system but before its
+result transaction committed. This milestone provides resumability from
+atomically committed results, not exactly-once execution across arbitrary
+external systems.
+
+## Durable tool result checkpointing and resume
+
+Milestone 2C.9 turns the 2C.8 streaming tool loop into a checkpointed
+model/tool/model state machine.
+
+Before dispatching a validated assistant tool-call batch,
+AgentToolUseService writes a ToolBatchCheckpoint through ToolAuditSink.
+It records stable TurnId/round ownership, agent/session, assistant content,
+finish reason and usage, the validated model tool calls, their registered
+ToolIds, and deterministic per-call execution IDs. Batch identity is
+immutable; an identical save is idempotent and a conflicting save fails.
+
+A successful checkpoint-aware ToolEngine invocation builds a
+ToolResultCheckpoint. The storage adapter commits that result and the
+execution-ledger Started-to-Completed transition in one transaction. Thus a
+reader cannot observe a Completed execution without its corresponding result
+checkpoint, or a result checkpoint whose ledger transition rolled back.
+
+On resume, AgentToolUseService:
+- Loads and validates every stored batch in round/ordinal order.
+- Verifies TurnId, agent/session ownership, tool alias-to-ToolId binding,
+  unique provider call IDs, and matching execution-ledger state.
+- Restores results whose ledger rows are Completed.
+- Executes only calls with no result checkpoint and no execution-ledger row.
+- Rejects a ledger row without a result checkpoint, a result without a
+  Completed ledger row, orphan execution records, and inconsistent checkpoint
+  history as tool_recovery_required.
+- Reconstructs previous ModelToolExchange values and requests the next model
+  response without redispatching completed calls.
+
+The final assistant message and durable conversation-turn completion remain a
+single atomic ConversationService operation. Intermediate tool batches/results
+are durable, but partial assistant response text is not independently written
+as a conversation message.
+
+SQLite schema v5 introduces tool_execution_batches and
+tool_execution_results. Migrations from schema versions 0 through 4 remain
+transactional. The result table references both the batch and the execution
+ledger. record_completed_with_checkpoint updates the ledger and inserts the
+result under the same SQL transaction.
+
+**Data handling:** checkpoint tables persist model call arguments and JSON
+tool outputs. These payloads may contain user data. This implementation does
+not encrypt them at the application layer; SQLite inherits the host's file
+permissions and storage protection. Deployments should protect the database
+and backups, apply retention rules, and avoid returning credentials or
+unnecessary sensitive data from tools. The process-local in-memory sink is
+for tests and is not a durable recovery store.
+
+A handler whose execution record exists without a result checkpoint remains
+ambiguous and is never replayed. This is deliberately conservative: a crash
+may have happened after a handler reached an external system but before its
+result transaction committed. This milestone provides resumability from
+atomically committed results, not exactly-once execution across arbitrary
+external systems.
