@@ -391,3 +391,10 @@ model, and vector-space identities; separate Query and Document purposes;
 validated finite vectors; and cosine similarity. No embedding vendor is selected
 or required. Durable vector storage, semantic recall, and hybrid ranking remain
 separate implementation slices.
+
+
+Durable memory vectors are stored in SQLite schema v8, bound to exact
+provider/model/vector-space identity and a SHA-256 digest of the memory content.
+Semantic retrieval excludes stale vectors and enforces the same namespace,
+active-status, and expiry boundaries as lexical recall. The current SQLite
+semantic search is an exact scan; a vector index is a later optimization.

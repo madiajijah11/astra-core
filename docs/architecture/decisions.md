@@ -350,3 +350,27 @@ This milestone introduces no concrete embedding provider, credential format,
 vector database, or persistent vector storage. Durable vector records and
 semantic/hybrid retrieval are later milestones. The MemoryStore contract remains
 usable without any embedding dependency.
+
+
+## ADR-016: Durable embeddings are content-bound and SQLite semantic recall is exact-scan first
+
+Status: Accepted for Milestone 2D.4.2
+
+A durable memory embedding is keyed by MemoryId plus exact provider ID, model
+ID, and vector-space ID. The record stores dimensions, little-endian float32
+vector bytes, a SHA-256 digest of the exact source content, and the indexing
+timestamp. Dimensions and vector byte length are checked by both domain and
+database constraints.
+
+Embedding upsert verifies that the source memory exists, is Active, and its
+current content digest matches the embedding record in the same SQLite
+transaction. A content edit does not silently erase an existing vector; that
+vector becomes stale and is excluded from direct reads and semantic recall
+until a fresh embedding is generated and upserted. Archived or expired memories
+are never returned by semantic search.
+
+SQLite semantic recall currently scans exact model-space candidates, decodes
+validated float32 vectors, computes cosine similarity in Astra Core, and ranks
+by similarity, importance, recency, then MemoryId. It is correctness-first and
+does not claim vector-index performance. FTS/vector extensions and external
+vector databases remain optional adapter-side optimizations to benchmark.

@@ -90,3 +90,50 @@ GitHub Actions run #52754228494 on Rust 1.100.1:
   API 1, astra-core 101, provider adapter 9, SQLite adapter 41.
 
 [Open the successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52754228494).
+
+
+## 2D.4.2 — Durable SQLite memory vectors
+
+SQLite schema version 8 adds `memory_embeddings`, keyed by memory ID and exact
+provider/model/space identity. Each row stores dimensions, little-endian
+float32 bytes, the SHA-256 digest of source memory content, and indexing time.
+The database limits vectors to 4,096 dimensions and validates vector byte
+length and digest shape.
+
+The SQLite adapter implements `MemoryVectorStore`:
+
+- Upsert validates the current memory is Active and the source digest matches.
+- Upsert and vector bytes are committed in one transaction.
+- Direct get requires exact provider/model/space/dimension identity and returns
+  no vector when its source content is stale or the memory is archived.
+- Semantic search applies exact model-space, Shared/Agent namespace, Active,
+  expiry, and minimum-importance filters.
+- Semantic search excludes stale content hashes, computes cosine similarity
+  through the core's model-bound scorer, and uses deterministic tie-breaking.
+- Memory rows and tags are read from one SQLite transaction snapshot.
+
+The vector table is additive. Existing memories, tags, sessions, conversations,
+turns, approvals, tool ledger, leases, and checkpoints remain intact during
+the v7-to-v8 transactional migration. All earlier supported schema versions
+continue through the required migrations to v8.
+
+### Performance boundary
+
+The current SQLite semantic path is an exact linear scan over matching
+model-space candidates. It provides deterministic correctness for the initial
+local memory scale, not approximate-nearest-neighbor performance. A vector
+index, FTS/vector extension, or dedicated vector store must be benchmarked
+against the contract before adoption and must not leak into astra-core.
+
+### Validation record
+
+GitHub Actions run #52763623199, Rust 1.100.1:
+
+- Ubuntu latest: formatting, all workspace tests, and Clippy with warnings
+  denied passed.
+- Windows Server 2022: formatting, all workspace tests, and Clippy with
+  warnings denied passed.
+- **156 tests passed, 0 failed** on each platform:
+  API 1, astra-core 101, provider adapter 9, SQLite adapter 45.
+
+[Open the successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52763623199).
