@@ -325,11 +325,11 @@ fn record_matches_filters(memory: &MemoryRecord, query: &MemorySearchQuery) -> b
     memory.status == MemoryStatus::Active
         && memory
             .expires_at_ms
-            .is_none_or(|expires_at_ms| expires_at_ms > query.as_of_ms)
+            .map_or(true, |expires_at_ms| expires_at_ms > query.as_of_ms)
         && is_visible_in_scope(&query.scope, &memory.namespace)
         && query
             .min_importance
-            .is_none_or(|minimum| memory.importance >= minimum)
+            .map_or(true, |minimum| memory.importance >= minimum)
         && (query.kinds.is_empty() || query.kinds.contains(&memory.kind))
         && (query.tags.is_empty()
             || query
@@ -362,8 +362,8 @@ fn is_visible_in_scope(scope: &MemorySearchScope, namespace: &crate::MemoryNames
 mod tests {
     use super::*;
     use crate::{
-        ArchiveMemoryRequest, InMemoryMemoryStore, MemoryId, MemoryKind, MemoryNamespace,
-        MemoryOrigin, MemoryProvenance, NewMemory, UpdateMemoryRequest,
+        ArchiveMemoryRequest, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
+        MemoryProvenance, NewMemory, UpdateMemoryRequest,
     };
     use anyhow::{bail, Result};
     use async_trait::async_trait;
