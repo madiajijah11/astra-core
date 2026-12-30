@@ -1791,6 +1791,148 @@ mod tests {
         }
     }
 
+    struct ConversationToolStreamProvider {
+        requests: AsyncMutex<Vec<ModelRequest>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for ConversationToolStreamProvider {
+        fn provider_id(&self) -> &str {
+            "conversation-tool-stream-mock"
+        }
+
+        async fn generate(&self, _request: ModelRequest) -> Result<ModelResponse> {
+            bail!("streaming conversation fixture must use stream")
+        }
+
+        async fn stream(&self, request: ModelRequest) -> Result<crate::agent::ModelEventStream> {
+            let has_tool_exchange = !request.tool_exchanges.is_empty();
+            self.requests.lock().await.push(request);
+
+            let events = if has_tool_exchange {
+                vec![
+                    Ok(ModelStreamEvent::TextDelta("Astra found ".into())),
+                    Ok(ModelStreamEvent::TextDelta("the requested record.".into())),
+                    Ok(ModelStreamEvent::Completed {
+                        finish_reason: FinishReason::Stop,
+                        usage: Some(TokenUsage {
+                            input_tokens: 18,
+                            output_tokens: 6,
+                        }),
+                    }),
+                ]
+            } else {
+                vec![
+                    Ok(ModelStreamEvent::ToolCallDelta(crate::ModelToolCallDelta {
+                        index: 0,
+                        id: Some("provider-conversation-call-1".into()),
+                        name: Some("astra_tool_0".into()),
+                        arguments_delta: "{\"query\":".into(),
+                    })),
+                    Ok(ModelStreamEvent::ToolCallDelta(crate::ModelToolCallDelta {
+                        index: 0,
+                        id: None,
+                        name: None,
+                        arguments_delta: "\"Astra\"}".into(),
+                    })),
+                    Ok(ModelStreamEvent::Completed {
+                        finish_reason: FinishReason::Other,
+                        usage: Some(TokenUsage {
+                            input_tokens: 10,
+                            output_tokens: 3,
+                        }),
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    struct ConversationReadOnlyTool {
+        definition: crate::ToolDefinition,
+        calls: Arc<AsyncMutex<Vec<serde_json::Value>>>,
+    }
+
+    #[async_trait]
+    impl crate::ToolHandler for ConversationReadOnlyTool {
+        fn definition(&self) -> &crate::ToolDefinition {
+            &self.definition
+        }
+
+        async fn execute(
+            &self,
+            _context: crate::ToolExecutionContext,
+            input: serde_json::Value,
+        ) -> Result<serde_json::Value> {
+            self.calls.lock().await.push(input);
+            Ok(serde_json::json!({"matches": ["Astra Core"]}))
+        }
+    }
+
+    async fn conversation_tool_stream_service(
+        store: Arc<MemorySessionStore>,
+    ) -> (
+        ConversationService,
+        Arc<ConversationToolStreamProvider>,
+        Arc<AsyncMutex<Vec<serde_json::Value>>>,
+    ) {
+        let engine = Arc::new(AgentEngine::new());
+        let provider = Arc::new(ConversationToolStreamProvider {
+            requests: AsyncMutex::new(Vec::new()),
+        });
+        engine.register_provider(provider.clone()).await.unwrap();
+        let mut profile = conversation_agent_profile(5);
+        profile.model.provider = "conversation-tool-stream-mock".into();
+        engine.register_agent(profile).await.unwrap();
+
+        let tool_id = crate::ToolId::new("knowledge.lookup").unwrap();
+        let definition = crate::ToolDefinition {
+            id: tool_id.clone(),
+            name: "Knowledge lookup".into(),
+            description: "Find a read-only knowledge entry.".into(),
+            input_schema: serde_json::json!({
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": { "query": { "type": "string", "minLength": 1 } },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            execution_class: crate::ToolExecutionClass::ReadOnly,
+            timeout_ms: 1_000,
+            max_input_bytes: 1_024,
+            max_output_bytes: 1_024,
+            max_concurrent_calls: 1,
+        };
+        let calls = Arc::new(AsyncMutex::new(Vec::new()));
+        let registry = crate::ToolRegistry::new();
+        registry
+            .register(Arc::new(ConversationReadOnlyTool {
+                definition,
+                calls: Arc::clone(&calls),
+            }))
+            .await
+            .unwrap();
+        let policy: Arc<dyn crate::ToolPolicy> = Arc::new(crate::ToolAllowlistPolicy::new([(
+            "assistant".into(),
+            tool_id,
+        )]));
+        let audit: Arc<dyn crate::ToolAuditSink> =
+            Arc::new(crate::InMemoryToolAuditSink::new());
+        let tool_engine = Arc::new(crate::ToolEngine::new(registry, policy, audit));
+        let store_port: Arc<dyn ConversationTurnStore> = store;
+        let service = ConversationService::with_tool_engine(
+            engine,
+            store_port,
+            tool_engine,
+            ConversationServiceConfig {
+                history_turn_limit: 10,
+            },
+            crate::AgentToolUseConfig::default(),
+        )
+        .unwrap();
+        (service, provider, calls)
+    }
+
     async fn conversation_service(
         store: Arc<MemorySessionStore>,
         should_fail: bool,
@@ -2022,6 +2164,125 @@ mod tests {
         assert_eq!(messages[1].id.as_str(), "assistant-resume");
         assert_eq!(provider.requests.lock().await.len(), 1);
     }
+    #[tokio::test]
+    async fn conversation_stream_forwards_read_only_tool_status_and_persists_final_response() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider, calls) =
+            conversation_tool_stream_service(Arc::clone(&store)).await;
+
+        let mut stream = service
+            .run_stream(conversation_request(
+                "turn-stream-tool-success",
+                "user-stream-tool-success",
+                "assistant-stream-tool-success",
+                "Look up Astra",
+            ))
+            .await
+            .unwrap();
+
+        let mut started = 0;
+        let mut completed_tool = 0;
+        let mut output = String::new();
+        let mut terminal = None;
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ConversationStreamEvent::TextDelta(delta) => output.push_str(&delta),
+                ConversationStreamEvent::ToolExecutionStarted { tool_name, .. } => {
+                    assert_eq!(tool_name, "Knowledge lookup");
+                    started += 1;
+                }
+                ConversationStreamEvent::ToolExecutionCompleted { .. } => {
+                    completed_tool += 1;
+                }
+                ConversationStreamEvent::ToolExecutionFailed { code, .. } => {
+                    panic!("unexpected native tool failure: {code:?}");
+                }
+                ConversationStreamEvent::Completed(response) => terminal = Some(response),
+            }
+        }
+
+        let response = terminal.expect("conversation should complete after the tool round");
+        assert_eq!(response.turn.status, TurnStatus::Completed);
+        assert_eq!(response.execution.output, "Astra found the requested record.");
+        assert_eq!(output, "Astra found the requested record.");
+        assert_eq!(started, 1);
+        assert_eq!(completed_tool, 1);
+        assert_eq!(
+            calls.lock().await.as_slice(),
+            &[serde_json::json!({"query": "Astra"})]
+        );
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tools.len(), 1);
+        assert_eq!(requests[1].tool_exchanges.len(), 1);
+        let tool_result: serde_json::Value =
+            serde_json::from_str(&requests[1].tool_exchanges[0].results[0].content).unwrap();
+        assert_eq!(tool_result["matches"][0], "Astra Core");
+
+        let messages = store
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("session-1").unwrap(),
+                after_sequence: None,
+                limit: MAX_PAGE_SIZE,
+            })
+            .await
+            .unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, ConversationRole::User);
+        assert_eq!(messages[1].role, ConversationRole::Assistant);
+        assert_eq!(messages[1].content, "Astra found the requested record.");
+    }
+
+    #[tokio::test]
+    async fn conversation_stream_marks_tool_turn_recovery_required_instead_of_replaying() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+        let (service, provider, calls) =
+            conversation_tool_stream_service(Arc::clone(&store)).await;
+        let request = conversation_request(
+            "turn-stream-tool-cancel",
+            "user-stream-tool-cancel",
+            "assistant-stream-tool-cancel",
+            "Look up Astra then cancel",
+        );
+
+        let mut stream = service.run_stream(request.clone()).await.unwrap();
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::ToolExecutionStarted { .. }
+        ));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::ToolExecutionCompleted { .. }
+        ));
+        drop(stream);
+
+        assert_eq!(calls.lock().await.len(), 1);
+        let replay = service.run_stream(request).await;
+        assert!(replay.is_err());
+        assert_eq!(calls.lock().await.len(), 1);
+        assert_eq!(provider.requests.lock().await.len(), 1);
+
+        let turn = store
+            .get_turn(TurnId::new("turn-stream-tool-cancel").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Failed);
+        assert_eq!(
+            turn.failure_code.as_ref().unwrap().as_str(),
+            "tool_recovery_required"
+        );
+    }
+
     #[tokio::test]
     async fn conversation_stream_persists_only_after_terminal_completion() {
         let store = Arc::new(MemorySessionStore::default());
