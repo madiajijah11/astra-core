@@ -371,10 +371,11 @@ Records retain type, provenance, confidence, importance, tags, expiry, status,
 and optimistic version. Memory updates require the expected version; archive
 removes a record from normal retrieval without hard-deleting its content.
 
-The retrieval contract is deterministic lexical search with structured
-filters, backed by a durable SQLite adapter (schema v7). Memory records and tags
-are committed transactionally; updates use optimistic versions, and reads
-preserve a consistent SQLite snapshot. Embeddings/vector retrieval, automatic
+The retrieval contract is deterministic, Unicode-aware lexical search with
+structured filters, backed by a durable SQLite adapter (schema v7). Memory
+records and tags are committed transactionally; updates use optimistic
+versions, reads preserve a consistent SQLite snapshot, and result ordering is
+stable before limits are applied. Embeddings/vector retrieval, automatic
 extraction from conversations, memory consolidation, and import/synchronization
 workflows are intentionally separate phases. Astra does not automatically convert model output into trusted
 memory; a caller must explicitly persist a record with its provenance.

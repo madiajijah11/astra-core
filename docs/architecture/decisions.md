@@ -310,3 +310,22 @@ Obsidian, a hosted embedding API, or an external agent framework.
 Astra does not automatically persist every conversation or model output as
 memory. Callers must explicitly submit a validated memory with provenance.
 This avoids treating unverified model-generated statements as trusted facts.
+
+
+## ADR-014: Memory retrieval ranking is defined by Astra Core
+
+Status: Accepted for Milestone 2D.3
+
+Astra Core owns the canonical lexical tokenizer, Unicode-aware matching,
+relevance score, and deterministic tie-break order. Adapters may use a
+database-native prefilter only when it is a correctness-preserving optimization.
+SQLite's built-in `lower()` is ASCII-only without ICU, so non-ASCII queries
+bypass that SQL prefilter and are evaluated by the shared Rust scorer.
+
+Every adapter orders results by score descending, importance descending,
+updated timestamp descending, then MemoryId ascending. The result limit is
+applied only after this ranking. Structured filters are evaluated before the
+shared ranker, and tag filters retain OR semantics.
+
+SQLite FTS5 remains an implementation option to benchmark, not a core contract.
+No vector extension or embedding provider is required for lexical retrieval.
