@@ -651,7 +651,7 @@ pub fn memory_relevance_score(memory: &MemoryRecord, query: &str) -> Option<u32>
     }
 
     let phrase = query.trim().to_lowercase();
-    let mut score = if !phrase.is_empty() && title.contains(&phrase) {
+    let mut score: u32 = if !phrase.is_empty() && title.contains(&phrase) {
         1_000
     } else {
         0
