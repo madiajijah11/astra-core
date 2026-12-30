@@ -1984,12 +1984,7 @@ impl SqliteSessionStore {
         .bind(&checkpoint.result.tool_call_id)
         .bind(&checkpoint.result.name)
         .bind(&checkpoint.result.content)
-        .bind(
-            checkpoint
-                .fencing_token
-                .map(i64::try_from)
-                .transpose()?,
-        )
+        .bind(checkpoint.fencing_token.map(i64::try_from).transpose()?)
         .bind(sqlite_integer(
             checkpoint.checkpointed_at_ms,
             "tool checkpoint timestamp",
@@ -2617,12 +2612,7 @@ impl ToolAuditSink for SqliteSessionStore {
         .bind(finish_reason_to_db(batch.finish_reason))
         .bind(usage_json)
         .bind(calls_json)
-        .bind(
-            batch
-                .fencing_token
-                .map(i64::try_from)
-                .transpose()?,
-        )
+        .bind(batch.fencing_token.map(i64::try_from).transpose()?)
         .bind(sqlite_integer(
             batch.created_at_ms,
             "tool batch checkpoint timestamp",
