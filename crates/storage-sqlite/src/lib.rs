@@ -568,6 +568,22 @@ async fn create_schema_v5(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
 
 async fn create_schema_v6(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
     sqlx::query(
+        "ALTER TABLE tool_execution_batches ADD COLUMN fencing_token INTEGER
+         CHECK(fencing_token IS NULL OR fencing_token > 0)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to add tool batch fencing token")?;
+
+    sqlx::query(
+        "ALTER TABLE tool_execution_results ADD COLUMN fencing_token INTEGER
+         CHECK(fencing_token IS NULL OR fencing_token > 0)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to add tool result fencing token")?;
+
+    sqlx::query(
         r#"
         CREATE TABLE conversation_turn_leases (
             turn_id TEXT PRIMARY KEY NOT NULL
@@ -690,6 +706,33 @@ async fn reserve_session_writer(
         .execute(&mut **transaction)
         .await
         .context("failed to reserve SQLite session writer")?;
+    Ok(())
+}
+
+async fn verify_turn_fencing_token_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    turn_id: &TurnId,
+    fencing_token: u64,
+    now_ms: i64,
+) -> Result<()> {
+    if fencing_token == 0 || fencing_token > i64::MAX as u64 || now_ms < 0 {
+        bail!("conversation turn fencing token or timestamp is invalid");
+    }
+    let active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM conversation_turn_leases
+            WHERE turn_id = ?1 AND fencing_token = ?2 AND expires_at_ms > ?3
+        )",
+    )
+    .bind(turn_id.as_str())
+    .bind(i64::try_from(fencing_token)?)
+    .bind(now_ms)
+    .fetch_one(&mut **transaction)
+    .await
+    .context("failed to verify tool checkpoint worker fence")?;
+    if !active {
+        bail!("stale conversation worker fence; tool checkpoint write rejected");
+    }
     Ok(())
 }
 
@@ -1833,6 +1876,10 @@ fn tool_batch_checkpoint_from_row(row: SqliteRow) -> Result<ToolBatchCheckpoint>
             &row.try_get::<String, _>("calls_json")?,
         )
         .context("SQLite tool checkpoint calls JSON is invalid")?,
+        fencing_token: row
+            .try_get::<Option<i64>, _>("fencing_token")?
+            .map(|value| u64::try_from(value).context("SQLite tool batch fencing token is invalid"))
+            .transpose()?,
         created_at_ms: u64::try_from(row.try_get::<i64, _>("created_at_ms")?)
             .context("SQLite tool checkpoint timestamp is negative")?,
     };
@@ -1853,6 +1900,10 @@ fn tool_result_checkpoint_from_row(row: SqliteRow) -> Result<ToolResultCheckpoin
             name: row.try_get("tool_name")?,
             content: row.try_get("result_content")?,
         },
+        fencing_token: row
+            .try_get::<Option<i64>, _>("fencing_token")?
+            .map(|value| u64::try_from(value).context("SQLite tool result fencing token is invalid"))
+            .transpose()?,
         checkpointed_at_ms: u64::try_from(row.try_get::<i64, _>("checkpointed_at_ms")?)
             .context("SQLite tool result checkpoint timestamp is negative")?,
     })
@@ -1870,7 +1921,7 @@ impl SqliteSessionStore {
     ) -> Result<Vec<ToolBatchCheckpointState>> {
         let rows = sqlx::query(
             "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
-                    finish_reason, usage_json, calls_json, created_at_ms
+                    finish_reason, usage_json, calls_json, fencing_token, created_at_ms
              FROM tool_execution_batches WHERE turn_id = ?1 ORDER BY round_index ASC",
         )
         .bind(turn_id.as_str())
@@ -1883,7 +1934,7 @@ impl SqliteSessionStore {
             let batch = tool_batch_checkpoint_from_row(row)?;
             let result_rows = sqlx::query(
                 "SELECT execution_call_id, turn_id, round_index, ordinal,
-                        tool_call_id, tool_name, result_content, checkpointed_at_ms
+                        tool_call_id, tool_name, result_content, fencing_token, checkpointed_at_ms
                  FROM tool_execution_results
                  WHERE turn_id = ?1 AND round_index = ?2
                  ORDER BY ordinal ASC",
@@ -1912,7 +1963,7 @@ impl SqliteSessionStore {
             r#"
             INSERT INTO tool_execution_results (
                 execution_call_id, turn_id, round_index, ordinal, tool_call_id,
-                tool_name, result_content, checkpointed_at_ms
+                tool_name, result_content, fencing_token, checkpointed_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
         )
@@ -1923,6 +1974,7 @@ impl SqliteSessionStore {
         .bind(&checkpoint.result.tool_call_id)
         .bind(&checkpoint.result.name)
         .bind(&checkpoint.result.content)
+        .bind(checkpoint.fencing_token.map(|value| i64::try_from(value)).transpose()?)
         .bind(sqlite_integer(
             checkpoint.checkpointed_at_ms,
             "tool checkpoint timestamp",
@@ -2685,11 +2737,21 @@ impl ToolAuditSink for SqliteSessionStore {
             .transpose()
             .context("failed to encode tool checkpoint usage")?;
         let mut transaction = self.pool.begin().await?;
+        reserve_turn_writer(&mut transaction, batch.turn_id.as_str()).await?;
+        if let Some(fencing_token) = batch.fencing_token {
+            verify_turn_fencing_token_in_transaction(
+                &mut transaction,
+                &batch.turn_id,
+                fencing_token,
+                sqlite_integer(batch.created_at_ms, "tool batch checkpoint timestamp")?,
+            )
+            .await?;
+        }
         sqlx::query(
             r#"
             INSERT INTO tool_execution_batches (
                 turn_id, round_index, agent_id, session_id, assistant_content,
-                finish_reason, usage_json, calls_json, created_at_ms
+                finish_reason, usage_json, calls_json, fencing_token, created_at_ms
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(turn_id, round_index) DO NOTHING
             "#,
@@ -2702,6 +2764,7 @@ impl ToolAuditSink for SqliteSessionStore {
         .bind(finish_reason_to_db(batch.finish_reason))
         .bind(usage_json)
         .bind(calls_json)
+        .bind(batch.fencing_token.map(|value| i64::try_from(value)).transpose()?)
         .bind(sqlite_integer(
             batch.created_at_ms,
             "tool batch checkpoint timestamp",
@@ -2712,7 +2775,7 @@ impl ToolAuditSink for SqliteSessionStore {
 
         let existing = sqlx::query(
             "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
-                    finish_reason, usage_json, calls_json, created_at_ms
+                    finish_reason, usage_json, calls_json, fencing_token, created_at_ms
              FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
         )
         .bind(batch.turn_id.as_str())
@@ -2755,10 +2818,20 @@ impl ToolAuditSink for SqliteSessionStore {
             "tool execution duration",
         )?;
         let mut transaction = self.pool.begin().await?;
+        reserve_turn_writer(&mut transaction, checkpoint.turn_id.as_str()).await?;
+        if let Some(fencing_token) = checkpoint.fencing_token {
+            verify_turn_fencing_token_in_transaction(
+                &mut transaction,
+                &checkpoint.turn_id,
+                fencing_token,
+                sqlite_integer(checkpoint.checkpointed_at_ms, "tool result checkpoint timestamp")?,
+            )
+            .await?;
+        }
 
         let batch_row = sqlx::query(
             "SELECT turn_id, round_index, agent_id, session_id, assistant_content,
-                    finish_reason, usage_json, calls_json, created_at_ms
+                    finish_reason, usage_json, calls_json, fencing_token, created_at_ms
              FROM tool_execution_batches WHERE turn_id = ?1 AND round_index = ?2",
         )
         .bind(checkpoint.turn_id.as_str())
@@ -2804,7 +2877,7 @@ impl ToolAuditSink for SqliteSessionStore {
         if updated.rows_affected() == 0 {
             let existing = sqlx::query(
                 "SELECT execution_call_id, turn_id, round_index, ordinal,
-                        tool_call_id, tool_name, result_content, checkpointed_at_ms
+                        tool_call_id, tool_name, result_content, fencing_token, checkpointed_at_ms
                  FROM tool_execution_results WHERE execution_call_id = ?1",
             )
             .bind(checkpoint.execution_call_id.as_str())
