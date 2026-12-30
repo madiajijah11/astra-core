@@ -839,17 +839,6 @@ const MEMORY_COLUMNS: &str = "
     status, created_at_ms, updated_at_ms, expires_at_ms, version
 ";
 
-async fn memory_tags_for_id(pool: &SqlitePool, memory_id: &str) -> Result<Vec<String>> {
-    let rows = sqlx::query("SELECT tag FROM memory_tags WHERE memory_id = ?1 ORDER BY tag")
-        .bind(memory_id)
-        .fetch_all(pool)
-        .await
-        .context("failed to read memory tags")?;
-    rows.into_iter()
-        .map(|row| row.try_get("tag").map_err(Into::into))
-        .collect()
-}
-
 async fn memory_tags_for_id_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     memory_id: &str,
@@ -3798,18 +3787,25 @@ impl MemoryStore for SqliteSessionStore {
     }
 
     async fn get_memory(&self, id: MemoryId) -> Result<Option<MemoryRecord>> {
+        let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(&format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
         ))
         .bind(id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *transaction)
         .await
         .context("failed to read memory record")?;
         let Some(row) = row else {
+            transaction.commit().await?;
             return Ok(None);
         };
-        let tags = memory_tags_for_id(&self.pool, id.as_str()).await?;
-        Ok(Some(memory_from_row(row, tags)?))
+        let tags = memory_tags_for_id_tx(&mut transaction, id.as_str()).await?;
+        let memory = memory_from_row(row, tags)?;
+        transaction
+            .commit()
+            .await
+            .context("failed to finish memory read transaction")?;
+        Ok(Some(memory))
     }
 
     async fn update_memory(&self, request: UpdateMemoryRequest) -> Result<MemoryRecord> {
@@ -3965,6 +3961,7 @@ impl MemoryStore for SqliteSessionStore {
 
     async fn search_memories(&self, query: MemorySearchQuery) -> Result<Vec<MemorySearchResult>> {
         let query = query.normalized()?;
+        let mut transaction = self.pool.begin().await?;
         let mut builder = sqlx::QueryBuilder::<sqlx::Sqlite>::new(format!(
             "SELECT {MEMORY_COLUMNS} FROM memories WHERE status = 'active'
              AND (expires_at_ms IS NULL OR expires_at_ms > "
@@ -4050,10 +4047,11 @@ impl MemoryStore for SqliteSessionStore {
         builder.push(" ORDER BY importance DESC, updated_at_ms DESC, memory_id ASC");
         let rows = builder
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *transaction)
             .await
             .context("failed to search SQLite memories")?;
         if rows.is_empty() {
+            transaction.commit().await?;
             return Ok(Vec::new());
         }
 
@@ -4071,7 +4069,7 @@ impl MemoryStore for SqliteSessionStore {
         separated.push_unseparated(") ORDER BY memory_id, tag");
         let tag_rows = tag_builder
             .build()
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *transaction)
             .await
             .context("failed to load search result memory tags")?;
         let mut tags_by_memory = std::collections::BTreeMap::<String, Vec<String>>::new();
@@ -4097,6 +4095,10 @@ impl MemoryStore for SqliteSessionStore {
         }
         sort_memory_search_results(&mut results);
         results.truncate(query.limit as usize);
+        transaction
+            .commit()
+            .await
+            .context("failed to finish memory search transaction")?;
         Ok(results)
     }
 }
