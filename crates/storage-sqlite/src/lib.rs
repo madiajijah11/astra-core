@@ -4583,22 +4583,20 @@ mod tests {
             .unwrap();
         assert_eq!(version, 6);
 
-        let batch_columns: Vec<String> =
-            sqlx::query("PRAGMA table_info(tool_execution_batches)")
-                .fetch_all(&store.pool)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|row| row.try_get("name").unwrap())
-                .collect();
-        let result_columns: Vec<String> =
-            sqlx::query("PRAGMA table_info(tool_execution_results)")
-                .fetch_all(&store.pool)
-                .await
-                .unwrap()
-                .into_iter()
-                .map(|row| row.try_get("name").unwrap())
-                .collect();
+        let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get("name").unwrap())
+            .collect();
+        let result_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_results)")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get("name").unwrap())
+            .collect();
         assert!(batch_columns.iter().any(|name| name == "fencing_token"));
         assert!(result_columns.iter().any(|name| name == "fencing_token"));
 
