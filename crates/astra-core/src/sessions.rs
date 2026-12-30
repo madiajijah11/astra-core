@@ -544,7 +544,6 @@ impl ConversationTurnLease {
             || self.acquired_at_ms < 0
             || self.expires_at_ms <= self.acquired_at_ms
             || self.fencing_token > i64::MAX as u64
-            || self.expires_at_ms > i64::MAX
         {
             bail!("conversation turn lease fields are invalid");
         }
