@@ -2069,9 +2069,9 @@ impl ToolEngine {
         event: ToolAuditEvent,
         execution_started: bool,
     ) -> std::result::Result<(), ToolExecutionError> {
-        event
-            .validate_fence()
-            .map_err(|_| ToolExecutionError::new(ToolErrorCode::InvalidInvocation, execution_started))?;
+        event.validate_fence().map_err(|_| {
+            ToolExecutionError::new(ToolErrorCode::InvalidInvocation, execution_started)
+        })?;
         match tokio::time::timeout(AUDIT_WRITE_TIMEOUT, self.audit.record(event)).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(ToolExecutionError::new(

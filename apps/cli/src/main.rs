@@ -122,136 +122,139 @@ async fn main() -> anyhow::Result<()> {
             println!("Configuration OK: {runtime_name}");
             println!("API bind address: {bind_addr}");
         }
-        Commands::Recovery { command } => match command {
-            RecoveryCommands::List {
-                database_path,
-                limit,
-            } => {
-                let now_ms = unix_now_ms()?;
-                let store = open_store(&database_path).await?;
-                let coordinator = recovery_coordinator(store.clone());
-                let candidates = coordinator
-                    .list_recoverable(
-                        PendingTurnQuery {
-                            after_created_at_ms: None,
-                            after_turn_id: None,
-                            limit,
-                        },
-                        now_ms,
-                    )
-                    .await?;
+        Commands::Recovery { command } => {
+            match command {
+                RecoveryCommands::List {
+                    database_path,
+                    limit,
+                } => {
+                    let now_ms = unix_now_ms()?;
+                    let store = open_store(&database_path).await?;
+                    let coordinator = recovery_coordinator(store.clone());
+                    let candidates = coordinator
+                        .list_recoverable(
+                            PendingTurnQuery {
+                                after_created_at_ms: None,
+                                after_turn_id: None,
+                                limit,
+                            },
+                            now_ms,
+                        )
+                        .await?;
 
-                if candidates.is_empty() {
-                    println!("No recoverable pending conversation turns.");
-                }
-                for candidate in candidates {
-                    println!(
-                        "turn={} session={} agent={} status={:?} created_at_ms={}",
-                        candidate.turn.id,
-                        candidate.turn.session_id,
-                        candidate.turn.agent_id,
-                        candidate.turn.status,
-                        candidate.turn.created_at_ms
-                    );
-                    match candidate.previous_lease {
-                        Some(lease) => println!(
-                            "  previous_lease owner={} fencing_token={} expires_at_ms={}",
-                            lease.owner_id, lease.fencing_token, lease.expires_at_ms
-                        ),
-                        None => println!("  previous_lease none"),
+                    if candidates.is_empty() {
+                        println!("No recoverable pending conversation turns.");
                     }
-                    for record in candidate.execution_records {
+                    for candidate in candidates {
                         println!(
-                            "  execution call_id={} tool_id={} status={:?}",
-                            record.call_id, record.tool_id, record.status
+                            "turn={} session={} agent={} status={:?} created_at_ms={}",
+                            candidate.turn.id,
+                            candidate.turn.session_id,
+                            candidate.turn.agent_id,
+                            candidate.turn.status,
+                            candidate.turn.created_at_ms
+                        );
+                        match candidate.previous_lease {
+                            Some(lease) => println!(
+                                "  previous_lease owner={} fencing_token={} expires_at_ms={}",
+                                lease.owner_id, lease.fencing_token, lease.expires_at_ms
+                            ),
+                            None => println!("  previous_lease none"),
+                        }
+                        for record in candidate.execution_records {
+                            println!(
+                                "  execution call_id={} tool_id={} status={:?}",
+                                record.call_id, record.tool_id, record.status
+                            );
+                        }
+                    }
+                    store.close().await;
+                }
+                RecoveryCommands::Prepare {
+                    database_path,
+                    turn_id,
+                    owner_id,
+                    lease_ttl_ms,
+                } => {
+                    let now_ms = unix_now_ms()?;
+                    let turn_id = TurnId::new(turn_id)?;
+                    let owner_id = owner_id.unwrap_or_else(|| {
+                        let invocation_nonce = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_nanos())
+                            .unwrap_or_default();
+                        format!("cli-{}-{invocation_nonce}", std::process::id())
+                    });
+                    let store = open_store(&database_path).await?;
+                    let coordinator = recovery_coordinator(store.clone());
+                    let report = coordinator
+                        .prepare_turn(turn_id, owner_id.clone(), now_ms, lease_ttl_ms)
+                        .await?;
+
+                    println!("Recovery prepared.");
+                    println!("Turn: {}", report.turn.id);
+                    println!("Recovery owner: {}", report.recovery_owner_id);
+                    println!("Fencing token: {}", report.fencing_token);
+                    println!("Interrupted Started calls: {}", report.interrupted_call_ids.len());
+                    for call_id in &report.interrupted_call_ids {
+                        println!("  Unknown: {call_id}");
+                    }
+                    println!(
+                        "Operator attention required: {}",
+                        report.operator_attention_required
+                    );
+                    for record in report.execution_records {
+                        println!(
+                            "  call_id={} status={:?} resolution={:?}",
+                            record.call_id, record.status, record.resolution
                         );
                     }
+                    store.close().await;
                 }
-                store.close().await;
-            }
-            RecoveryCommands::Prepare {
-                database_path,
-                turn_id,
-                owner_id,
-                lease_ttl_ms,
-            } => {
-                let now_ms = unix_now_ms()?;
-                let turn_id = TurnId::new(turn_id)?;
-                let owner_id = owner_id.unwrap_or_else(|| {
-                    let invocation_nonce = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|elapsed| elapsed.as_nanos())
-                        .unwrap_or_default();
-                    format!("cli-{}-{invocation_nonce}", std::process::id())
-                });
-                let store = open_store(&database_path).await?;
-                let coordinator = recovery_coordinator(store.clone());
-                let report = coordinator
-                    .prepare_turn(turn_id, owner_id.clone(), now_ms, lease_ttl_ms)
-                    .await?;
-
-                println!("Recovery prepared.");
-                println!("Turn: {}", report.turn.id);
-                println!("Recovery owner: {}", report.recovery_owner_id);
-                println!("Fencing token: {}", report.fencing_token);
-                println!("Interrupted Started calls: {}", report.interrupted_call_ids.len());
-                for call_id in &report.interrupted_call_ids {
-                    println!("  Unknown: {call_id}");
-                }
-                println!(
-                    "Operator attention required: {}",
-                    report.operator_attention_required
-                );
-                for record in report.execution_records {
+                RecoveryCommands::Reconcile {
+                    database_path,
+                    call_id,
+                    resolution,
+                    confirm,
+                } => {
+                    if !confirm {
+                        bail!("reconciliation requires explicit --confirm");
+                    }
+                    let store = open_store(&database_path).await?;
+                    let call_id = ToolCallId::new(call_id)?;
+                    let record = ToolExecutionLedger::reconcile_unknown(
+                        store.as_ref(),
+                        call_id,
+                        resolution.into(),
+                        unix_now_ms()? as u64,
+                    )
+                    .await
+                    .context("execution reconciliation was rejected")?;
                     println!(
-                        "  call_id={} status={:?} resolution={:?}",
+                        "Execution reconciled: call_id={} status={:?} resolution={:?}",
                         record.call_id, record.status, record.resolution
                     );
+                    println!("The execution identity remains consumed; no automatic replay was performed.");
+                    store.close().await;
                 }
-                store.close().await;
-            }
-            RecoveryCommands::Reconcile {
-                database_path,
-                call_id,
-                resolution,
-                confirm,
-            } => {
-                if !confirm {
-                    bail!("reconciliation requires explicit --confirm");
-                }
-                let store = open_store(&database_path).await?;
-                let call_id = ToolCallId::new(call_id)?;
-                let record = ToolExecutionLedger::reconcile_unknown(
-                    store.as_ref(),
-                    call_id,
-                    resolution.into(),
-                    unix_now_ms()? as u64,
-                )
-                .await
-                .context("execution reconciliation was rejected")?;
-                println!(
-                    "Execution reconciled: call_id={} status={:?} resolution={:?}",
-                    record.call_id, record.status, record.resolution
-                );
-                println!("The execution identity remains consumed; no automatic replay was performed.");
-                store.close().await;
             }
         },
-    }
-
     Ok(())
 }
 
 async fn open_store(database_path: &std::path::Path) -> anyhow::Result<Arc<SqliteSessionStore>> {
     let store = SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
         .await
-        .with_context(|| format!("failed to open Astra SQLite database '{}'", database_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to open Astra SQLite database '{}'",
+                database_path.display()
+            )
+        })?;
     Ok(Arc::new(store))
 }
 
-fn recovery_coordinator(
-    store: Arc<SqliteSessionStore>,
-) -> ConversationRecoveryCoordinator {
+fn recovery_coordinator(store: Arc<SqliteSessionStore>) -> ConversationRecoveryCoordinator {
     let conversation_store: Arc<dyn ConversationTurnStore> = store.clone();
     let execution_ledger: Arc<dyn ToolExecutionLedger> = store;
     ConversationRecoveryCoordinator::new(conversation_store, execution_ledger)

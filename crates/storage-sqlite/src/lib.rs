@@ -2146,7 +2146,6 @@ impl SqliteSessionStore {
         }
         bail!("tool execution has no matching Started record or has a different terminal state")
     }
-
 }
 
 impl SqliteSessionStore {
@@ -2701,7 +2700,11 @@ impl ToolAuditSink for SqliteSessionStore {
             bail!("atomic result checkpoint requires a valid Completed event");
         }
         event.validate_fence()?;
-        match (&event.turn_id, event.fencing_token, checkpoint.fencing_token) {
+        match (
+            &event.turn_id,
+            event.fencing_token,
+            checkpoint.fencing_token,
+        ) {
             (None, None, None) => {}
             (Some(event_turn_id), Some(event_token), Some(checkpoint_token))
                 if event_turn_id == &checkpoint.turn_id && event_token == checkpoint_token => {}
@@ -4723,7 +4726,10 @@ mod tests {
     async fn stale_worker_cannot_write_started_or_interrupt_after_lease_takeover() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_turn_request(
                 "turn-start-fence",
@@ -4760,10 +4766,12 @@ mod tests {
         assert!(ToolAuditSink::record(store.as_ref(), stale_started)
             .await
             .is_err());
-        assert!(ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            ToolExecutionLedger::get_execution(store.as_ref(), call_id.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let mut current_started = tool_audit_event(
             call_id.as_str(),
