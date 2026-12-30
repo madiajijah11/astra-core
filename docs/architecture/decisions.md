@@ -277,3 +277,36 @@ already-running handler or undo an external request. Model-mediated tools
 remain ReadOnly-only; side-effecting tools remain on the separate trusted-host
 approval path. The design prevents stale durable writes, not exactly-once
 external effects.
+
+
+## ADR-013: Native Memory Engine owns memory semantics; adapters own persistence
+
+Status: Accepted for Milestone 2D
+
+Astra Core owns memory identity, namespaces, types, provenance, lifecycle,
+validation, search contracts, and retrieval orchestration. Concrete persistence
+and indexing remain behind the provider-neutral MemoryStore port. The first
+durable adapter is SQLite in the existing storage adapter crate; SQLite types
+must not leak into astra-core.
+
+Memory is explicitly scoped. Shared memories are visible across agents. Agent
+memories are visible only to that agent, unless a query explicitly includes
+the shared namespace. There is no implicit access to another agent's private
+memory. User/tenant namespaces are deferred until Astra has an authenticated
+principal model.
+
+Every memory record preserves provenance, confidence, importance, timestamps,
+expiry, and a version. Updates use optimistic concurrency. Archive is a
+retrieval lifecycle state for this initial milestone; the first version does
+not hard-delete records or silently overwrite memories.
+
+Memory retrieval begins with deterministic lexical matching and structured
+filters. The MemoryStore contract defines relevance ordering so different
+adapters can implement it consistently. Embeddings, vector indexes, automatic
+conversation extraction, consolidation, conflict resolution, and cross-device
+sync are separate follow-up milestones. The core does not depend on Mnemosyne,
+Obsidian, a hosted embedding API, or an external agent framework.
+
+Astra does not automatically persist every conversation or model output as
+memory. Callers must explicitly submit a validated memory with provenance.
+This avoids treating unverified model-generated statements as trusted facts.

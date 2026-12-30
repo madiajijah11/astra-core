@@ -357,3 +357,25 @@ cargo run -p astra-cli -- recovery reconcile --database-path .\data\astra.sqlite
 Recovery does not restart the conversation or invoke a tool. Fencing protects
 Astra's durable state, not already-running external operations. It does not
 provide exactly-once effects for arbitrary third-party systems.
+
+
+## Native Memory Engine — Milestone 2D
+
+Milestone 2D establishes an Astra-owned memory domain and retrieval contract.
+Memory namespaces are explicit:
+
+- Shared: visible to all agents when shared retrieval is requested.
+- Agent(agent_id): private to one agent; other agents cannot retrieve it.
+
+Records retain type, provenance, confidence, importance, tags, expiry, status,
+and optimistic version. Memory updates require the expected version; archive
+removes a record from normal retrieval without hard-deleting its content.
+
+The initial retrieval contract is deterministic lexical search with structured
+filters. Embeddings/vector retrieval, automatic extraction from conversations,
+memory consolidation, and import/synchronization workflows are intentionally
+separate phases. Astra does not automatically convert model output into trusted
+memory; a caller must explicitly persist a record with its provenance.
+
+See docs/specification/milestone-2d1-native-memory-domain.md for the first
+implementation slice and the 2D roadmap.
