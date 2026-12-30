@@ -338,8 +338,6 @@ async fn create_schema_v3(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         CREATE TABLE tool_execution_ledger (
             call_id TEXT PRIMARY KEY NOT NULL,
             tool_id TEXT NOT NULL CHECK(length(tool_id) BETWEEN 1 AND 128),
-            tool_name TEXT NOT NULL CHECK(length(trim(tool_name)) BETWEEN 1 AND 128),
-            summary TEXT NOT NULL CHECK(length(trim(summary)) BETWEEN 1 AND 512),
             agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
             session_id TEXT,
             status TEXT NOT NULL CHECK(status IN (
@@ -415,6 +413,8 @@ async fn create_schema_v4(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
             approval_id TEXT PRIMARY KEY NOT NULL CHECK(length(approval_id) BETWEEN 1 AND 128),
             call_id TEXT NOT NULL UNIQUE CHECK(length(call_id) BETWEEN 1 AND 128),
             tool_id TEXT NOT NULL CHECK(length(tool_id) BETWEEN 1 AND 128),
+            tool_name TEXT NOT NULL CHECK(length(trim(tool_name)) BETWEEN 1 AND 128),
+            summary TEXT NOT NULL CHECK(length(trim(summary)) BETWEEN 1 AND 512),
             agent_id TEXT NOT NULL CHECK(length(agent_id) BETWEEN 1 AND 128),
             session_id TEXT,
             input_sha256 TEXT NOT NULL CHECK(
@@ -3393,7 +3393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v3_tool_ledger_without_losing_turns() {
+    async fn migrates_v2_database_to_v4_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -3424,7 +3424,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
         assert!(ledger_table_exists);
         let legacy_session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -3602,7 +3602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_engine_rejects_replayed_call_id_before_handler_runs_again() {
+    async fn tool_engine_requires_exact_human_approval_before_side_effect_execution() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(open_store(&directory).await);
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3638,7 +3638,8 @@ mod tests {
             astra_core::ToolAllowlistPolicy::new([("assistant".into(), tool_id.clone())]),
         );
         let audit: Arc<dyn astra_core::ToolAuditSink> = store.clone();
-        let engine = astra_core::ToolEngine::new(registry, policy, audit);
+        let engine = astra_core::ToolEngine::new(registry, policy, audit)
+            .with_approval_store(store.clone());
 
         let request = || astra_core::ToolExecutionRequest {
             tool_id: tool_id.clone(),
@@ -3650,16 +3651,72 @@ mod tests {
             input: serde_json::json!({"amount": 25}),
         };
 
-        let first = engine.execute(request()).await.unwrap();
+        let unapproved = engine.execute(request()).await.unwrap_err();
+        assert_eq!(
+            unapproved.code(),
+            astra_core::ToolErrorCode::ApprovalRequired
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let approval = engine
+            .request_approval(
+                request(),
+                ToolApprovalId::new("approval-payment-1").unwrap(),
+                "Capture invoice INV-42 for 2500 cents".into(),
+                Duration::from_secs(300),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approval.status, ToolApprovalStatus::Pending);
+
+        engine
+            .decide_approval(
+                approval.id.clone(),
+                "operator-1".into(),
+                ToolApprovalDecision::Approve,
+            )
+            .await
+            .unwrap();
+
+        let altered = astra_core::ToolExecutionRequest {
+            input: serde_json::json!({"amount": 26}),
+            ..request()
+        };
+        let mismatch = engine
+            .execute_approved(altered, approval.id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            mismatch.code(),
+            astra_core::ToolErrorCode::ApprovalMismatch
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let first = engine
+            .execute_approved(request(), approval.id.clone())
+            .await
+            .unwrap();
         assert_eq!(first.output, serde_json::json!({"captured": true}));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        let replay = engine.execute(request()).await.unwrap_err();
-        assert_eq!(replay.code(), astra_core::ToolErrorCode::AuditUnavailable);
-        assert!(!replay.execution_started());
+        let replay = engine
+            .execute_approved(request(), approval.id.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            replay.code(),
+            astra_core::ToolErrorCode::ApprovalAlreadyConsumed
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
-        let record = astra_core::ToolExecutionLedger::get_execution(
+        let stored_approval =
+            ToolApprovalStore::get_approval(store.as_ref(), approval.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored_approval.status, ToolApprovalStatus::Consumed);
+
+        let execution = ToolExecutionLedger::get_execution(
             store.as_ref(),
             ToolCallId::new("turn-payment-tool-1").unwrap(),
         )
@@ -3667,8 +3724,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(
-            record.status,
-            astra_core::ToolExecutionLedgerStatus::Completed
+            execution.status,
+            ToolExecutionLedgerStatus::Completed
         );
     }
 
