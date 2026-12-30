@@ -525,6 +525,43 @@ impl FailTurnRequest {
     }
 }
 
+/// Durable ownership lease for one pending conversation turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationTurnLease {
+    pub turn_id: TurnId,
+    pub owner_id: String,
+    /// Monotonically increases whenever an expired lease is claimed by a new owner.
+    pub fencing_token: u64,
+    pub acquired_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+impl ConversationTurnLease {
+    pub fn validate(&self) -> Result<()> {
+        validate_identifier(self.turn_id.as_str(), "turn_id")?;
+        validate_identifier(&self.owner_id, "lease_owner_id")?;
+        if self.fencing_token == 0
+            || self.acquired_at_ms < 0
+            || self.expires_at_ms <= self.acquired_at_ms
+            || self.fencing_token > i64::MAX as u64
+            || self.expires_at_ms > i64::MAX
+        {
+            bail!("conversation turn lease fields are invalid");
+        }
+        Ok(())
+    }
+
+    pub fn is_active_at(&self, now_ms: i64) -> bool {
+        now_ms >= self.acquired_at_ms && now_ms < self.expires_at_ms
+    }
+
+    pub fn matches_fence(&self, other: &Self) -> bool {
+        self.turn_id == other.turn_id
+            && self.owner_id == other.owner_id
+            && self.fencing_token == other.fencing_token
+    }
+}
+
 /// Cursor-based, bounded query for pending-turn recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTurnQuery {
@@ -588,6 +625,40 @@ pub trait ConversationTurnStore: SessionStore {
 
     /// Move pending to failed without persisting raw provider or transport errors.
     async fn fail_turn(&self, request: FailTurnRequest) -> Result<ConversationTurn>;
+
+    async fn claim_turn_lease(
+        &self,
+        turn_id: TurnId,
+        owner_id: String,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<ConversationTurnLease>;
+
+    async fn get_turn_lease(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>>;
+
+    async fn release_turn_lease(
+        &self,
+        lease: ConversationTurnLease,
+        released_at_ms: i64,
+    ) -> Result<bool>;
+
+    async fn complete_turn_with_lease(
+        &self,
+        request: CompleteTurnRequest,
+        lease: ConversationTurnLease,
+    ) -> Result<ConversationTurn>;
+
+    async fn fail_turn_with_lease(
+        &self,
+        request: FailTurnRequest,
+        lease: ConversationTurnLease,
+    ) -> Result<ConversationTurn>;
+
+    async fn list_recoverable_pending_turns(
+        &self,
+        query: PendingTurnQuery,
+        now_ms: i64,
+    ) -> Result<Vec<ConversationTurn>>;
 }
 
 /// Compare sessions consistently across storage backends.
@@ -619,6 +690,7 @@ mod tests {
         sessions: RwLock<BTreeMap<SessionId, Session>>,
         messages: RwLock<BTreeMap<SessionId, Vec<ConversationMessage>>>,
         turns: RwLock<BTreeMap<TurnId, ConversationTurn>>,
+        leases: RwLock<BTreeMap<TurnId, ConversationTurnLease>>,
     }
 
     #[async_trait]
@@ -1196,6 +1268,134 @@ mod tests {
         failed.failure_code = None;
         failed.assistant_message_id = Some(failed.user_message_id.clone());
         assert!(failed.validate().is_err());
+
+        async fn claim_turn_lease(
+            &self,
+            turn_id: TurnId,
+            owner_id: String,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<ConversationTurnLease> {
+            validate_identifier(&owner_id, "lease_owner_id")?;
+            if now_ms < 0 || ttl_ms <= 0 || ttl_ms > 86_400_000 {
+                bail!("conversation lease timestamp or TTL is invalid");
+            }
+            let expires_at_ms = now_ms.checked_add(ttl_ms)
+                .context("conversation lease expiry overflow")?;
+            let turn = self.get_turn(turn_id.clone()).await?
+                .context("conversation turn does not exist")?;
+            if turn.status != TurnStatus::Pending {
+                bail!("only pending turns can be leased");
+            }
+            let mut leases = self.leases.write().await;
+            let lease = match leases.get(&turn_id) {
+                Some(existing) if existing.expires_at_ms > now_ms && existing.owner_id != owner_id => {
+                    bail!("conversation turn is leased by another active worker");
+                }
+                Some(existing) if existing.expires_at_ms > now_ms => ConversationTurnLease {
+                    turn_id: turn_id.clone(),
+                    owner_id,
+                    fencing_token: existing.fencing_token,
+                    acquired_at_ms: existing.acquired_at_ms,
+                    expires_at_ms,
+                },
+                Some(existing) => ConversationTurnLease {
+                    turn_id: turn_id.clone(),
+                    owner_id,
+                    fencing_token: existing.fencing_token.checked_add(1)
+                        .context("conversation lease fencing token overflow")?,
+                    acquired_at_ms: now_ms,
+                    expires_at_ms,
+                },
+                None => ConversationTurnLease {
+                    turn_id: turn_id.clone(),
+                    owner_id,
+                    fencing_token: 1,
+                    acquired_at_ms: now_ms,
+                    expires_at_ms,
+                },
+            };
+            lease.validate()?;
+            leases.insert(turn_id, lease.clone());
+            Ok(lease)
+        }
+
+        async fn get_turn_lease(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
+            Ok(self.leases.read().await.get(&turn_id).cloned())
+        }
+
+        async fn release_turn_lease(
+            &self,
+            lease: ConversationTurnLease,
+            released_at_ms: i64,
+        ) -> Result<bool> {
+            lease.validate()?;
+            if released_at_ms < lease.acquired_at_ms {
+                bail!("lease release timestamp precedes lease acquisition");
+            }
+            let mut leases = self.leases.write().await;
+            let Some(existing) = leases.get_mut(&lease.turn_id) else {
+                return Ok(false);
+            };
+            if !existing.matches_fence(&lease) {
+                return Ok(false);
+            }
+            existing.expires_at_ms = existing.expires_at_ms.min(released_at_ms);
+            Ok(true)
+        }
+
+        async fn complete_turn_with_lease(
+            &self,
+            request: CompleteTurnRequest,
+            lease: ConversationTurnLease,
+        ) -> Result<ConversationTurn> {
+            lease.validate()?;
+            if lease.turn_id != request.turn_id || !lease.is_active_at(request.completed_at_ms) {
+                bail!("conversation turn lease is expired or does not match the request");
+            }
+            let leases = self.leases.read().await;
+            let existing = leases.get(&lease.turn_id)
+                .context("conversation turn lease does not exist")?;
+            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.completed_at_ms {
+                bail!("conversation turn lease fencing check failed");
+            }
+            self.complete_turn(request).await
+        }
+
+        async fn fail_turn_with_lease(
+            &self,
+            request: FailTurnRequest,
+            lease: ConversationTurnLease,
+        ) -> Result<ConversationTurn> {
+            lease.validate()?;
+            if lease.turn_id != request.turn_id || !lease.is_active_at(request.failed_at_ms) {
+                bail!("conversation turn lease is expired or does not match the request");
+            }
+            let leases = self.leases.read().await;
+            let existing = leases.get(&lease.turn_id)
+                .context("conversation turn lease does not exist")?;
+            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.failed_at_ms {
+                bail!("conversation turn lease fencing check failed");
+            }
+            self.fail_turn(request).await
+        }
+
+        async fn list_recoverable_pending_turns(
+            &self,
+            query: PendingTurnQuery,
+            now_ms: i64,
+        ) -> Result<Vec<ConversationTurn>> {
+            query.validate()?;
+            if now_ms < 0 {
+                bail!("recovery query timestamp must not be negative");
+            }
+            let pending = self.list_pending_turns(query).await?;
+            let leases = self.leases.read().await;
+            Ok(pending.into_iter().filter(|turn| {
+                leases.get(&turn.id).map_or(true, |lease| lease.expires_at_ms <= now_ms)
+            }).collect())
+        }
+
     }
 
     #[tokio::test]
