@@ -1409,8 +1409,6 @@ mod tests {
         failed.failure_code = None;
         failed.assistant_message_id = Some(failed.user_message_id.clone());
         assert!(failed.validate().is_err());
-
-
     }
 
     #[tokio::test]
