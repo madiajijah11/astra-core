@@ -5,9 +5,8 @@
 
 use crate::{
     EmbeddingModel, EmbeddingVector, MemoryKind, MemoryRecord, MemorySearchQuery,
-    MemorySearchScope, MemorySearchResult, MemoryStatus, MemoryStore,
-    MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore,
-    MAX_MEMORY_SEARCH_RESULTS,
+    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemoryVectorSearchQuery,
+    MemoryVectorSearchResult, MemoryVectorStore, MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Result};
 use std::{collections::BTreeMap, sync::Arc};
@@ -137,12 +136,7 @@ impl MemoryRetrievalEngine {
             (Some(model), Some(query_vector)) => {
                 let Some(vector_store) = &self.vector_store else {
                     if query.allow_lexical_fallback {
-                        return fuse_results(
-                            lexical_results,
-                            Vec::new(),
-                            &query,
-                            final_limit,
-                        );
+                        return fuse_results(lexical_results, Vec::new(), &query, final_limit);
                     }
                     bail!("semantic retrieval was requested but no vector store is configured");
                 };
@@ -155,7 +149,11 @@ impl MemoryRetrievalEngine {
                     min_importance: lexical_query.min_importance,
                     limit: MAX_HYBRID_CANDIDATES_PER_BRANCH,
                 };
-                Some(vector_store.search_memory_embeddings(semantic_query).await?)
+                Some(
+                    vector_store
+                        .search_memory_embeddings(semantic_query)
+                        .await?,
+                )
             }
             (None, None) => None,
             _ => unreachable!("normalized query validates semantic model/vector pairing"),
@@ -267,7 +265,12 @@ fn fuse_results(
                     .unwrap_or(-2.0)
                     .total_cmp(&left.semantic_similarity.unwrap_or(-2.0))
             })
-            .then_with(|| right.lexical_score.unwrap_or(0).cmp(&left.lexical_score.unwrap_or(0)))
+            .then_with(|| {
+                right
+                    .lexical_score
+                    .unwrap_or(0)
+                    .cmp(&left.lexical_score.unwrap_or(0))
+            })
             .then_with(|| right.memory.importance.cmp(&left.memory.importance))
             .then_with(|| right.memory.updated_at_ms.cmp(&left.memory.updated_at_ms))
             .then_with(|| left.memory.id.cmp(&right.memory.id))
@@ -392,7 +395,10 @@ mod tests {
             bail!("not used by test mock")
         }
 
-        async fn search_memories(&self, _query: MemorySearchQuery) -> Result<Vec<MemorySearchResult>> {
+        async fn search_memories(
+            &self,
+            _query: MemorySearchQuery,
+        ) -> Result<Vec<MemorySearchResult>> {
             Ok(self.results.clone())
         }
     }
@@ -654,8 +660,4 @@ mod tests {
         assert_eq!(results[0].lexical_rank, Some(1));
     }
 
-    #[allow(dead_code)]
-    async fn _type_check_in_memory_store(store: Arc<InMemoryMemoryStore>) -> Arc<InMemoryMemoryStore> {
-        store
-    }
 }
