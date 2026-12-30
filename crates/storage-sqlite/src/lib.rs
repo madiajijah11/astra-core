@@ -4544,6 +4544,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_v5_database_to_v6_without_losing_execution_ledger() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v5-to-v6.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO tool_execution_ledger (
+                call_id, tool_id, agent_id, session_id, status, first_seen_at_ms,
+                updated_at_ms, duration_ms, failure_code, execution_started, resolution
+            ) VALUES ('v5-started-call', 'legacy-tool', 'assistant', NULL, 'started',
+                1200, 1200, NULL, NULL, 1, NULL)
+            "#,
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 5);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 6);
+
+        let batch_columns: Vec<String> =
+            sqlx::query("PRAGMA table_info(tool_execution_batches)")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.try_get("name").unwrap())
+                .collect();
+        let result_columns: Vec<String> =
+            sqlx::query("PRAGMA table_info(tool_execution_results)")
+                .fetch_all(&store.pool)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.try_get("name").unwrap())
+                .collect();
+        assert!(batch_columns.iter().any(|name| name == "fencing_token"));
+        assert!(result_columns.iter().any(|name| name == "fencing_token"));
+
+        let lease_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'conversation_turn_leases'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(lease_table_exists);
+
+        let legacy_execution = store
+            .get_execution(ToolCallId::new("v5-started-call").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy_execution.status, ToolExecutionLedgerStatus::Started);
+        assert!(store
+            .get_session(SessionId::new("legacy-session").unwrap())
+            .await
+            .unwrap()
+            .is_some());
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn conversation_recovery_fences_expired_worker_and_marks_started_execution_unknown() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(open_store(&directory).await);
