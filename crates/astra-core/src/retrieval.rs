@@ -4,8 +4,8 @@
 //! This module fuses their ranked lists instead of adding incomparable scores.
 
 use crate::{
-    EmbeddingModel, EmbeddingVector, MemoryRecord, MemorySearchQuery,
-    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemoryVectorSearchQuery,
+    EmbeddingModel, EmbeddingVector, MemoryRecord, MemorySearchQuery, MemorySearchResult,
+    MemorySearchScope, MemoryStatus, MemoryStore, MemoryVectorSearchQuery,
     MemoryVectorSearchResult, MemoryVectorStore, MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Result};
@@ -214,9 +214,9 @@ fn fuse_results(
         if !record_matches_filters(&result.memory, &query.lexical) {
             continue;
         }
-        lexical_rank = lexical_rank.checked_add(1).ok_or_else(|| {
-            anyhow::anyhow!("hybrid lexical candidate rank overflow")
-        })?;
+        lexical_rank = lexical_rank
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("hybrid lexical candidate rank overflow"))?;
         merge_candidate(
             &mut candidates,
             result.memory,
@@ -232,9 +232,9 @@ fn fuse_results(
         if !record_matches_filters(&result.memory, &query.lexical) {
             continue;
         }
-        semantic_rank = semantic_rank.checked_add(1).ok_or_else(|| {
-            anyhow::anyhow!("hybrid semantic candidate rank overflow")
-        })?;
+        semantic_rank = semantic_rank
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("hybrid semantic candidate rank overflow"))?;
         merge_candidate(
             &mut candidates,
             result.memory,
