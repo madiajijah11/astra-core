@@ -8,9 +8,8 @@ use crate::{
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
     CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, FailTurnRequest, MessageId, MessageRole,
-    ModelMessage, ModelStreamEvent,
-    NewConversationMessage, SessionId, SessionStatus, ToolEngine, ToolErrorCode, ToolId,
-    TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
+    ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus, ToolEngine,
+    ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -350,23 +349,26 @@ impl ConversationService {
         let completed_at_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
         let completed = self
             .store
-            .complete_turn_with_lease(CompleteTurnRequest {
-                turn_id: turn.id.clone(),
-                assistant_message: NewConversationMessage {
-                    id: request.assistant_message_id,
-                    session_id: session.id,
-                    role: ConversationRole::Assistant,
-                    content: execution.output.clone(),
-                    created_at_ms: completed_at_ms,
-                    execution: Some(AssistantExecutionMetadata {
-                        provider_id: execution.provider.clone(),
-                        model_id: execution.model.clone(),
-                        finish_reason: execution.finish_reason,
-                        usage: execution.usage,
-                    }),
+            .complete_turn_with_lease(
+                CompleteTurnRequest {
+                    turn_id: turn.id.clone(),
+                    assistant_message: NewConversationMessage {
+                        id: request.assistant_message_id,
+                        session_id: session.id,
+                        role: ConversationRole::Assistant,
+                        content: execution.output.clone(),
+                        created_at_ms: completed_at_ms,
+                        execution: Some(AssistantExecutionMetadata {
+                            provider_id: execution.provider.clone(),
+                            model_id: execution.model.clone(),
+                            finish_reason: execution.finish_reason,
+                            usage: execution.usage,
+                        }),
+                    },
+                    completed_at_ms,
                 },
-                completed_at_ms,
-            }, lease.clone())
+                lease.clone(),
+            )
             .await
             .context("failed to atomically persist assistant response and complete turn")?;
 
@@ -483,9 +485,11 @@ impl ConversationService {
                     } else {
                         "stream_execution_failed"
                     };
-                    self.fail_pending_turn(&turn, &lease, failure_code).await.context(
-                        "tool stream startup failed and its turn could not be marked failed",
-                    )?;
+                    self.fail_pending_turn(&turn, &lease, failure_code)
+                        .await
+                        .context(
+                            "tool stream startup failed and its turn could not be marked failed",
+                        )?;
                     return Err(error).context("conversation tool stream startup failed");
                 }
             };
@@ -716,11 +720,14 @@ impl ConversationService {
         code: &str,
     ) -> Result<()> {
         self.store
-            .fail_turn_with_lease(FailTurnRequest {
-                turn_id: turn.id.clone(),
-                failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
-                failure_code: TurnFailureCode::new(code)?,
-            }, lease.clone())
+            .fail_turn_with_lease(
+                FailTurnRequest {
+                    turn_id: turn.id.clone(),
+                    failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
+                    failure_code: TurnFailureCode::new(code)?,
+                },
+                lease.clone(),
+            )
             .await?;
         let _ = self.release_turn_lease(lease).await;
         Ok(())
@@ -734,16 +741,21 @@ async fn fail_pending_turn_in_store(
     code: &str,
 ) -> Result<()> {
     store
-        .fail_turn_with_lease(FailTurnRequest {
-            turn_id: turn.id.clone(),
-            failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
-            failure_code: TurnFailureCode::new(code)?,
-        }, lease.clone())
+        .fail_turn_with_lease(
+            FailTurnRequest {
+                turn_id: turn.id.clone(),
+                failed_at_ms: unix_timestamp_ms()?.max(turn.created_at_ms),
+                failure_code: TurnFailureCode::new(code)?,
+            },
+            lease.clone(),
+        )
         .await?;
-    let _ = store.release_turn_lease(
-        lease.clone(),
-        unix_timestamp_ms()?.max(lease.acquired_at_ms),
-    ).await?;
+    let _ = store
+        .release_turn_lease(
+            lease.clone(),
+            unix_timestamp_ms()?.max(lease.acquired_at_ms),
+        )
+        .await?;
     Ok(())
 }
 
@@ -760,29 +772,34 @@ async fn complete_streamed_turn(
     }
     let completed_at_ms = unix_timestamp_ms()?.max(turn.created_at_ms);
     let completed = store
-        .complete_turn_with_lease(CompleteTurnRequest {
-            turn_id: turn.id.clone(),
-            assistant_message: NewConversationMessage {
-                id: assistant_message_id.clone(),
-                session_id: session_id.clone(),
-                role: ConversationRole::Assistant,
-                content: execution.output.clone(),
-                created_at_ms: completed_at_ms,
-                execution: Some(AssistantExecutionMetadata {
-                    provider_id: execution.provider.clone(),
-                    model_id: execution.model.clone(),
-                    finish_reason: execution.finish_reason,
-                    usage: execution.usage,
-                }),
+        .complete_turn_with_lease(
+            CompleteTurnRequest {
+                turn_id: turn.id.clone(),
+                assistant_message: NewConversationMessage {
+                    id: assistant_message_id.clone(),
+                    session_id: session_id.clone(),
+                    role: ConversationRole::Assistant,
+                    content: execution.output.clone(),
+                    created_at_ms: completed_at_ms,
+                    execution: Some(AssistantExecutionMetadata {
+                        provider_id: execution.provider.clone(),
+                        model_id: execution.model.clone(),
+                        finish_reason: execution.finish_reason,
+                        usage: execution.usage,
+                    }),
+                },
+                completed_at_ms,
             },
-            completed_at_ms,
-        }, lease.clone())
+            lease.clone(),
+        )
         .await
         .context("failed to atomically persist assistant response and complete turn")?;
-    let _ = store.release_turn_lease(
-        lease.clone(),
-        unix_timestamp_ms()?.max(lease.acquired_at_ms),
-    ).await?;
+    let _ = store
+        .release_turn_lease(
+            lease.clone(),
+            unix_timestamp_ms()?.max(lease.acquired_at_ms),
+        )
+        .await?;
     if completed.status != TurnStatus::Completed {
         bail!("storage returned a non-completed turn after successful completion");
     }

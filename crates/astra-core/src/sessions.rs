@@ -1280,16 +1280,21 @@ mod tests {
             if now_ms < 0 || ttl_ms <= 0 || ttl_ms > 86_400_000 {
                 bail!("conversation lease timestamp or TTL is invalid");
             }
-            let expires_at_ms = now_ms.checked_add(ttl_ms)
+            let expires_at_ms = now_ms
+                .checked_add(ttl_ms)
                 .context("conversation lease expiry overflow")?;
-            let turn = self.get_turn(turn_id.clone()).await?
+            let turn = self
+                .get_turn(turn_id.clone())
+                .await?
                 .context("conversation turn does not exist")?;
             if turn.status != TurnStatus::Pending {
                 bail!("only pending turns can be leased");
             }
             let mut leases = self.leases.write().await;
             let lease = match leases.get(&turn_id) {
-                Some(existing) if existing.expires_at_ms > now_ms && existing.owner_id != owner_id => {
+                Some(existing)
+                    if existing.expires_at_ms > now_ms && existing.owner_id != owner_id =>
+                {
                     bail!("conversation turn is leased by another active worker");
                 }
                 Some(existing) if existing.expires_at_ms > now_ms => ConversationTurnLease {
@@ -1302,7 +1307,9 @@ mod tests {
                 Some(existing) => ConversationTurnLease {
                     turn_id: turn_id.clone(),
                     owner_id,
-                    fencing_token: existing.fencing_token.checked_add(1)
+                    fencing_token: existing
+                        .fencing_token
+                        .checked_add(1)
                         .context("conversation lease fencing token overflow")?,
                     acquired_at_ms: now_ms,
                     expires_at_ms,
@@ -1354,9 +1361,12 @@ mod tests {
                 bail!("conversation turn lease is expired or does not match the request");
             }
             let leases = self.leases.read().await;
-            let existing = leases.get(&lease.turn_id)
+            let existing = leases
+                .get(&lease.turn_id)
                 .context("conversation turn lease does not exist")?;
-            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.completed_at_ms {
+            if !existing.matches_fence(&lease)
+                || existing.expires_at_ms <= request.completed_at_ms
+            {
                 bail!("conversation turn lease fencing check failed");
             }
             self.complete_turn(request).await
@@ -1372,9 +1382,12 @@ mod tests {
                 bail!("conversation turn lease is expired or does not match the request");
             }
             let leases = self.leases.read().await;
-            let existing = leases.get(&lease.turn_id)
+            let existing = leases
+                .get(&lease.turn_id)
                 .context("conversation turn lease does not exist")?;
-            if !existing.matches_fence(&lease) || existing.expires_at_ms <= request.failed_at_ms {
+            if !existing.matches_fence(&lease)
+                || existing.expires_at_ms <= request.failed_at_ms
+            {
                 bail!("conversation turn lease fencing check failed");
             }
             self.fail_turn(request).await
@@ -1391,9 +1404,14 @@ mod tests {
             }
             let pending = self.list_pending_turns(query).await?;
             let leases = self.leases.read().await;
-            Ok(pending.into_iter().filter(|turn| {
-                leases.get(&turn.id).map_or(true, |lease| lease.expires_at_ms <= now_ms)
-            }).collect())
+            Ok(pending
+                .into_iter()
+                .filter(|turn| {
+                    leases
+                        .get(&turn.id)
+                        .map_or(true, |lease| lease.expires_at_ms <= now_ms)
+                })
+                .collect())
         }
 
     }

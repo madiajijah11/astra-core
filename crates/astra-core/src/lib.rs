@@ -41,7 +41,8 @@ pub use tools::{
 
 pub use sessions::{
     AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConversationMessage,
-    ConversationRole, ConversationTurn, ConversationTurnStore, FailTurnRequest, MessageId,
+    ConversationRole, ConversationTurn, ConversationTurnLease, ConversationTurnStore,
+    FailTurnRequest, MessageId,
     MessageListQuery, NewConversationMessage, NewSession, PendingTurnQuery, Session, SessionId,
     SessionListQuery, SessionStatus, SessionStore, TurnFailureCode, TurnId, TurnStatus,
     MAX_PAGE_SIZE,
