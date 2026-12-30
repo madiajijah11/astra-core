@@ -1219,6 +1219,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lexical_search_matches_unicode_case_insensitively() {
+        let (engine, _) = engine().await;
+        engine
+            .remember(memory(
+                "unicode",
+                MemoryNamespace::Shared,
+                "Économie française",
+                "Une note sur l’architecture.",
+            ))
+            .await
+            .unwrap();
+
+        let results = engine
+            .recall(query(MemorySearchScope::Shared, Some("économie")))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id.as_str(), "unicode");
+    }
+
+    #[tokio::test]
+    async fn equal_score_results_use_memory_id_tiebreak_before_limit() {
+        let (engine, _) = engine().await;
+        for id in ["tie-c", "tie-b", "tie-a"] {
+            engine
+                .remember(memory(
+                    id,
+                    MemoryNamespace::Shared,
+                    "Common title",
+                    "Common search content.",
+                ))
+                .await
+                .unwrap();
+        }
+
+        let mut search = query(MemorySearchScope::Shared, Some("common"));
+        search.limit = 2;
+        let results = engine.recall(search).await.unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|item| item.memory.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tie-a", "tie-b"]
+        );
+    }
+
+    #[tokio::test]
     async fn search_validation_requires_scope_filter_and_bounded_page() {
         let mut invalid = query(MemorySearchScope::Shared, None);
         assert!(invalid.validate().is_err());

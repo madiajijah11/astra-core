@@ -4021,23 +4021,28 @@ impl MemoryStore for SqliteSessionStore {
             .as_deref()
             .map(memory_query_terms)
             .unwrap_or_default();
-        for term in &search_terms {
-            builder.push(
-                " AND (
-                    instr(lower(coalesce(title, '')), ",
-            );
-            builder
-                .push_bind(term)
-                .push(") > 0 OR instr(lower(content), ")
-                .push_bind(term)
-                .push(
-                    ") > 0 OR EXISTS (
-                    SELECT 1 FROM memory_tags AS query_tag
-                    WHERE query_tag.memory_id = memories.memory_id
-                      AND instr(query_tag.tag, ",
-                )
-                .push_bind(term)
-                .push(") > 0))");
+        // SQLite's built-in lower() is ASCII-only without ICU. Avoid false
+        // negatives for Unicode case folding and let the core scorer decide.
+        let can_prefilter_text_in_sql = query.text.as_deref().map_or(true, str::is_ascii);
+        if can_prefilter_text_in_sql {
+            for term in &search_terms {
+                builder.push(
+                    " AND (
+                        instr(lower(coalesce(title, '')), ",
+                );
+                builder
+                    .push_bind(term)
+                    .push(") > 0 OR instr(lower(content), ")
+                    .push_bind(term)
+                    .push(
+                        ") > 0 OR EXISTS (
+                        SELECT 1 FROM memory_tags AS query_tag
+                        WHERE query_tag.memory_id = memories.memory_id
+                          AND instr(query_tag.tag, ",
+                    )
+                    .push_bind(term)
+                    .push(") > 0))");
+            }
         }
 
         builder.push(" ORDER BY importance DESC, updated_at_ms DESC, memory_id ASC");
@@ -4346,6 +4351,72 @@ mod tests {
             .unwrap();
 
         pool
+    }
+
+    #[tokio::test]
+    async fn memory_search_matches_unicode_case_insensitively() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        MemoryStore::create_memory(
+            &store,
+            new_memory(MemoryFixture {
+                id: "memory-unicode",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Économie française",
+                content: "Une note sur l’architecture.",
+                tags: &["français"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let results = MemoryStore::search_memories(
+            &store,
+            memory_query(MemorySearchScope::Shared, Some("économie")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].memory.id.as_str(), "memory-unicode");
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_search_uses_stable_id_tiebreak_before_applying_limit() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        for id in ["tie-c", "tie-b", "tie-a"] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace: MemoryNamespace::Shared,
+                    kind: MemoryKind::Fact,
+                    title: "Common title",
+                    content: "Common search content.",
+                    tags: &["common"],
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut search = memory_query(MemorySearchScope::Shared, Some("common"));
+        search.limit = 2;
+        let results = MemoryStore::search_memories(&store, search).await.unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|item| item.memory.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tie-a", "tie-b"]
+        );
+        store.close().await;
     }
 
     #[tokio::test]
