@@ -1380,6 +1380,395 @@ impl ConversationTurnStore for SqliteSessionStore {
     }
 }
 
+fn sqlite_integer(value: u64, field: &str) -> Result<i64> {
+    i64::try_from(value).with_context(|| format!("{field} exceeds SQLite's integer range"))
+}
+
+fn tool_error_code_to_db(code: ToolErrorCode) -> &'static str {
+    match code {
+        ToolErrorCode::ToolNotFound => "tool_not_found",
+        ToolErrorCode::InvalidInvocation => "invalid_invocation",
+        ToolErrorCode::PolicyDenied => "policy_denied",
+        ToolErrorCode::ApprovalRequired => "approval_required",
+        ToolErrorCode::PolicyUnavailable => "policy_unavailable",
+        ToolErrorCode::AuditUnavailable => "audit_unavailable",
+        ToolErrorCode::DeadlineExceeded => "deadline_exceeded",
+        ToolErrorCode::ConcurrencyUnavailable => "concurrency_unavailable",
+        ToolErrorCode::ExecutionFailed => "execution_failed",
+        ToolErrorCode::OutputTooLarge => "output_too_large",
+    }
+}
+
+fn tool_error_code_from_db(value: &str) -> Result<ToolErrorCode> {
+    match value {
+        "tool_not_found" => Ok(ToolErrorCode::ToolNotFound),
+        "invalid_invocation" => Ok(ToolErrorCode::InvalidInvocation),
+        "policy_denied" => Ok(ToolErrorCode::PolicyDenied),
+        "approval_required" => Ok(ToolErrorCode::ApprovalRequired),
+        "policy_unavailable" => Ok(ToolErrorCode::PolicyUnavailable),
+        "audit_unavailable" => Ok(ToolErrorCode::AuditUnavailable),
+        "deadline_exceeded" => Ok(ToolErrorCode::DeadlineExceeded),
+        "concurrency_unavailable" => Ok(ToolErrorCode::ConcurrencyUnavailable),
+        "execution_failed" => Ok(ToolErrorCode::ExecutionFailed),
+        "output_too_large" => Ok(ToolErrorCode::OutputTooLarge),
+        other => bail!("SQLite returned unknown tool execution failure code '{other}'"),
+    }
+}
+
+fn tool_ledger_status_to_db(status: ToolExecutionLedgerStatus) -> &'static str {
+    match status {
+        ToolExecutionLedgerStatus::Started => "started",
+        ToolExecutionLedgerStatus::Completed => "completed",
+        ToolExecutionLedgerStatus::Failed => "failed",
+        ToolExecutionLedgerStatus::Denied => "denied",
+        ToolExecutionLedgerStatus::Unknown => "unknown",
+        ToolExecutionLedgerStatus::ReconciledCompleted => "reconciled_completed",
+        ToolExecutionLedgerStatus::ReconciledFailed => "reconciled_failed",
+        ToolExecutionLedgerStatus::ReconciledNotExecuted => "reconciled_not_executed",
+    }
+}
+
+fn tool_ledger_status_from_db(value: &str) -> Result<ToolExecutionLedgerStatus> {
+    match value {
+        "started" => Ok(ToolExecutionLedgerStatus::Started),
+        "completed" => Ok(ToolExecutionLedgerStatus::Completed),
+        "failed" => Ok(ToolExecutionLedgerStatus::Failed),
+        "denied" => Ok(ToolExecutionLedgerStatus::Denied),
+        "unknown" => Ok(ToolExecutionLedgerStatus::Unknown),
+        "reconciled_completed" => Ok(ToolExecutionLedgerStatus::ReconciledCompleted),
+        "reconciled_failed" => Ok(ToolExecutionLedgerStatus::ReconciledFailed),
+        "reconciled_not_executed" => Ok(ToolExecutionLedgerStatus::ReconciledNotExecuted),
+        other => bail!("SQLite returned unknown tool execution ledger status '{other}'"),
+    }
+}
+
+fn tool_resolution_to_db(resolution: ToolExecutionResolution) -> &'static str {
+    match resolution {
+        ToolExecutionResolution::ConfirmedCompleted => "confirmed_completed",
+        ToolExecutionResolution::ConfirmedFailed => "confirmed_failed",
+        ToolExecutionResolution::ConfirmedNotExecuted => "confirmed_not_executed",
+    }
+}
+
+fn tool_resolution_from_db(value: &str) -> Result<ToolExecutionResolution> {
+    match value {
+        "confirmed_completed" => Ok(ToolExecutionResolution::ConfirmedCompleted),
+        "confirmed_failed" => Ok(ToolExecutionResolution::ConfirmedFailed),
+        "confirmed_not_executed" => Ok(ToolExecutionResolution::ConfirmedNotExecuted),
+        other => bail!("SQLite returned unknown tool execution resolution '{other}'"),
+    }
+}
+
+fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecutionLedgerRecord> {
+    let record = ToolExecutionLedgerRecord {
+        call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
+        tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
+        agent_id: row.try_get("agent_id")?,
+        session_id: row
+            .try_get::<Option<String>, _>("session_id")?
+            .map(SessionId::new)
+            .transpose()?,
+        status: tool_ledger_status_from_db(&row.try_get::<String, _>("status")?)?,
+        first_seen_at_ms: u64::try_from(row.try_get::<i64, _>("first_seen_at_ms")?)
+            .context("SQLite tool ledger first_seen_at_ms is negative")?,
+        updated_at_ms: u64::try_from(row.try_get::<i64, _>("updated_at_ms")?)
+            .context("SQLite tool ledger updated_at_ms is negative")?,
+        duration_ms: row
+            .try_get::<Option<i64>, _>("duration_ms")?
+            .map(|value| {
+                u64::try_from(value).context("SQLite tool ledger duration_ms is negative")
+            })
+            .transpose()?,
+        failure_code: row
+            .try_get::<Option<String>, _>("failure_code")?
+            .map(|value| tool_error_code_from_db(&value))
+            .transpose()?,
+        execution_started: row.try_get::<i64, _>("execution_started")? == 1,
+        resolution: row
+            .try_get::<Option<String>, _>("resolution")?
+            .map(|value| tool_resolution_from_db(&value))
+            .transpose()?,
+    };
+    record.validate()?;
+    Ok(record)
+}
+
+const TOOL_EXECUTION_LEDGER_COLUMNS: &str = "
+    call_id, tool_id, agent_id, session_id, status, first_seen_at_ms, updated_at_ms,
+    duration_ms, failure_code, execution_started, resolution
+";
+
+impl SqliteSessionStore {
+    async fn read_tool_execution(
+        &self,
+        call_id: &ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        let row = sqlx::query(&format!(
+            "SELECT {TOOL_EXECUTION_LEDGER_COLUMNS}
+             FROM tool_execution_ledger WHERE call_id = ?1"
+        ))
+        .bind(call_id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read tool execution ledger record")?;
+        row.map(tool_execution_ledger_record_from_row).transpose()
+    }
+
+    async fn insert_tool_execution_event(
+        &self,
+        event: &ToolAuditEvent,
+        status: ToolExecutionLedgerStatus,
+    ) -> Result<()> {
+        let first_seen_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
+        let duration_ms = event
+            .duration_ms
+            .map(|value| sqlite_integer(value, "tool execution duration"))
+            .transpose()?;
+        let failure_code = event.failure_code.map(tool_error_code_to_db);
+        let resolution: Option<&str> = None;
+
+        sqlx::query(
+            r#"
+            INSERT INTO tool_execution_ledger (
+                call_id, tool_id, agent_id, session_id, status, first_seen_at_ms,
+                updated_at_ms, duration_ms, failure_code, execution_started, resolution
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10)
+            "#,
+        )
+        .bind(event.call_id.as_str())
+        .bind(event.tool_id.as_str())
+        .bind(&event.agent_id)
+        .bind(event.session_id.as_ref().map(SessionId::as_str))
+        .bind(tool_ledger_status_to_db(status))
+        .bind(first_seen_at_ms)
+        .bind(duration_ms)
+        .bind(failure_code)
+        .bind(i64::from(event.execution_started))
+        .bind(resolution)
+        .execute(&self.pool)
+        .await
+        .context("tool call ID is already present in the durable execution ledger")?;
+        Ok(())
+    }
+
+    async fn update_started_tool_execution(
+        &self,
+        event: &ToolAuditEvent,
+        status: ToolExecutionLedgerStatus,
+    ) -> Result<()> {
+        let updated_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
+        let duration_ms = event
+            .duration_ms
+            .map(|value| sqlite_integer(value, "tool execution duration"))
+            .transpose()?;
+        let failure_code = event.failure_code.map(tool_error_code_to_db);
+        let result = sqlx::query(
+            r#"
+            UPDATE tool_execution_ledger
+            SET status = ?5, updated_at_ms = ?6, duration_ms = ?7, failure_code = ?8
+            WHERE call_id = ?1
+              AND tool_id = ?2
+              AND agent_id = ?3
+              AND session_id IS ?4
+              AND status = 'started'
+            "#,
+        )
+        .bind(event.call_id.as_str())
+        .bind(event.tool_id.as_str())
+        .bind(&event.agent_id)
+        .bind(event.session_id.as_ref().map(SessionId::as_str))
+        .bind(tool_ledger_status_to_db(status))
+        .bind(updated_at_ms)
+        .bind(duration_ms)
+        .bind(failure_code)
+        .execute(&self.pool)
+        .await
+        .context("failed to finalize durable tool execution")?;
+
+        if result.rows_affected() == 1 {
+            return Ok(());
+        }
+
+        // A terminal write can be retried after an uncertain database response.
+        // Accept only the exact same terminal record; never overwrite another state.
+        let existing = self.read_tool_execution(&event.call_id).await?;
+        if let Some(record) = existing {
+            let expected_resolution = None;
+            if record.tool_id == event.tool_id
+                && record.agent_id == event.agent_id
+                && record.session_id == event.session_id
+                && record.status == status
+                && record.updated_at_ms == event.occurred_at_ms
+                && record.duration_ms == event.duration_ms
+                && record.failure_code == event.failure_code
+                && record.execution_started == event.execution_started
+                && record.resolution == expected_resolution
+            {
+                return Ok(());
+            }
+        }
+        bail!("tool execution has no matching Started record or has a different terminal state")
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolAuditSink for SqliteSessionStore {
+    async fn record(&self, event: ToolAuditEvent) -> Result<()> {
+        ToolId::new(event.tool_id.as_str())?;
+        ToolCallId::new(event.call_id.as_str())?;
+        if event.agent_id.trim().is_empty() || event.agent_id.len() > 128 || !event.agent_id.is_ascii() {
+            bail!("tool audit event contains an invalid agent identifier");
+        }
+        if let Some(session_id) = &event.session_id {
+            SessionId::new(session_id.as_str())?;
+        }
+        sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
+
+        match event.kind {
+            ToolAuditEventKind::Started => {
+                if !event.execution_started {
+                    bail!("Started audit event must cross the execution boundary");
+                }
+                self.insert_tool_execution_event(&event, ToolExecutionLedgerStatus::Started)
+                    .await
+            }
+            ToolAuditEventKind::Completed => {
+                if !event.execution_started || event.duration_ms.is_none() || event.failure_code.is_some() {
+                    bail!("Completed audit event has invalid lifecycle fields");
+                }
+                self.update_started_tool_execution(&event, ToolExecutionLedgerStatus::Completed)
+                    .await
+            }
+            ToolAuditEventKind::Failed => {
+                if event.failure_code.is_none() {
+                    bail!("Failed audit event requires a safe failure code");
+                }
+                if event.execution_started {
+                    self.update_started_tool_execution(&event, ToolExecutionLedgerStatus::Failed)
+                        .await
+                } else {
+                    self.insert_tool_execution_event(&event, ToolExecutionLedgerStatus::Failed)
+                        .await
+                }
+            }
+            ToolAuditEventKind::Denied => {
+                if event.execution_started || event.failure_code.is_none() {
+                    bail!("Denied audit event has invalid lifecycle fields");
+                }
+                self.insert_tool_execution_event(&event, ToolExecutionLedgerStatus::Denied)
+                    .await
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ToolExecutionLedger for SqliteSessionStore {
+    async fn get_execution(
+        &self,
+        call_id: ToolCallId,
+    ) -> Result<Option<ToolExecutionLedgerRecord>> {
+        self.read_tool_execution(&call_id).await
+    }
+
+    async fn list_unresolved_executions(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<ToolExecutionLedgerRecord>> {
+        if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+            bail!("unresolved tool execution limit must be between 1 and {MAX_PAGE_SIZE}");
+        }
+        let rows = sqlx::query(&format!(
+            r#"
+            SELECT {TOOL_EXECUTION_LEDGER_COLUMNS}
+            FROM tool_execution_ledger
+            WHERE status IN ('started', 'unknown')
+            ORDER BY first_seen_at_ms ASC, call_id ASC
+            LIMIT ?1
+            "#
+        ))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list unresolved tool executions")?;
+        rows.into_iter()
+            .map(tool_execution_ledger_record_from_row)
+            .collect()
+    }
+
+    async fn mark_interrupted(
+        &self,
+        call_id: ToolCallId,
+        interrupted_at_ms: u64,
+    ) -> Result<ToolExecutionLedgerRecord> {
+        let interrupted_at_ms = sqlite_integer(interrupted_at_ms, "interrupted_at_ms")?;
+        let result = sqlx::query(
+            r#"
+            UPDATE tool_execution_ledger
+            SET status = 'unknown', updated_at_ms = ?2
+            WHERE call_id = ?1 AND status = 'started' AND ?2 >= first_seen_at_ms
+            "#,
+        )
+        .bind(call_id.as_str())
+        .bind(interrupted_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to mark interrupted tool execution")?;
+
+        let record = self
+            .read_tool_execution(&call_id)
+            .await?
+            .with_context(|| format!("tool execution '{}' does not exist", call_id))?;
+        if result.rows_affected() == 0 && record.status != ToolExecutionLedgerStatus::Unknown {
+            bail!("only Started tool executions can be marked interrupted");
+        }
+        Ok(record)
+    }
+
+    async fn reconcile_unknown(
+        &self,
+        call_id: ToolCallId,
+        resolution: ToolExecutionResolution,
+        reconciled_at_ms: u64,
+    ) -> Result<ToolExecutionLedgerRecord> {
+        let reconciled_at_ms = sqlite_integer(reconciled_at_ms, "reconciled_at_ms")?;
+        let status = match resolution {
+            ToolExecutionResolution::ConfirmedCompleted => {
+                ToolExecutionLedgerStatus::ReconciledCompleted
+            }
+            ToolExecutionResolution::ConfirmedFailed => ToolExecutionLedgerStatus::ReconciledFailed,
+            ToolExecutionResolution::ConfirmedNotExecuted => {
+                ToolExecutionLedgerStatus::ReconciledNotExecuted
+            }
+        };
+        let result = sqlx::query(
+            r#"
+            UPDATE tool_execution_ledger
+            SET status = ?2, resolution = ?3, updated_at_ms = ?4
+            WHERE call_id = ?1 AND status = 'unknown' AND ?4 >= updated_at_ms
+            "#,
+        )
+        .bind(call_id.as_str())
+        .bind(tool_ledger_status_to_db(status))
+        .bind(tool_resolution_to_db(resolution))
+        .bind(reconciled_at_ms)
+        .execute(&self.pool)
+        .await
+        .context("failed to reconcile unknown tool execution")?;
+
+        let record = self
+            .read_tool_execution(&call_id)
+            .await?
+            .with_context(|| format!("tool execution '{}' does not exist", call_id))?;
+        if result.rows_affected() == 0
+            && (record.status != status || record.resolution != Some(resolution))
+        {
+            bail!("only Unknown tool executions can be reconciled");
+        }
+        Ok(record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
