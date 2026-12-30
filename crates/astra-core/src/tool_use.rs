@@ -90,6 +90,9 @@ impl AgentToolUseRequest {
             (None, None) => {}
             (Some(turn_id), Some(token)) => {
                 TurnId::new(turn_id.as_str())?;
+                if turn_id.as_str() != self.execution_scope {
+                    bail!("agent tool-use execution scope does not match its durable turn ID");
+                }
                 if token == 0 || token > i64::MAX as u64 {
                     bail!("agent tool-use fencing token is invalid");
                 }

@@ -743,6 +743,33 @@ async fn verify_turn_fencing_token_in_transaction(
     Ok(())
 }
 
+async fn verify_turn_tool_owner_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    turn_id: &TurnId,
+    agent_id: &str,
+    session_id: Option<&str>,
+) -> Result<()> {
+    let row = sqlx::query(
+        "SELECT agent_id, session_id, status
+         FROM conversation_turns WHERE turn_id = ?1",
+    )
+    .bind(turn_id.as_str())
+    .fetch_optional(&mut **transaction)
+    .await
+    .context("failed to read conversation turn tool owner")?
+    .context("conversation turn for tool execution does not exist")?;
+    let stored_agent_id: String = row.try_get("agent_id")?;
+    let stored_session_id: String = row.try_get("session_id")?;
+    let status: String = row.try_get("status")?;
+    if stored_agent_id != agent_id
+        || Some(stored_session_id.as_str()) != session_id
+        || status != "pending"
+    {
+        bail!("tool execution identity does not match its pending conversation turn");
+    }
+    Ok(())
+}
+
 async fn verify_tool_event_fence_in_transaction(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     event: &ToolAuditEvent,
@@ -755,6 +782,13 @@ async fn verify_tool_event_fence_in_transaction(
             turn_id,
             fencing_token,
             sqlite_integer(event.occurred_at_ms, "tool event timestamp")?,
+        )
+        .await?;
+        verify_turn_tool_owner_in_transaction(
+            transaction,
+            turn_id,
+            &event.agent_id,
+            event.session_id.as_ref().map(SessionId::as_str),
         )
         .await?;
     }
@@ -2635,6 +2669,13 @@ impl ToolAuditSink for SqliteSessionStore {
                 sqlite_integer(batch.created_at_ms, "tool batch checkpoint timestamp")?,
             )
             .await?;
+            verify_turn_tool_owner_in_transaction(
+                &mut transaction,
+                &batch.turn_id,
+                &batch.agent_id,
+                batch.session_id.as_ref().map(SessionId::as_str),
+            )
+            .await?;
         }
         sqlx::query(
             r#"
@@ -2719,7 +2760,9 @@ impl ToolAuditSink for SqliteSessionStore {
         )?;
         let mut transaction = self.pool.begin().await?;
         reserve_turn_writer(&mut transaction, checkpoint.turn_id.as_str()).await?;
-        if let Some(fencing_token) = checkpoint.fencing_token {
+        if event.turn_id.is_some() {
+            verify_tool_event_fence_in_transaction(&mut transaction, &event).await?;
+        } else if let Some(fencing_token) = checkpoint.fencing_token {
             verify_turn_fencing_token_in_transaction(
                 &mut transaction,
                 &checkpoint.turn_id,
@@ -4772,6 +4815,35 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let mut unbound_call = tool_audit_event(
+            "unrelated-call",
+            ToolAuditEventKind::Started,
+            2_200,
+            None,
+            None,
+            true,
+        );
+        unbound_call.turn_id = Some(turn_id.clone());
+        unbound_call.fencing_token = Some(current_lease.fencing_token);
+        assert!(ToolAuditSink::record(store.as_ref(), unbound_call)
+            .await
+            .is_err());
+
+        let mut wrong_owner = tool_audit_event(
+            call_id.as_str(),
+            ToolAuditEventKind::Started,
+            2_200,
+            None,
+            None,
+            true,
+        );
+        wrong_owner.turn_id = Some(turn_id.clone());
+        wrong_owner.fencing_token = Some(current_lease.fencing_token);
+        wrong_owner.agent_id = "different-agent".into();
+        assert!(ToolAuditSink::record(store.as_ref(), wrong_owner)
+            .await
+            .is_err());
 
         let mut current_started = tool_audit_event(
             call_id.as_str(),

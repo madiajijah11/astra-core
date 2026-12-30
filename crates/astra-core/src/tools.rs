@@ -223,6 +223,10 @@ impl ToolExecutionContext {
             (None, None) => Ok(()),
             (Some(turn_id), Some(token)) => {
                 TurnId::new(turn_id.as_str())?;
+                let expected_prefix = format!("{}-tool-", turn_id.as_str());
+                if !self.call_id.as_str().starts_with(&expected_prefix) {
+                    bail!("tool call ID is not bound to the supplied conversation turn");
+                }
                 if token == 0 || token > i64::MAX as u64 {
                     bail!("conversation worker fencing token is invalid");
                 }
@@ -734,6 +738,10 @@ impl ToolAuditEvent {
             (None, None) => Ok(()),
             (Some(turn_id), Some(token)) => {
                 TurnId::new(turn_id.as_str())?;
+                let expected_prefix = format!("{}-tool-", turn_id.as_str());
+                if !self.call_id.as_str().starts_with(&expected_prefix) {
+                    bail!("tool audit call ID is not bound to its conversation turn");
+                }
                 if token == 0 || token > i64::MAX as u64 {
                     bail!("tool audit conversation fencing token is invalid");
                 }
