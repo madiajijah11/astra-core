@@ -731,12 +731,12 @@ impl ToolApprovalRecord {
 
         let decision_pair_valid =
             match (self.decision, self.approver_id.as_ref(), self.decided_at_ms) {
-            (None, None, None) => true,
-            (Some(_), Some(_), Some(decided_at_ms)) => {
-                decided_at_ms >= self.requested_at_ms && decided_at_ms <= self.updated_at_ms
-            }
-            _ => false,
-        };
+                (None, None, None) => true,
+                (Some(_), Some(_), Some(decided_at_ms)) => {
+                    decided_at_ms >= self.requested_at_ms && decided_at_ms <= self.updated_at_ms
+                }
+                _ => false,
+            };
         if !decision_pair_valid {
             bail!("tool approval decision metadata is inconsistent");
         }
@@ -747,8 +747,12 @@ impl ToolApprovalRecord {
                 self.decision == Some(ToolApprovalDecision::Approve)
                     && self.consumed_at_ms.is_none()
             }
-            ToolApprovalStatus::Rejected => self.decision == Some(ToolApprovalDecision::Reject) && self.consumed_at_ms.is_none(),
-            ToolApprovalStatus::Expired => self.consumed_at_ms.is_none() && self.decision != Some(ToolApprovalDecision::Reject),
+            ToolApprovalStatus::Rejected => {
+                self.decision == Some(ToolApprovalDecision::Reject) && self.consumed_at_ms.is_none()
+            }
+            ToolApprovalStatus::Expired => {
+                self.consumed_at_ms.is_none() && self.decision != Some(ToolApprovalDecision::Reject)
+            },
             ToolApprovalStatus::Consumed => {
                 self.decision == Some(ToolApprovalDecision::Approve)
                     && self.consumed_at_ms.is_some_and(|consumed_at_ms| {
