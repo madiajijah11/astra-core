@@ -264,6 +264,21 @@ impl AgentToolUseService {
         })?
     }
 
+    /// Check that a pending conversation turn has no previous tool executions.
+    ///
+    /// Tool-use outcomes are not checkpointed into the conversation store yet.
+    /// A pending turn with any durable tool call must therefore fail closed rather
+    /// than replaying work whose result may have been lost.
+    pub async fn ensure_stream_execution_scope_unused(
+        &self,
+        execution_scope: &str,
+    ) -> Result<()> {
+        self.tools
+            .ensure_execution_scope_unused(execution_scope, self.config.max_tool_calls)
+            .await
+            .context("streaming tool-use turn contains previous execution records and cannot be replayed")
+    }
+
     /// Run the bounded model/tool/model loop while forwarding text and tool status.
     ///
     /// Tool calls are assembled only from complete provider events. No native
@@ -281,12 +296,8 @@ impl AgentToolUseService {
             .await
             .context("failed to resolve agent streaming timeout")?;
 
-        self.tools
-            .ensure_execution_scope_unused(&request.execution_scope, self.config.max_tool_calls)
-            .await
-            .context(
-                "pending tool-use turn contains prior execution records and cannot be replayed",
-            )?;
+        self.ensure_stream_execution_scope_unused(&request.execution_scope)
+            .await?;
 
         let definitions = self
             .tools
@@ -313,6 +324,7 @@ impl AgentToolUseService {
         let history_for_stream = history_request;
         let tools_for_stream = model_tools;
         let aliases_for_stream = alias_to_definition;
+        let route = self.engine.agent_model_route(&request.agent_id).await?;
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
         let stream = async_stream::stream! {
@@ -432,20 +444,8 @@ impl AgentToolUseService {
                     }
                     let execution = AgentRunResult {
                         agent_id: request_for_stream.agent_id.clone(),
-                        provider: match service.engine.agent_model_route(&request_for_stream.agent_id).await {
-                            Ok(route) => route.provider,
-                            Err(error) => {
-                                yield Err(error);
-                                return;
-                            }
-                        },
-                        model: match service.engine.agent_model_route(&request_for_stream.agent_id).await {
-                            Ok(route) => route.model,
-                            Err(error) => {
-                                yield Err(error);
-                                return;
-                            }
-                        },
+                        provider: route.provider.clone(),
+                        model: route.model.clone(),
                         output: complete_output,
                         finish_reason,
                         usage: has_usage.then_some(total_usage),
