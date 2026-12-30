@@ -4806,9 +4806,7 @@ mod tests {
         );
         stale_started.turn_id = Some(turn_id.clone());
         stale_started.fencing_token = Some(old_lease.fencing_token);
-        assert!(ToolAuditSink::record(&store, stale_started)
-            .await
-            .is_err());
+        assert!(ToolAuditSink::record(&store, stale_started).await.is_err());
         assert!(
             ToolExecutionLedger::get_execution(&store, call_id.clone())
                 .await
@@ -4826,9 +4824,7 @@ mod tests {
         );
         unbound_call.turn_id = Some(turn_id.clone());
         unbound_call.fencing_token = Some(current_lease.fencing_token);
-        assert!(ToolAuditSink::record(&store, unbound_call)
-            .await
-            .is_err());
+        assert!(ToolAuditSink::record(&store, unbound_call).await.is_err());
 
         let mut wrong_owner = tool_audit_event(
             call_id.as_str(),
@@ -4841,9 +4837,7 @@ mod tests {
         wrong_owner.turn_id = Some(turn_id.clone());
         wrong_owner.fencing_token = Some(current_lease.fencing_token);
         wrong_owner.agent_id = "different-agent".into();
-        assert!(ToolAuditSink::record(&store, wrong_owner)
-            .await
-            .is_err());
+        assert!(ToolAuditSink::record(&store, wrong_owner).await.is_err());
 
         let mut current_started = tool_audit_event(
             call_id.as_str(),
