@@ -1235,7 +1235,10 @@ mod tests {
             Some("Bearer secret-test-api-key")
         );
         assert!(captured.body["stream"].as_bool().unwrap_or(false));
-        assert_eq!(captured.body["tools"][0]["function"]["name"], "astra_tool_0");
+        assert_eq!(
+            captured.body["tools"][0]["function"]["name"],
+            "astra_tool_0"
+        );
 
         server.abort();
     }
