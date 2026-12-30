@@ -8,8 +8,8 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, FinishReason, ModelMessage,
     ModelStreamEvent, ModelToolCall, ModelToolCallDelta, ModelToolDefinition, ModelToolExchange,
-    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolDefinition, ToolEngine,
-    ToolErrorCode, ToolExecutionContext, ToolExecutionRequest, ToolId,
+    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolDefinition, ToolEngine, ToolErrorCode,
+    ToolExecutionContext, ToolExecutionRequest, ToolId,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -163,7 +163,8 @@ impl PendingStreamToolCall {
 
     fn finish(self) -> Result<ModelToolCall> {
         let id = self.id.context("streamed tool call is missing its ID")?;
-        ToolCallId::new(id.clone()).context("provider returned an invalid streamed tool-call ID")?;
+        ToolCallId::new(id.clone())
+            .context("provider returned an invalid streamed tool-call ID")?;
         let name = self
             .name
             .filter(|name| !name.trim().is_empty())
@@ -181,11 +182,7 @@ impl PendingStreamToolCall {
     }
 }
 
-fn set_consistent_fragment(
-    target: &mut Option<String>,
-    value: String,
-    field: &str,
-) -> Result<()> {
+fn set_consistent_fragment(target: &mut Option<String>, value: String, field: &str) -> Result<()> {
     if value.trim().is_empty() {
         bail!("streamed {field} must not be empty");
     }
@@ -287,7 +284,9 @@ impl AgentToolUseService {
         self.tools
             .ensure_execution_scope_unused(&request.execution_scope, self.config.max_tool_calls)
             .await
-            .context("pending tool-use turn contains prior execution records and cannot be replayed")?;
+            .context(
+                "pending tool-use turn contains prior execution records and cannot be replayed",
+            )?;
 
         let definitions = self
             .tools
@@ -315,8 +314,7 @@ impl AgentToolUseService {
         let tools_for_stream = model_tools;
         let aliases_for_stream = alias_to_definition;
         let started = Instant::now();
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
         let stream = async_stream::stream! {
             let mut exchanges = Vec::new();
             let mut seen_call_ids = HashSet::new();
