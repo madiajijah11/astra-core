@@ -738,6 +738,8 @@ impl AgentToolUseService {
                                     call_id: call.execution_call_id.clone(),
                                     agent_id: request_for_stream.agent_id.clone(),
                                     session_id: request_for_stream.session_id.clone(),
+                                    turn_id: request_for_stream.turn_id.clone(),
+                                    fencing_token: request_for_stream.fencing_token,
                                 },
                                 input: call.model_call.arguments.clone(),
                             },
