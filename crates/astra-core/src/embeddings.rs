@@ -349,9 +349,17 @@ mod tests {
 
         let model = model();
         assert!((cosine_similarity(&model, &parallel, &same).unwrap() - 1.0).abs() < 1e-6);
-        assert!(cosine_similarity(&model, &parallel, &orthogonal).unwrap().abs() < 1e-6);
+        assert!(
+            cosine_similarity(&model, &parallel, &orthogonal)
+                .unwrap()
+                .abs()
+                < 1e-6
+        );
         assert!((cosine_similarity(&model, &parallel, &opposite).unwrap() + 1.0).abs() < 1e-6);
-        assert!(cosine_similarity(&model, &parallel, &EmbeddingVector::new(vec![1.0]).unwrap()).is_err());
+        assert!(
+            cosine_similarity(&model, &parallel, &EmbeddingVector::new(vec![1.0]).unwrap())
+                .is_err()
+        );
     }
 
     #[tokio::test]
