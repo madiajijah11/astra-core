@@ -8,8 +8,9 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, FinishReason, ModelMessage,
     ModelStreamEvent, ModelToolCall, ModelToolCallDelta, ModelToolDefinition, ModelToolExchange,
-    ModelToolResult, SessionId, TokenUsage, ToolCallId, ToolEngine, ToolErrorCode,
-    ToolExecutionContext, ToolExecutionRequest, ToolId,
+    ModelToolResult, SessionId, TokenUsage, ToolBatchCheckpoint, ToolCheckpointCall,
+    ToolCallId, ToolEngine, ToolErrorCode, ToolExecutionCheckpointContext, ToolExecutionContext,
+    ToolExecutionLedgerStatus, ToolExecutionRequest, ToolId, TurnId,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -19,7 +20,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     pin::Pin,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_TOOL_ROUNDS: u32 = 8;
@@ -269,17 +270,6 @@ impl AgentToolUseService {
     /// Tool-use outcomes are not checkpointed into the conversation store yet.
     /// A pending turn with any durable tool call must therefore fail closed rather
     /// than replaying work whose result may have been lost.
-    pub async fn ensure_stream_execution_scope_unused(&self, execution_scope: &str) -> Result<()> {
-        self.tools
-            .ensure_execution_scope_unused(execution_scope, self.config.max_tool_calls)
-            .await
-            .context("streaming tool-use turn contains previous execution records and cannot be replayed")
-    }
-
-    /// Run the bounded model/tool/model loop while forwarding text and tool status.
-    ///
-    /// Tool calls are assembled only from complete provider events. No native
-    /// handler is dispatched until the provider emits its terminal completion.
     pub async fn run_stream(
         &self,
         request: AgentToolUseRequest,
@@ -292,9 +282,7 @@ impl AgentToolUseService {
             .agent_timeout_seconds(&request.agent_id)
             .await
             .context("failed to resolve agent streaming timeout")?;
-
-        self.ensure_stream_execution_scope_unused(&request.execution_scope)
-            .await?;
+        let turn_id = TurnId::new(request.execution_scope.clone())?;
 
         let definitions = self
             .tools
@@ -316,11 +304,88 @@ impl AgentToolUseService {
             });
         }
 
+        // Validate all stored batches against the current agent/tool snapshot.
+        let checkpoints = self
+            .tools
+            .list_tool_batch_checkpoints(turn_id.clone())
+            .await
+            .context("tool_recovery_required: durable tool checkpoint lookup is unavailable")?;
+        let mut expected_round = 1_u32;
+        let mut expected_ordinal = 1_u32;
+        let mut known_execution_ids = HashSet::new();
+        let mut known_model_call_ids = HashSet::new();
+        for state in &checkpoints {
+            state.validate()?;
+            let batch = &state.batch;
+            if batch.turn_id != turn_id
+                || batch.agent_id != request.agent_id
+                || batch.session_id != request.session_id
+                || batch.round_index != expected_round
+                || batch.round_index > self.config.max_tool_rounds
+            {
+                bail!("tool_recovery_required: stored tool checkpoint ownership or round sequence is inconsistent");
+            }
+            for call in &batch.calls {
+                if call.ordinal != expected_ordinal
+                    || !known_execution_ids.insert(call.execution_call_id.clone())
+                    || !known_model_call_ids.insert(call.model_call.id.clone())
+                {
+                    bail!("tool_recovery_required: stored tool checkpoint call sequence is inconsistent");
+                }
+                let Some(definition) = alias_to_definition.get(&call.model_call.name) else {
+                    bail!("tool_recovery_required: a checkpointed tool is no longer advertised to this agent");
+                };
+                if definition.id != call.tool_id {
+                    bail!("tool_recovery_required: checkpointed tool alias now maps to a different tool");
+                }
+                let ledger = self
+                    .tools
+                    .lookup_execution(call.execution_call_id.clone())
+                    .await
+                    .context("tool_recovery_required: failed to inspect checkpointed execution ledger")?;
+                if state.result_for(call.ordinal).is_some() {
+                    let Some(record) = ledger else {
+                        bail!("tool_recovery_required: result checkpoint has no execution ledger record");
+                    };
+                    if record.status != ToolExecutionLedgerStatus::Completed
+                        || record.tool_id != call.tool_id
+                        || record.agent_id != request.agent_id
+                        || record.session_id != request.session_id
+                    {
+                        bail!("tool_recovery_required: result checkpoint and execution ledger disagree");
+                    }
+                } else if ledger.is_some() {
+                    bail!("tool_recovery_required: execution exists without an atomic result checkpoint");
+                }
+                expected_ordinal = expected_ordinal
+                    .checked_add(1)
+                    .context("tool checkpoint ordinal overflowed")?;
+            }
+            expected_round = expected_round
+                .checked_add(1)
+                .context("tool checkpoint round overflowed")?;
+        }
+
+        // Detect old/orphan ledger rows that are not represented by a batch.
+        for ordinal in expected_ordinal..=self.config.max_tool_calls {
+            let call_id = ToolCallId::new(format!("{}-tool-{ordinal}", request.execution_scope))?;
+            if self
+                .tools
+                .lookup_execution(call_id)
+                .await
+                .context("tool_recovery_required: failed to inspect execution ledger")?
+                .is_some()
+            {
+                bail!("tool_recovery_required: an execution record exists without a batch checkpoint");
+            }
+        }
+
         let service = self.clone();
         let request_for_stream = request.clone();
         let history_for_stream = history_request;
         let tools_for_stream = model_tools;
         let aliases_for_stream = alias_to_definition;
+        let checkpoints_for_stream = checkpoints;
         let route = self.engine.agent_model_route(&request.agent_id).await?;
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
@@ -333,6 +398,118 @@ impl AgentToolUseService {
             let mut total_usage = TokenUsage::default();
             let mut has_usage = false;
             let mut complete_output = String::new();
+
+            // Rebuild all completed prior rounds and finish any batch interrupted
+            // before its remaining calls were dispatched.
+            for state in checkpoints_for_stream {
+                let batch = state.batch;
+                let saved_results = state
+                    .results
+                    .into_iter()
+                    .map(|result| (result.ordinal, result))
+                    .collect::<BTreeMap<_, _>>();
+                complete_output.push_str(&batch.assistant_content);
+                if let Some(usage) = batch.usage {
+                    has_usage = true;
+                    total_usage.input_tokens = total_usage.input_tokens.saturating_add(usage.input_tokens);
+                    total_usage.output_tokens = total_usage.output_tokens.saturating_add(usage.output_tokens);
+                }
+
+                let mut results = Vec::with_capacity(batch.calls.len());
+                for call in &batch.calls {
+                    if !seen_call_ids.insert(call.model_call.id.clone()) {
+                        yield Err(anyhow!("tool checkpoint contains a duplicate provider call ID"));
+                        return;
+                    }
+                    if let Some(saved) = saved_results.get(&call.ordinal) {
+                        results.push(saved.result.clone());
+                        tool_calls_executed = tool_calls_executed.saturating_add(1);
+                        continue;
+                    }
+
+                    let Some(definition) = aliases_for_stream.get(&call.model_call.name) else {
+                        yield Err(anyhow!("tool checkpoint references an unavailable tool"));
+                        return;
+                    };
+                    yield Ok(AgentToolUseStreamEvent::ToolExecutionStarted {
+                        tool_id: definition.id.clone(),
+                        tool_name: definition.name.clone(),
+                    });
+                    let execution = tokio::time::timeout_at(
+                        deadline,
+                        service.tools.execute_with_checkpoint(
+                            ToolExecutionRequest {
+                                tool_id: call.tool_id.clone(),
+                                context: ToolExecutionContext {
+                                    call_id: call.execution_call_id.clone(),
+                                    agent_id: request_for_stream.agent_id.clone(),
+                                    session_id: request_for_stream.session_id.clone(),
+                                },
+                                input: call.model_call.arguments.clone(),
+                            },
+                            ToolExecutionCheckpointContext {
+                                turn_id: batch.turn_id.clone(),
+                                round_index: batch.round_index,
+                                ordinal: call.ordinal,
+                                model_tool_call_id: call.model_call.id.clone(),
+                                model_tool_name: call.model_call.name.clone(),
+                            },
+                        ),
+                    )
+                    .await;
+                    let execution = match execution {
+                        Ok(result) => result,
+                        Err(_) => {
+                            yield Err(anyhow!("agent exceeded its total streaming tool-use timeout during checkpoint recovery"));
+                            return;
+                        }
+                    };
+                    let execution = match execution {
+                        Ok(result) => result,
+                        Err(error) => {
+                            yield Ok(AgentToolUseStreamEvent::ToolExecutionFailed {
+                                tool_id: definition.id.clone(),
+                                tool_name: definition.name.clone(),
+                                code: error.code(),
+                                execution_started: error.execution_started(),
+                            });
+                            yield Err(anyhow!(
+                                "tool checkpoint recovery stopped safely ({:?}, execution_started={})",
+                                error.code(),
+                                error.execution_started()
+                            ));
+                            return;
+                        }
+                    };
+                    tool_calls_executed = tool_calls_executed.saturating_add(1);
+                    yield Ok(AgentToolUseStreamEvent::ToolExecutionCompleted {
+                        tool_id: definition.id.clone(),
+                        tool_name: definition.name.clone(),
+                        duration_ms: execution.duration_ms,
+                    });
+                    let content = match serde_json::to_string(&execution.output) {
+                        Ok(content) => content,
+                        Err(error) => {
+                            yield Err(error.into());
+                            return;
+                        }
+                    };
+                    results.push(ModelToolResult {
+                        tool_call_id: call.model_call.id.clone(),
+                        name: call.model_call.name.clone(),
+                        content,
+                    });
+                }
+
+                let calls_count = batch.calls.len() as u32;
+                exchanges.push(ModelToolExchange {
+                    assistant_content: batch.assistant_content,
+                    tool_calls: batch.calls.into_iter().map(|call| call.model_call).collect(),
+                    results,
+                });
+                tool_rounds = tool_rounds.saturating_add(1);
+                tool_calls_requested = tool_calls_requested.saturating_add(calls_count);
+            }
 
             loop {
                 let step_stream = tokio::time::timeout_at(
@@ -361,7 +538,6 @@ impl AgentToolUseService {
                 let mut finish_reason = FinishReason::Other;
                 let mut step_usage = None;
                 let mut received_terminal = false;
-
                 loop {
                     let next = tokio::time::timeout_at(deadline, step_stream.next()).await;
                     let next = match next {
@@ -380,12 +556,9 @@ impl AgentToolUseService {
                             }
                         }
                         Some(Ok(ModelStreamEvent::ToolCallDelta(delta))) => {
-                            if delta.index >= service.config.max_tool_calls_per_round {
-                                yield Err(anyhow!("provider exceeded the configured per-round tool-call limit"));
-                                return;
-                            }
-                            if !pending_calls.contains_key(&delta.index)
-                                && pending_calls.len() >= service.config.max_tool_calls_per_round as usize
+                            if delta.index >= service.config.max_tool_calls_per_round
+                                || (!pending_calls.contains_key(&delta.index)
+                                    && pending_calls.len() >= service.config.max_tool_calls_per_round as usize)
                             {
                                 yield Err(anyhow!("provider exceeded the configured per-round tool-call limit"));
                                 return;
@@ -417,13 +590,10 @@ impl AgentToolUseService {
                     yield Err(anyhow!("provider tool-use stream ended without terminal completion"));
                     return;
                 }
-
                 if let Some(usage) = step_usage {
                     has_usage = true;
-                    total_usage.input_tokens =
-                        total_usage.input_tokens.saturating_add(usage.input_tokens);
-                    total_usage.output_tokens =
-                        total_usage.output_tokens.saturating_add(usage.output_tokens);
+                    total_usage.input_tokens = total_usage.input_tokens.saturating_add(usage.input_tokens);
+                    total_usage.output_tokens = total_usage.output_tokens.saturating_add(usage.output_tokens);
                 }
 
                 let tool_calls = match finish_stream_tool_calls(pending_calls) {
@@ -433,7 +603,6 @@ impl AgentToolUseService {
                         return;
                     }
                 };
-
                 if tool_calls.is_empty() {
                     if step_text.trim().is_empty() {
                         yield Err(anyhow!("agent returned an empty final streamed response"));
@@ -471,93 +640,105 @@ impl AgentToolUseService {
                     }
                 };
                 if requested_this_round > service.config.max_tool_calls_per_round
-                    || tool_calls_requested.saturating_add(requested_this_round)
-                        > service.config.max_tool_calls
+                    || tool_calls_requested.saturating_add(requested_this_round) > service.config.max_tool_calls
                 {
                     yield Err(anyhow!("agent exceeded the configured maximum tool-call count"));
                     return;
                 }
 
-                // Validate the entire completed batch before executing its first call.
+                // Validate all calls before persisting the batch or invoking a handler.
                 for call in &tool_calls {
-                    if ToolCallId::new(call.id.clone()).is_err() {
-                        yield Err(anyhow!("provider returned an invalid streamed tool-call ID"));
-                        return;
-                    }
-                    if !seen_call_ids.insert(call.id.clone()) {
-                        yield Err(anyhow!("provider returned a duplicate streamed tool-call ID"));
-                        return;
-                    }
-                    if !aliases_for_stream.contains_key(&call.name) {
-                        yield Err(anyhow!("model requested a tool that was not advertised to this agent"));
-                        return;
-                    }
-                    if !call.arguments.is_object() {
-                        yield Err(anyhow!("model streamed non-object tool arguments"));
+                    if ToolCallId::new(call.id.clone()).is_err()
+                        || !seen_call_ids.insert(call.id.clone())
+                        || !aliases_for_stream.contains_key(&call.name)
+                        || !call.arguments.is_object()
+                    {
+                        yield Err(anyhow!("provider returned an invalid, duplicate, or unadvertised tool call"));
                         return;
                     }
                 }
 
-                let mut results = Vec::with_capacity(tool_calls.len());
-                for (call_index, call) in tool_calls.iter().enumerate() {
-                    let Some(definition) = aliases_for_stream.get(&call.name) else {
-                        yield Err(anyhow!("model requested an unavailable tool"));
-                        return;
-                    };
-                    let ordinal = tool_calls_requested.saturating_add(call_index as u32 + 1);
-                    let call_id = match ToolCallId::new(format!(
-                        "{}-tool-{ordinal}",
-                        request_for_stream.execution_scope
+                let round_index = tool_rounds.saturating_add(1);
+                let created_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as u64;
+                let mut checkpoint_calls = Vec::with_capacity(tool_calls.len());
+                for (index, call) in tool_calls.iter().enumerate() {
+                    let definition = aliases_for_stream.get(&call.name)
+                        .expect("validated tool alias must exist");
+                    let ordinal = tool_calls_requested.saturating_add(index as u32 + 1);
+                    let execution_call_id = match ToolCallId::new(format!(
+                        "{}-tool-{ordinal}", request_for_stream.execution_scope
                     )) {
-                        Ok(call_id) => call_id,
+                        Ok(value) => value,
                         Err(error) => {
-                            yield Err(error.context("could not construct stable streamed tool-call ID"));
+                            yield Err(error.context("could not construct stable tool execution ID"));
                             return;
                         }
                     };
-                    let context = ToolExecutionContext {
-                        call_id,
-                        agent_id: request_for_stream.agent_id.clone(),
-                        session_id: request_for_stream.session_id.clone(),
-                    };
+                    checkpoint_calls.push(ToolCheckpointCall {
+                        ordinal,
+                        execution_call_id,
+                        tool_id: definition.id.clone(),
+                        model_call: call.clone(),
+                    });
+                }
+                let batch = ToolBatchCheckpoint {
+                    turn_id: turn_id.clone(),
+                    agent_id: request_for_stream.agent_id.clone(),
+                    session_id: request_for_stream.session_id.clone(),
+                    round_index,
+                    assistant_content: step_text.clone(),
+                    finish_reason,
+                    usage: step_usage,
+                    calls: checkpoint_calls,
+                    created_at_ms,
+                };
+                if let Err(error) = service.tools.save_tool_batch_checkpoint(batch.clone()).await {
+                    yield Err(error.context("failed to persist validated tool-call batch before dispatch"));
+                    return;
+                }
+
+                let mut results = Vec::with_capacity(batch.calls.len());
+                for call in &batch.calls {
+                    let definition = aliases_for_stream.get(&call.model_call.name)
+                        .expect("checkpointed tool alias must still exist");
                     yield Ok(AgentToolUseStreamEvent::ToolExecutionStarted {
                         tool_id: definition.id.clone(),
                         tool_name: definition.name.clone(),
                     });
-
                     let execution = tokio::time::timeout_at(
                         deadline,
-                        service.tools.execute(ToolExecutionRequest {
-                            tool_id: definition.id.clone(),
-                            context,
-                            input: call.arguments.clone(),
-                        }),
-                    )
-                    .await;
+                        service.tools.execute_with_checkpoint(
+                            ToolExecutionRequest {
+                                tool_id: call.tool_id.clone(),
+                                context: ToolExecutionContext {
+                                    call_id: call.execution_call_id.clone(),
+                                    agent_id: request_for_stream.agent_id.clone(),
+                                    session_id: request_for_stream.session_id.clone(),
+                                },
+                                input: call.model_call.arguments.clone(),
+                            },
+                            ToolExecutionCheckpointContext {
+                                turn_id: batch.turn_id.clone(),
+                                round_index: batch.round_index,
+                                ordinal: call.ordinal,
+                                model_tool_call_id: call.model_call.id.clone(),
+                                model_tool_name: call.model_call.name.clone(),
+                            },
+                        ),
+                    ).await;
                     let execution = match execution {
-                        Ok(result) => result,
+                        Ok(value) => value,
                         Err(_) => {
                             yield Err(anyhow!("agent exceeded its total streaming tool-use timeout during native tool execution"));
                             return;
                         }
                     };
-
-                    let content = match execution {
-                        Ok(result) => {
-                            tool_calls_executed = tool_calls_executed.saturating_add(1);
-                            yield Ok(AgentToolUseStreamEvent::ToolExecutionCompleted {
-                                tool_id: definition.id.clone(),
-                                tool_name: definition.name.clone(),
-                                duration_ms: result.duration_ms,
-                            });
-                            match serde_json::to_string(&result.output) {
-                                Ok(content) => content,
-                                Err(error) => {
-                                    yield Err(error.into());
-                                    return;
-                                }
-                            }
-                        }
+                    let execution = match execution {
+                        Ok(value) => value,
                         Err(error) => {
                             yield Ok(AgentToolUseStreamEvent::ToolExecutionFailed {
                                 tool_id: definition.id.clone(),
@@ -565,55 +746,47 @@ impl AgentToolUseService {
                                 code: error.code(),
                                 execution_started: error.execution_started(),
                             });
-                            if error.execution_started()
-                                || matches!(
-                                    error.code(),
-                                    ToolErrorCode::PolicyUnavailable
-                                        | ToolErrorCode::AuditUnavailable
-                                        | ToolErrorCode::DeadlineExceeded
-                                )
-                            {
-                                yield Err(anyhow!(
-                                    "streamed tool orchestration stopped safely ({:?}, execution_started={})",
-                                    error.code(),
-                                    error.execution_started()
-                                ));
-                                return;
-                            }
-                            match serde_json::to_string(&json!({
-                                "error": {
-                                    "code": error.code(),
-                                    "execution_started": false
-                                }
-                            })) {
-                                Ok(content) => content,
-                                Err(encode_error) => {
-                                    yield Err(encode_error.into());
-                                    return;
-                                }
-                            }
+                            yield Err(anyhow!(
+                                "streamed tool orchestration stopped safely ({:?}, execution_started={})",
+                                error.code(),
+                                error.execution_started()
+                            ));
+                            return;
                         }
                     };
-
+                    tool_calls_executed = tool_calls_executed.saturating_add(1);
+                    yield Ok(AgentToolUseStreamEvent::ToolExecutionCompleted {
+                        tool_id: definition.id.clone(),
+                        tool_name: definition.name.clone(),
+                        duration_ms: execution.duration_ms,
+                    });
+                    let content = match serde_json::to_string(&execution.output) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            yield Err(error.into());
+                            return;
+                        }
+                    };
                     results.push(ModelToolResult {
-                        tool_call_id: call.id.clone(),
-                        name: call.name.clone(),
+                        tool_call_id: call.model_call.id.clone(),
+                        name: call.model_call.name.clone(),
                         content,
                     });
                 }
 
+                let calls_count = batch.calls.len() as u32;
                 exchanges.push(ModelToolExchange {
-                    assistant_content: step_text,
-                    tool_calls,
+                    assistant_content: batch.assistant_content,
+                    tool_calls: batch.calls.into_iter().map(|call| call.model_call).collect(),
                     results,
                 });
                 tool_rounds = tool_rounds.saturating_add(1);
-                tool_calls_requested =
-                    tool_calls_requested.saturating_add(requested_this_round);
+                tool_calls_requested = tool_calls_requested.saturating_add(calls_count);
             }
         };
         Ok(Box::pin(stream))
     }
+
 
     async fn run_inner(
         &self,
