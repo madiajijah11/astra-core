@@ -2597,7 +2597,7 @@ impl ToolAuditSink for SqliteSessionStore {
             INSERT INTO tool_execution_batches (
                 turn_id, round_index, agent_id, session_id, assistant_content,
                 finish_reason, usage_json, calls_json, fencing_token, created_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
             ON CONFLICT(turn_id, round_index) DO NOTHING
             "#,
         )
@@ -3896,7 +3896,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -4463,7 +4463,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v5_without_losing_turns() {
+    async fn migrates_v2_database_to_v6_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -4494,7 +4494,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -5232,9 +5232,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v5_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v6_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("v3-to-v5.sqlite");
+        let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
         let mut transaction = legacy.begin().await.unwrap();
         create_schema_v2(&mut transaction).await.unwrap();
@@ -5262,7 +5262,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
