@@ -3598,9 +3598,7 @@ mod tests {
         ToolAuditSink::record(&store, interrupted.clone())
             .await
             .unwrap();
-        ToolAuditSink::record(&store, interrupted)
-            .await
-            .unwrap();
+        ToolAuditSink::record(&store, interrupted).await.unwrap();
 
         let record = ToolAuditSink::lookup_execution(
             &store,
