@@ -2072,652 +2072,486 @@ impl SqliteSessionStore {
         .context("failed to finalize durable tool execution")?;
 
         if result.rows_affected() == 1 {
-            r
-    async fn claim_turn_lease_impl(
-        &self,
-        turn_id: TurnId,
-        owner_id: String,
-        now_ms: i64,
-        ttl_ms: i64,
-    ) -> Result<ConversationTurnLease> {
-        validate_identifier(&owner_id, "lease_owner_id")?;
-        if now_ms < 0 || ttl_ms <= 0 || ttl_ms > 86_400_000 {
-            bail!("conversation lease timestamp or TTL is invalid");
-        }
-        let expires_at_ms = now_ms
-            .checked_add(ttl_ms)
-            .context("conversation lease expiry overflow")?;
-        if expires_at_ms > MAX_SQLITE_INTEGER {
-            bail!("conversation lease expiry exceeds SQLite integer range");
+            return Ok(());
         }
 
-        let mut transaction = self.pool.begin().await?;
-        reserve_turn_writer(&mut transaction, turn_id.as_str()).await?;
-        let turn_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM conversation_turns WHERE turn_id = ?1")
-                .bind(turn_id.as_str())
-                .fetch_optional(&mut *transaction)
-                .await
-                .context("failed to read turn before claiming lease")?;
-        match turn_status.as_deref() {
-            None => bail!("conversation turn '{turn_id}' does not exist"),
-            Some("pending") => {}
-            Some(_) => bail!("only pending conversation turns can be leased"),
-        }
-
-        let existing = sqlx::query(
-            "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
-             FROM conversation_turn_leases WHERE turn_id = ?1",
-        )
-        .bind(turn_id.as_str())
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("failed to read existing conversation turn lease")?;
-
-        let lease = if let Some(row) = existing {
-            let current = turn_lease_from_row(row)?;
-            if current.expires_at_ms > now_ms && current.owner_id != owner_id {
-                bail!("conversation turn is leased by another active worker");
+        // A terminal write can be retried after an uncertain database response.
+        // Accept only the exact same terminal record; never overwrite another state.
+        let existing = self.read_tool_execution(&event.call_id).await?;
+        if let Some(record) = existing {
+            let expected_resolution = None;
+            if record.tool_id == event.tool_id
+                && record.agent_id == event.agent_id
+                && record.session_id == event.session_id
+                && record.status == status
+                && record.updated_at_ms == event.occurred_at_ms
+                && record.duration_ms == event.duration_ms
+                && record.failure_code == event.failure_code
+                && record.execution_started == event.execution_started
+                && record.resolution == expected_resolution
+            {
+                return Ok(());
             }
-            if current.expires_at_ms > now_ms {
-                ConversationTurnLease {
-                    turn_id: turn_id.clone(),
-                    owner_id,
-                    fencing_token: current.fencing_token,
-                    acquired_at_ms: current.acquired_at_ms,
-                    expires_at_ms,
+        }
+        bail!("tool execution has no matching Started record or has a different terminal state")
+    }
+}
+
+#[async_trait::async_trait]
+
+impl SqliteSessionStore {
+    async fn claim_turn_lease_impl(
+            &self,
+            turn_id: TurnId,
+            owner_id: String,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<ConversationTurnLease> {
+            validate_identifier(&owner_id, "lease_owner_id")?;
+            if now_ms < 0 || ttl_ms <= 0 || ttl_ms > 86_400_000 {
+                bail!("conversation lease timestamp or TTL is invalid");
+            }
+            let expires_at_ms = now_ms
+                .checked_add(ttl_ms)
+                .context("conversation lease expiry overflow")?;
+            if expires_at_ms > MAX_SQLITE_INTEGER {
+                bail!("conversation lease expiry exceeds SQLite integer range");
+            }
+    
+            let mut transaction = self.pool.begin().await?;
+            reserve_turn_writer(&mut transaction, turn_id.as_str()).await?;
+            let turn_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM conversation_turns WHERE turn_id = ?1")
+                    .bind(turn_id.as_str())
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .context("failed to read turn before claiming lease")?;
+            match turn_status.as_deref() {
+                None => bail!("conversation turn '{turn_id}' does not exist"),
+                Some("pending") => {}
+                Some(_) => bail!("only pending conversation turns can be leased"),
+            }
+    
+            let existing = sqlx::query(
+                "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
+                 FROM conversation_turn_leases WHERE turn_id = ?1",
+            )
+            .bind(turn_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read existing conversation turn lease")?;
+    
+            let lease = if let Some(row) = existing {
+                let current = turn_lease_from_row(row)?;
+                if current.expires_at_ms > now_ms && current.owner_id != owner_id {
+                    bail!("conversation turn is leased by another active worker");
+                }
+                if current.expires_at_ms > now_ms {
+                    ConversationTurnLease {
+                        turn_id: turn_id.clone(),
+                        owner_id,
+                        fencing_token: current.fencing_token,
+                        acquired_at_ms: current.acquired_at_ms,
+                        expires_at_ms,
+                    }
+                } else {
+                    ConversationTurnLease {
+                        turn_id: turn_id.clone(),
+                        owner_id,
+                        fencing_token: current.fencing_token.checked_add(1)
+                            .context("conversation lease fencing token overflow")?,
+                        acquired_at_ms: now_ms,
+                        expires_at_ms,
+                    }
                 }
             } else {
                 ConversationTurnLease {
                     turn_id: turn_id.clone(),
                     owner_id,
-                    fencing_token: current.fencing_token.checked_add(1)
-                        .context("conversation lease fencing token overflow")?,
+                    fencing_token: 1,
                     acquired_at_ms: now_ms,
                     expires_at_ms,
                 }
-            }
-        } else {
-            ConversationTurnLease {
-                turn_id: turn_id.clone(),
-                owner_id,
-                fencing_token: 1,
-                acquired_at_ms: now_ms,
-                expires_at_ms,
-            }
-        };
-        lease.validate()?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO conversation_turn_leases (
-                turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-            ON CONFLICT(turn_id) DO UPDATE SET
-                owner_id = excluded.owner_id,
-                fencing_token = excluded.fencing_token,
-                acquired_at_ms = excluded.acquired_at_ms,
-                expires_at_ms = excluded.expires_at_ms,
-                updated_at_ms = excluded.updated_at_ms
-            "#,
-        )
-        .bind(turn_id.as_str())
-        .bind(&lease.owner_id)
-        .bind(i64::try_from(lease.fencing_token).context("lease fencing token exceeds SQLite integer range")?)
-        .bind(lease.acquired_at_ms)
-        .bind(lease.expires_at_ms)
-        .bind(now_ms)
-        .execute(&mut *transaction)
-        .await
-        .context("failed to persist conversation turn lease")?;
-
-        transaction.commit().await.context("failed to commit conversation turn lease")?;
-        Ok(lease)
-    }
+            };
+            lease.validate()?;
+    
+            sqlx::query(
+                r#"
+                INSERT INTO conversation_turn_leases (
+                    turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                ON CONFLICT(turn_id) DO UPDATE SET
+                    owner_id = excluded.owner_id,
+                    fencing_token = excluded.fencing_token,
+                    acquired_at_ms = excluded.acquired_at_ms,
+                    expires_at_ms = excluded.expires_at_ms,
+                    updated_at_ms = excluded.updated_at_ms
+                "#,
+            )
+            .bind(turn_id.as_str())
+            .bind(&lease.owner_id)
+            .bind(i64::try_from(lease.fencing_token).context("lease fencing token exceeds SQLite integer range")?)
+            .bind(lease.acquired_at_ms)
+            .bind(lease.expires_at_ms)
+            .bind(now_ms)
+            .execute(&mut *transaction)
+            .await
+            .context("failed to persist conversation turn lease")?;
+    
+            transaction.commit().await.context("failed to commit conversation turn lease")?;
+            Ok(lease)
+        }
 
     async fn get_turn_lease_impl(&self, turn_id: TurnId) -> Result<Option<ConversationTurnLease>> {
-        let row = sqlx::query(
-            "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
-             FROM conversation_turn_leases WHERE turn_id = ?1",
-        )
-        .bind(turn_id.as_str())
-        .fetch_optional(&self.pool)
-        .await
-        .context("failed to read conversation turn lease")?;
-        row.map(turn_lease_from_row).transpose()
-    }
+            let row = sqlx::query(
+                "SELECT turn_id, owner_id, fencing_token, acquired_at_ms, expires_at_ms
+                 FROM conversation_turn_leases WHERE turn_id = ?1",
+            )
+            .bind(turn_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .context("failed to read conversation turn lease")?;
+            row.map(turn_lease_from_row).transpose()
+        }
 
     async fn release_turn_lease_impl(
-        &self,
-        lease: ConversationTurnLease,
-        released_at_ms: i64,
-    ) -> Result<bool> {
-        lease.validate()?;
-        if released_at_ms < lease.acquired_at_ms || released_at_ms > MAX_SQLITE_INTEGER {
-            bail!("conversation lease release timestamp is invalid");
+            &self,
+            lease: ConversationTurnLease,
+            released_at_ms: i64,
+        ) -> Result<bool> {
+            lease.validate()?;
+            if released_at_ms < lease.acquired_at_ms || released_at_ms > MAX_SQLITE_INTEGER {
+                bail!("conversation lease release timestamp is invalid");
+            }
+            let result = sqlx::query(
+                r#"
+                UPDATE conversation_turn_leases
+                SET expires_at_ms = CASE
+                        WHEN expires_at_ms > ?1 THEN ?1
+                        ELSE expires_at_ms
+                    END,
+                    updated_at_ms = CASE
+                        WHEN updated_at_ms < ?1 THEN ?1
+                        ELSE updated_at_ms
+                    END
+                WHERE turn_id = ?2 AND owner_id = ?3 AND fencing_token = ?4
+                "#,
+            )
+            .bind(released_at_ms)
+            .bind(lease.turn_id.as_str())
+            .bind(&lease.owner_id)
+            .bind(i64::try_from(lease.fencing_token)?)
+            .execute(&self.pool)
+            .await
+            .context("failed to release conversation turn lease")?;
+            Ok(result.rows_affected() == 1)
         }
-        let result = sqlx::query(
-            r#"
-            UPDATE conversation_turn_leases
-            SET expires_at_ms = CASE
-                    WHEN expires_at_ms > ?1 THEN ?1
-                    ELSE expires_at_ms
-                END,
-                updated_at_ms = CASE
-                    WHEN updated_at_ms < ?1 THEN ?1
-                    ELSE updated_at_ms
-                END
-            WHERE turn_id = ?2 AND owner_id = ?3 AND fencing_token = ?4
-            "#,
-        )
-        .bind(released_at_ms)
-        .bind(lease.turn_id.as_str())
-        .bind(&lease.owner_id)
-        .bind(i64::try_from(lease.fencing_token)?)
-        .execute(&self.pool)
-        .await
-        .context("failed to release conversation turn lease")?;
-        Ok(result.rows_affected() == 1)
-    }
 
     async fn list_recoverable_pending_turns_impl(
-        &self,
-        query: PendingTurnQuery,
-        now_ms: i64,
-    ) -> Result<Vec<ConversationTurn>> {
-        query.validate()?;
-        if now_ms < 0 {
-            bail!("recovery query timestamp must not be negative");
+            &self,
+            query: PendingTurnQuery,
+            now_ms: i64,
+        ) -> Result<Vec<ConversationTurn>> {
+            query.validate()?;
+            if now_ms < 0 {
+                bail!("recovery query timestamp must not be negative");
+            }
+            let after_turn_id = query.after_turn_id.as_ref().map(TurnId::as_str);
+            let rows = sqlx::query(&format!(
+                r#"
+                SELECT {TURN_COLUMNS}
+                FROM conversation_turns AS turn
+                LEFT JOIN conversation_turn_leases AS lease ON lease.turn_id = turn.turn_id
+                WHERE turn.status = 'pending'
+                  AND (lease.turn_id IS NULL OR lease.expires_at_ms <= ?1)
+                  AND (
+                      ?2 IS NULL
+                      OR turn.created_at_ms > ?2
+                      OR (turn.created_at_ms = ?2 AND turn.turn_id > ?3)
+                  )
+                ORDER BY turn.created_at_ms ASC, turn.turn_id ASC
+                LIMIT ?4
+                "#
+            ))
+            .bind(now_ms)
+            .bind(query.after_created_at_ms)
+            .bind(after_turn_id)
+            .bind(i64::from(query.limit))
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list recoverable pending conversation turns")?;
+            rows.into_iter().map(turn_from_row).collect()
         }
-        let after_turn_id = query.after_turn_id.as_ref().map(TurnId::as_str);
-        let rows = sqlx::query(&format!(
-            r#"
-            SELECT {TURN_COLUMNS}
-            FROM conversation_turns AS turn
-            LEFT JOIN conversation_turn_leases AS lease ON lease.turn_id = turn.turn_id
-            WHERE turn.status = 'pending'
-              AND (lease.turn_id IS NULL OR lease.expires_at_ms <= ?1)
-              AND (
-                  ?2 IS NULL
-                  OR turn.created_at_ms > ?2
-                  OR (turn.created_at_ms = ?2 AND turn.turn_id > ?3)
-              )
-            ORDER BY turn.created_at_ms ASC, turn.turn_id ASC
-            LIMIT ?4
-            "#
-        ))
-        .bind(now_ms)
-        .bind(query.after_created_at_ms)
-        .bind(after_turn_id)
-        .bind(i64::from(query.limit))
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list recoverable pending conversation turns")?;
-        rows.into_iter().map(turn_from_row).collect()
-    }
 
     async fn complete_turn_with_lease_impl(
-        &self,
-        request: CompleteTurnRequest,
-        lease: ConversationTurnLease,
-    ) -> Result<ConversationTurn> {
-        request.validate()?;
-        let mut transaction = self.pool.begin().await?;
-        reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
-        verify_turn_lease_in_transaction(
-            &mut transaction,
-            &lease,
-            request.completed_at_ms,
-        )
-        .await?;
-        let turn_row = sqlx::query(&format!(
-            "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
-        ))
-        .bind(request.turn_id.as_str())
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("failed to read turn before completion")?;
-        let turn = turn_row
-            .map(turn_from_row)
-            .transpose()?
-            .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
-
-        if turn.status == TurnStatus::Completed {
-            if turn.assistant_message_id.as_ref() == Some(&request.assistant_message.id)
-                && turn.updated_at_ms == request.completed_at_ms
-            {
-                let row = sqlx::query(
-                    "SELECT id, session_id, sequence, role, content, created_at_ms, execution_json
-                     FROM conversation_messages WHERE id = ?1",
-                )
-                .bind(request.assistant_message.id.as_str())
-                .fetch_optional(&mut *transaction)
-                .await?;
-                let saved = row
-                    .map(message_from_row)
-                    .transpose()?
-                    .context("completed turn assistant message is missing")?;
-                if same_persisted_message(&saved, &request.assistant_message) {
-                    transaction.commit().await?;
-                    return Ok(turn);
-                }
-            }
-            bail!(
-                "turn '{}' is already completed with a different result",
-                request.turn_id
-            );
-        }
-        if turn.status != TurnStatus::Pending {
-            bail!("turn '{}' is not pending", request.turn_id);
-        }
-        if request.assistant_message.session_id != turn.session_id {
-            bail!("assistant message session_id does not match turn session_id");
-        }
-        if request.completed_at_ms < turn.created_at_ms
-            || request.assistant_message.created_at_ms < turn.created_at_ms
-            || request.assistant_message.created_at_ms > request.completed_at_ms
-        {
-            bail!("assistant message and completion timestamps must follow turn creation");
-        }
-
-        let session_update = sqlx::query(
-            r#"
-            UPDATE sessions
-            SET updated_at_ms = CASE
-                    WHEN updated_at_ms < ?1 THEN ?1
-                    ELSE updated_at_ms
-                END,
-                version = version + 1
-            WHERE id = ?2 AND status = 'active' AND version < ?3
-            "#,
-        )
-        .bind(request.assistant_message.created_at_ms)
-        .bind(turn.session_id.as_str())
-        .bind(MAX_SQLITE_INTEGER)
-        .execute(&mut *transaction)
-        .await
-        .context("failed to reserve session for turn completion")?;
-        if session_update.rows_affected() == 0 {
-            let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?1")
-                    .bind(turn.session_id.as_str())
+            &self,
+            request: CompleteTurnRequest,
+            lease: ConversationTurnLease,
+        ) -> Result<ConversationTurn> {
+            request.validate()?;
+            let mut transaction = self.pool.begin().await?;
+            reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
+            verify_turn_lease_in_transaction(
+                &mut transaction,
+                &lease,
+                request.completed_at_ms,
+            )
+            .await?;
+            let turn_row = sqlx::query(&format!(
+                "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
+            ))
+            .bind(request.turn_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read turn before completion")?;
+            let turn = turn_row
+                .map(turn_from_row)
+                .transpose()?
+                .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
+    
+            if turn.status == TurnStatus::Completed {
+                if turn.assistant_message_id.as_ref() == Some(&request.assistant_message.id)
+                    && turn.updated_at_ms == request.completed_at_ms
+                {
+                    let row = sqlx::query(
+                        "SELECT id, session_id, sequence, role, content, created_at_ms, execution_json
+                         FROM conversation_messages WHERE id = ?1",
+                    )
+                    .bind(request.assistant_message.id.as_str())
                     .fetch_optional(&mut *transaction)
                     .await?;
-            match status.as_deref() {
-                None => bail!("session '{}' does not exist", turn.session_id),
-                Some("archived") => bail!("session '{}' is archived", turn.session_id),
-                _ => bail!(
-                    "session '{}' version cannot be incremented",
-                    turn.session_id
-                ),
+                    let saved = row
+                        .map(message_from_row)
+                        .transpose()?
+                        .context("completed turn assistant message is missing")?;
+                    if same_persisted_message(&saved, &request.assistant_message) {
+                        transaction.commit().await?;
+                        return Ok(turn);
+                    }
+                }
+                bail!(
+                    "turn '{}' is already completed with a different result",
+                    request.turn_id
+                );
             }
-        }
-
-        let last_sequence: Option<i64> = sqlx::query_scalar(
-            "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1",
-        )
-        .bind(turn.session_id.as_str())
-        .fetch_one(&mut *transaction)
-        .await?;
-        let sequence = match last_sequence {
-            Some(previous) => previous
-                .checked_add(1)
-                .context("conversation message sequence overflow")?,
-            None => 1,
-        };
-
-        let execution_json = request
-            .assistant_message
-            .execution
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .context("failed to encode assistant execution metadata")?;
-        sqlx::query(
-            r#"
-            INSERT INTO conversation_messages (
-                id, session_id, sequence, role, content, created_at_ms, execution_json
-            ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6)
-            "#,
-        )
-        .bind(request.assistant_message.id.as_str())
-        .bind(turn.session_id.as_str())
-        .bind(sequence)
-        .bind(&request.assistant_message.content)
-        .bind(request.assistant_message.created_at_ms)
-        .bind(execution_json)
-        .execute(&mut *transaction)
-        .await
-        .with_context(|| format!("failed to persist assistant message for turn '{}'", turn.id))?;
-
-        let update = sqlx::query(
-            r#"
-            UPDATE conversation_turns
-            SET assistant_message_id = ?1,
-                status = 'completed',
-                updated_at_ms = ?2,
-                version = version + 1
-            WHERE turn_id = ?3 AND status = 'pending' AND version < ?4
-            "#,
-        )
-        .bind(request.assistant_message.id.as_str())
-        .bind(request.completed_at_ms)
-        .bind(turn.id.as_str())
-        .bind(MAX_SQLITE_INTEGER)
-        .execute(&mut *transaction)
-        .await
-        .context("failed to mark conversation turn completed")?;
-        if update.rows_affected() != 1 {
-            bail!("turn '{}' could not transition to completed", turn.id);
-        }
-
-        let row = sqlx::query(&format!(
-            "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
-        ))
-        .bind(turn.id.as_str())
-        .fetch_one(&mut *transaction)
-        .await?;
-        let completed = turn_from_row(row)?;
-        transaction
-            .commit()
+            if turn.status != TurnStatus::Pending {
+                bail!("turn '{}' is not pending", request.turn_id);
+            }
+            if request.assistant_message.session_id != turn.session_id {
+                bail!("assistant message session_id does not match turn session_id");
+            }
+            if request.completed_at_ms < turn.created_at_ms
+                || request.assistant_message.created_at_ms < turn.created_at_ms
+                || request.assistant_message.created_at_ms > request.completed_at_ms
+            {
+                bail!("assistant message and completion timestamps must follow turn creation");
+            }
+    
+            let session_update = sqlx::query(
+                r#"
+                UPDATE sessions
+                SET updated_at_ms = CASE
+                        WHEN updated_at_ms < ?1 THEN ?1
+                        ELSE updated_at_ms
+                    END,
+                    version = version + 1
+                WHERE id = ?2 AND status = 'active' AND version < ?3
+                "#,
+            )
+            .bind(request.assistant_message.created_at_ms)
+            .bind(turn.session_id.as_str())
+            .bind(MAX_SQLITE_INTEGER)
+            .execute(&mut *transaction)
             .await
-            .context("failed to commit completed conversation turn")?;
-        Ok(completed)
-    }
-
-        async fn fail_turn_with_lease_impl(
-        &self,
-        request: FailTurnRequest,
-        lease: ConversationTurnLease,
-    ) -> Result<ConversationTurn> {
-        request.validate()?;
-        let mut transaction = self.pool.begin().await?;
-        reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
-        verify_turn_lease_in_transaction(
-            &mut transaction,
-            &lease,
-            request.failed_at_ms,
-        )
-        .await?;
-        let row = sqlx::query(&format!(
-            "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
-        ))
-        .bind(request.turn_id.as_str())
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("failed to read turn before failure transition")?;
-        let turn = row
-            .map(turn_from_row)
-            .transpose()?
-            .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
-
-        if turn.status == TurnStatus::Failed
-            && turn.failure_code.as_ref() == Some(&request.failure_code)
-            && turn.updated_at_ms == request.failed_at_ms
-        {
-            transaction.commit().await?;
-            return Ok(turn);
-        }
-        if turn.status != TurnStatus::Pending {
-            bail!("turn '{}' is not pending", request.turn_id);
-        }
-        if request.failed_at_ms < turn.created_at_ms {
-            bail!("failed_at_ms must not precede turn creation");
-        }
-
-        let session_update = sqlx::query(
-            r#"
-            UPDATE sessions
-            SET updated_at_ms = CASE
-                    WHEN updated_at_ms < ?1 THEN ?1
-                    ELSE updated_at_ms
-                END,
-                version = version + 1
-            WHERE id = ?2 AND status = 'active' AND version < ?3
-            "#,
-        )
-        .bind(request.failed_at_ms)
-        .bind(turn.session_id.as_str())
-        .bind(MAX_SQLITE_INTEGER)
-        .execute(&mut *transaction)
-        .await
-        .context("failed to reserve session for turn failure")?;
-        if session_update.rows_affected() == 0 {
-            bail!(
-                "session '{}' is not writable for turn failure",
-                turn.session_id
-            );
-        }
-
-        let update = sqlx::query(
-            r#"
-            UPDATE conversation_turns
-            SET status = 'failed',
-                failure_code = ?1,
-                updated_at_ms = ?2,
-                version = version + 1
-            WHERE turn_id = ?3 AND status = 'pending' AND version < ?4
-            "#,
-        )
-        .bind(request.failure_code.as_str())
-        .bind(request.failed_at_ms)
-        .bind(turn.id.as_str())
-        .bind(MAX_SQLITE_INTEGER)
-        .execute(&mut *transaction)
-        .await
-        .context("failed to mark conversation turn failed")?;
-        if update.rows_affected() != 1 {
-            bail!("turn '{}' could not transition to failed", turn.id);
-        }
-
-        let row = sqlx::query(&format!(
-            "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
-        ))
-        .bind(turn.id.as_str())
-        .fetch_one(&mut *transaction)
-        .await?;
-        let failed = turn_from_row(row)?;
-        transaction
-            .commit()
+            .context("failed to reserve session for turn completion")?;
+            if session_update.rows_affected() == 0 {
+                let status: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?1")
+                        .bind(turn.session_id.as_str())
+                        .fetch_optional(&mut *transaction)
+                        .await?;
+                match status.as_deref() {
+                    None => bail!("session '{}' does not exist", turn.session_id),
+                    Some("archived") => bail!("session '{}' is archived", turn.session_id),
+                    _ => bail!(
+                        "session '{}' version cannot be incremented",
+                        turn.session_id
+                    ),
+                }
+            }
+    
+            let last_sequence: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(sequence) FROM conversation_messages WHERE session_id = ?1",
+            )
+            .bind(turn.session_id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+            let sequence = match last_sequence {
+                Some(previous) => previous
+                    .checked_add(1)
+                    .context("conversation message sequence overflow")?,
+                None => 1,
+            };
+    
+            let execution_json = request
+                .assistant_message
+                .execution
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .context("failed to encode assistant execution metadata")?;
+            sqlx::query(
+                r#"
+                INSERT INTO conversation_messages (
+                    id, session_id, sequence, role, content, created_at_ms, execution_json
+                ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6)
+                "#,
+            )
+            .bind(request.assistant_message.id.as_str())
+            .bind(turn.session_id.as_str())
+            .bind(sequence)
+            .bind(&request.assistant_message.content)
+            .bind(request.assistant_message.created_at_ms)
+            .bind(execution_json)
+            .execute(&mut *transaction)
             .await
-            .context("failed to commit failed conversation turn")?;
-        Ok(failed)
-    }
+            .with_context(|| format!("failed to persist assistant message for turn '{}'", turn.id))?;
+    
+            let update = sqlx::query(
+                r#"
+                UPDATE conversation_turns
+                SET assistant_message_id = ?1,
+                    status = 'completed',
+                    updated_at_ms = ?2,
+                    version = version + 1
+                WHERE turn_id = ?3 AND status = 'pending' AND version < ?4
+                "#,
+            )
+            .bind(request.assistant_message.id.as_str())
+            .bind(request.completed_at_ms)
+            .bind(turn.id.as_str())
+            .bind(MAX_SQLITE_INTEGER)
+            .execute(&mut *transaction)
+            .await
+            .context("failed to mark conversation turn completed")?;
+            if update.rows_affected() != 1 {
+                bail!("turn '{}' could not transition to completed", turn.id);
+            }
+    
+            let row = sqlx::query(&format!(
+                "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
+            ))
+            .bind(turn.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+            let completed = turn_from_row(row)?;
+            transaction
+                .commit()
+                .await
+                .context("failed to commit completed conversation turn")?;
+            Ok(completed)
+        }
+
+    async fn fail_turn_with_lease_impl(
+            &self,
+            request: FailTurnRequest,
+            lease: ConversationTurnLease,
+        ) -> Result<ConversationTurn> {
+            request.validate()?;
+            let mut transaction = self.pool.begin().await?;
+            reserve_turn_writer(&mut transaction, request.turn_id.as_str()).await?;
+            verify_turn_lease_in_transaction(
+                &mut transaction,
+                &lease,
+                request.failed_at_ms,
+            )
+            .await?;
+            let row = sqlx::query(&format!(
+                "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
+            ))
+            .bind(request.turn_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read turn before failure transition")?;
+            let turn = row
+                .map(turn_from_row)
+                .transpose()?
+                .with_context(|| format!("turn '{}' does not exist", request.turn_id))?;
+    
+            if turn.status == TurnStatus::Failed
+                && turn.failure_code.as_ref() == Some(&request.failure_code)
+                && turn.updated_at_ms == request.failed_at_ms
+            {
+                transaction.commit().await?;
+                return Ok(turn);
+            }
+            if turn.status != TurnStatus::Pending {
+                bail!("turn '{}' is not pending", request.turn_id);
+            }
+            if request.failed_at_ms < turn.created_at_ms {
+                bail!("failed_at_ms must not precede turn creation");
+            }
+    
+            let session_update = sqlx::query(
+                r#"
+                UPDATE sessions
+                SET updated_at_ms = CASE
+                        WHEN updated_at_ms < ?1 THEN ?1
+                        ELSE updated_at_ms
+                    END,
+                    version = version + 1
+                WHERE id = ?2 AND status = 'active' AND version < ?3
+                "#,
+            )
+            .bind(request.failed_at_ms)
+            .bind(turn.session_id.as_str())
+            .bind(MAX_SQLITE_INTEGER)
+            .execute(&mut *transaction)
+            .await
+            .context("failed to reserve session for turn failure")?;
+            if session_update.rows_affected() == 0 {
+                bail!(
+                    "session '{}' is not writable for turn failure",
+                    turn.session_id
+                );
+            }
+    
+            let update = sqlx::query(
+                r#"
+                UPDATE conversation_turns
+                SET status = 'failed',
+                    failure_code = ?1,
+                    updated_at_ms = ?2,
+                    version = version + 1
+                WHERE turn_id = ?3 AND status = 'pending' AND version < ?4
+                "#,
+            )
+            .bind(request.failure_code.as_str())
+            .bind(request.failed_at_ms)
+            .bind(turn.id.as_str())
+            .bind(MAX_SQLITE_INTEGER)
+            .execute(&mut *transaction)
+            .await
+            .context("failed to mark conversation turn failed")?;
+            if update.rows_affected() != 1 {
+                bail!("turn '{}' could not transition to failed", turn.id);
+            }
+    
+            let row = sqlx::query(&format!(
+                "SELECT {TURN_COLUMNS} FROM conversation_turns WHERE turn_id = ?1"
+            ))
+            .bind(turn.id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+            let failed = turn_from_row(row)?;
+            transaction
+                .commit()
+                .await
+                .context("failed to commit failed conversation turn")?;
+            Ok(failed)
+        }
 }
 
-fn sqlite_integer(value: u64, field: &str) -> Result<i64> {
-    i64::try_from(value).with_context(|| format!("{field} exceeds SQLite's integer range"))
-}
-
-fn tool_error_code_to_db(code: ToolErrorCode) -> &'static str {
-    match code {
-        ToolErrorCode::ToolNotFound => "tool_not_found",
-        ToolErrorCode::InvalidInvocation => "invalid_invocation",
-        ToolErrorCode::PolicyDenied => "policy_denied",
-        ToolErrorCode::ApprovalRequired => "approval_required",
-        ToolErrorCode::PolicyUnavailable => "policy_unavailable",
-        ToolErrorCode::AuditUnavailable => "audit_unavailable",
-        ToolErrorCode::DeadlineExceeded => "deadline_exceeded",
-        ToolErrorCode::ConcurrencyUnavailable => "concurrency_unavailable",
-        ToolErrorCode::ExecutionFailed => "execution_failed",
-        ToolErrorCode::OutputTooLarge => "output_too_large",
-        ToolErrorCode::ApprovalExpired => "approval_expired",
-        ToolErrorCode::ApprovalRejected => "approval_rejected",
-        ToolErrorCode::ApprovalMismatch => "approval_mismatch",
-        ToolErrorCode::ApprovalAlreadyConsumed => "approval_already_consumed",
-        ToolErrorCode::ApprovalUnavailable => "approval_unavailable",
-    }
-}
-
-fn tool_error_code_from_db(value: &str) -> Result<ToolErrorCode> {
-    match value {
-        "tool_not_found" => Ok(ToolErrorCode::ToolNotFound),
-        "invalid_invocation" => Ok(ToolErrorCode::InvalidInvocation),
-        "policy_denied" => Ok(ToolErrorCode::PolicyDenied),
-        "approval_required" => Ok(ToolErrorCode::ApprovalRequired),
-        "policy_unavailable" => Ok(ToolErrorCode::PolicyUnavailable),
-        "audit_unavailable" => Ok(ToolErrorCode::AuditUnavailable),
-        "deadline_exceeded" => Ok(ToolErrorCode::DeadlineExceeded),
-        "concurrency_unavailable" => Ok(ToolErrorCode::ConcurrencyUnavailable),
-        "execution_failed" => Ok(ToolErrorCode::ExecutionFailed),
-        "output_too_large" => Ok(ToolErrorCode::OutputTooLarge),
-        "approval_expired" => Ok(ToolErrorCode::ApprovalExpired),
-        "approval_rejected" => Ok(ToolErrorCode::ApprovalRejected),
-        "approval_mismatch" => Ok(ToolErrorCode::ApprovalMismatch),
-        "approval_already_consumed" => Ok(ToolErrorCode::ApprovalAlreadyConsumed),
-        "approval_unavailable" => Ok(ToolErrorCode::ApprovalUnavailable),
-        other => bail!("SQLite returned unknown tool execution failure code '{other}'"),
-    }
-}
-
-fn tool_ledger_status_to_db(status: ToolExecutionLedgerStatus) -> &'static str {
-    match status {
-        ToolExecutionLedgerStatus::Started => "started",
-        ToolExecutionLedgerStatus::Completed => "completed",
-        ToolExecutionLedgerStatus::Failed => "failed",
-        ToolExecutionLedgerStatus::Denied => "denied",
-        ToolExecutionLedgerStatus::Unknown => "unknown",
-        ToolExecutionLedgerStatus::ReconciledCompleted => "reconciled_completed",
-        ToolExecutionLedgerStatus::ReconciledFailed => "reconciled_failed",
-        ToolExecutionLedgerStatus::ReconciledNotExecuted => "reconciled_not_executed",
-    }
-}
-
-fn tool_ledger_status_from_db(value: &str) -> Result<ToolExecutionLedgerStatus> {
-    match value {
-        "started" => Ok(ToolExecutionLedgerStatus::Started),
-        "completed" => Ok(ToolExecutionLedgerStatus::Completed),
-        "failed" => Ok(ToolExecutionLedgerStatus::Failed),
-        "denied" => Ok(ToolExecutionLedgerStatus::Denied),
-        "unknown" => Ok(ToolExecutionLedgerStatus::Unknown),
-        "reconciled_completed" => Ok(ToolExecutionLedgerStatus::ReconciledCompleted),
-        "reconciled_failed" => Ok(ToolExecutionLedgerStatus::ReconciledFailed),
-        "reconciled_not_executed" => Ok(ToolExecutionLedgerStatus::ReconciledNotExecuted),
-        other => bail!("SQLite returned unknown tool execution ledger status '{other}'"),
-    }
-}
-
-fn tool_resolution_to_db(resolution: ToolExecutionResolution) -> &'static str {
-    match resolution {
-        ToolExecutionResolution::ConfirmedCompleted => "confirmed_completed",
-        ToolExecutionResolution::ConfirmedFailed => "confirmed_failed",
-        ToolExecutionResolution::ConfirmedNotExecuted => "confirmed_not_executed",
-    }
-}
-
-fn tool_resolution_from_db(value: &str) -> Result<ToolExecutionResolution> {
-    match value {
-        "confirmed_completed" => Ok(ToolExecutionResolution::ConfirmedCompleted),
-        "confirmed_failed" => Ok(ToolExecutionResolution::ConfirmedFailed),
-        "confirmed_not_executed" => Ok(ToolExecutionResolution::ConfirmedNotExecuted),
-        other => bail!("SQLite returned unknown tool execution resolution '{other}'"),
-    }
-}
-
-fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecutionLedgerRecord> {
-    let record = ToolExecutionLedgerRecord {
-        call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
-        tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
-        agent_id: row.try_get("agent_id")?,
-        session_id: row
-            .try_get::<Option<String>, _>("session_id")?
-            .map(SessionId::new)
-            .transpose()?,
-        status: tool_ledger_status_from_db(&row.try_get::<String, _>("status")?)?,
-        first_seen_at_ms: u64::try_from(row.try_get::<i64, _>("first_seen_at_ms")?)
-            .context("SQLite tool ledger first_seen_at_ms is negative")?,
-        updated_at_ms: u64::try_from(row.try_get::<i64, _>("updated_at_ms")?)
-            .context("SQLite tool ledger updated_at_ms is negative")?,
-        duration_ms: row
-            .try_get::<Option<i64>, _>("duration_ms")?
-            .map(|value| u64::try_from(value).context("SQLite tool ledger duration_ms is negative"))
-            .transpose()?,
-        failure_code: row
-            .try_get::<Option<String>, _>("failure_code")?
-            .map(|value| tool_error_code_from_db(&value))
-            .transpose()?,
-        execution_started: row.try_get::<i64, _>("execution_started")? == 1,
-        resolution: row
-            .try_get::<Option<String>, _>("resolution")?
-            .map(|value| tool_resolution_from_db(&value))
-            .transpose()?,
-    };
-    record.validate()?;
-    Ok(record)
-}
-
-fn finish_reason_to_db(reason: astra_core::FinishReason) -> &'static str {
-    match reason {
-        astra_core::FinishReason::Stop => "stop",
-        astra_core::FinishReason::Length => "length",
-        astra_core::FinishReason::ContentFilter => "content_filter",
-        astra_core::FinishReason::Other => "other",
-    }
-}
-
-fn finish_reason_from_db(reason: &str) -> Result<astra_core::FinishReason> {
-    match reason {
-        "stop" => Ok(astra_core::FinishReason::Stop),
-        "length" => Ok(astra_core::FinishReason::Length),
-        "content_filter" => Ok(astra_core::FinishReason::ContentFilter),
-        "other" => Ok(astra_core::FinishReason::Other),
-        other => bail!("SQLite returned unknown tool checkpoint finish reason '{other}'"),
-    }
-}
-
-fn tool_batch_checkpoint_from_row(row: SqliteRow) -> Result<ToolBatchCheckpoint> {
-    let checkpoint = ToolBatchCheckpoint {
-        turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
-        agent_id: row.try_get("agent_id")?,
-        session_id: row
-            .try_get::<Option<String>, _>("session_id")?
-            .map(SessionId::new)
-            .transpose()?,
-        round_index: u32::try_from(row.try_get::<i64, _>("round_index")?)
-            .context("SQLite tool checkpoint round index is invalid")?,
-        assistant_content: row.try_get("assistant_content")?,
-        finish_reason: finish_reason_from_db(&row.try_get::<String, _>("finish_reason")?)?,
-        usage: row
-            .try_get::<Option<String>, _>("usage_json")?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()
-            .context("SQLite tool checkpoint usage JSON is invalid")?,
-        calls: serde_json::from_str::<Vec<ToolCheckpointCall>>(
-            &row.try_get::<String, _>("calls_json")?,
-        )
-        .context("SQLite tool checkpoint calls JSON is invalid")?,
-        created_at_ms: u64::try_from(row.try_get::<i64, _>("created_at_ms")?)
-            .context("SQLite tool checkpoint timestamp is negative")?,
-    };
-    checkpoint.validate()?;
-    Ok(checkpoint)
-}
-
-fn tool_result_checkpoint_from_row(row: SqliteRow) -> Result<ToolResultCheckpoint> {
-    Ok(ToolResultCheckpoint {
-        turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
-        round_index: u32::try_from(row.try_get::<i64, _>("round_index")?)
-            .context("SQLite tool result round index is invalid")?,
-        ordinal: u32::try_from(row.try_get::<i64, _>("ordinal")?)
-            .context("SQLite tool result ordinal is invalid")?,
-        execution_call_id: ToolCallId::new(row.try_get::<String, _>("execution_call_id")?)?,
-        result: astra_core::ModelToolResult {
-            tool_call_id: row.try_get("tool_call_id")?,
-            name: row.try_get("tool_name")?,
-            content: row.try_get("result_content")?,
-        },
-        checkpointed_at_ms: u64::try_from(row.try_get::<i64, _>("checkpointed_at_ms")?)
-            .context("SQLite tool result checkpoint timestamp is negative")?,
-    })
-}
-
-const TOOL_EXECUTION_LEDGER_COLUMNS: &str = "
-    call_id, tool_id, agent_id, session_id, status, first_seen_at_ms, updated_at_ms,
-    duration_ms, failure_code, execution_started, resolution
-";
-
-
-#[async_trait::async_trait]
 impl ToolAuditSink for SqliteSessionStore {
     async fn lookup_execution(
         &self,
