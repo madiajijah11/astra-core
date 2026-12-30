@@ -19,9 +19,7 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-use crate::{
-    AgentId, FinishReason, ModelToolCall, ModelToolResult, SessionId, TokenUsage, TurnId,
-};
+use crate::{AgentId, FinishReason, ModelToolCall, ModelToolResult, SessionId, TokenUsage, TurnId};
 
 const MAX_TOOL_IDENTIFIER_BYTES: usize = 128;
 const MAX_TOOL_TIMEOUT_MS: u64 = 300_000;
@@ -559,7 +557,8 @@ impl ToolBatchCheckpoint {
         if let Some(session_id) = &self.session_id {
             SessionId::new(session_id.as_str())?;
         }
-        if self.round_index == 0 || self.calls.is_empty()
+        if self.round_index == 0
+            || self.calls.is_empty()
             || self.calls.len() > MAX_CHECKPOINT_CALLS_PER_BATCH
         {
             bail!("tool checkpoint batch round or call count is invalid");
@@ -643,7 +642,9 @@ impl ToolBatchCheckpointState {
         let mut call_ids = BTreeSet::new();
         for result in &self.results {
             result.validate_against(&self.batch)?;
-            if !ordinals.insert(result.ordinal) || !call_ids.insert(result.execution_call_id.clone()) {
+            if !ordinals.insert(result.ordinal)
+                || !call_ids.insert(result.execution_call_id.clone())
+            {
                 bail!("tool checkpoint batch contains duplicate results");
             }
         }
@@ -1269,7 +1270,11 @@ impl ToolAuditSink for InMemoryToolAuditSink {
     ) -> Result<Vec<ToolBatchCheckpointState>> {
         let state = self.state.lock().await;
         let mut batches = Vec::new();
-        for batch in state.batches.values().filter(|batch| batch.turn_id == turn_id) {
+        for batch in state
+            .batches
+            .values()
+            .filter(|batch| batch.turn_id == turn_id)
+        {
             let results = state
                 .results
                 .values()
@@ -1303,9 +1308,13 @@ impl ToolAuditSink for InMemoryToolAuditSink {
             .context("tool result checkpoint batch does not exist")?;
         checkpoint.validate_against(batch)?;
         if event.call_id != checkpoint.execution_call_id
-            || event.tool_id != batch.calls.iter()
-                .find(|call| call.ordinal == checkpoint.ordinal)
-                .context("tool checkpoint ordinal is missing")?.tool_id
+            || event.tool_id
+                != batch
+                    .calls
+                    .iter()
+                    .find(|call| call.ordinal == checkpoint.ordinal)
+                    .context("tool checkpoint ordinal is missing")?
+                    .tool_id
         {
             bail!("completed audit event does not match the result checkpoint");
         }
@@ -1326,7 +1335,9 @@ impl ToolAuditSink for InMemoryToolAuditSink {
             }
             bail!("tool result checkpoint already exists with different content");
         }
-        state.results.insert(checkpoint.execution_call_id.clone(), checkpoint);
+        state
+            .results
+            .insert(checkpoint.execution_call_id.clone(), checkpoint);
         state.events.push(event);
         Ok(())
     }
@@ -1946,7 +1957,8 @@ impl ToolEngine {
     ) -> std::result::Result<(), ToolExecutionError> {
         match tokio::time::timeout(
             AUDIT_WRITE_TIMEOUT,
-            self.audit.record_completed_with_checkpoint(event, checkpoint),
+            self.audit
+                .record_completed_with_checkpoint(event, checkpoint),
         )
         .await
         {

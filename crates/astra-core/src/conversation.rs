@@ -435,11 +435,9 @@ impl ConversationService {
                     } else {
                         "stream_execution_failed"
                     };
-                    self.fail_pending_turn(&turn, failure_code)
-                        .await
-                        .context(
-                            "tool stream startup failed and its turn could not be marked failed",
-                        )?;
+                    self.fail_pending_turn(&turn, failure_code).await.context(
+                        "tool stream startup failed and its turn could not be marked failed",
+                    )?;
                     return Err(error).context("conversation tool stream startup failed");
                 }
             };

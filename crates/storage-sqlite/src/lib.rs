@@ -12,10 +12,9 @@ use astra_core::{
     ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
     ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
     ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
-    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
-    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
-    ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
-    MAX_PAGE_SIZE,
+    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
+    ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -1810,7 +1809,10 @@ impl SqliteSessionStore {
         .bind(&checkpoint.result.tool_call_id)
         .bind(&checkpoint.result.name)
         .bind(&checkpoint.result.content)
-        .bind(sqlite_integer(checkpoint.checkpointed_at_ms, "tool checkpoint timestamp")?)
+        .bind(sqlite_integer(
+            checkpoint.checkpointed_at_ms,
+            "tool checkpoint timestamp",
+        )?)
         .execute(&mut **transaction)
         .await
         .context("failed to insert durable tool result checkpoint")?;
@@ -1966,7 +1968,10 @@ impl ToolAuditSink for SqliteSessionStore {
         .bind(finish_reason_to_db(batch.finish_reason))
         .bind(usage_json)
         .bind(calls_json)
-        .bind(sqlite_integer(batch.created_at_ms, "tool batch checkpoint timestamp")?)
+        .bind(sqlite_integer(
+            batch.created_at_ms,
+            "tool batch checkpoint timestamp",
+        )?)
         .execute(&mut *transaction)
         .await
         .context("failed to save durable tool batch checkpoint")?;
@@ -2010,7 +2015,9 @@ impl ToolAuditSink for SqliteSessionStore {
         }
         let updated_at_ms = sqlite_integer(event.occurred_at_ms, "tool event timestamp")?;
         let duration_ms = sqlite_integer(
-            event.duration_ms.context("Completed event is missing duration")?,
+            event
+                .duration_ms
+                .context("Completed event is missing duration")?,
             "tool execution duration",
         )?;
         let mut transaction = self.pool.begin().await?;
@@ -2697,7 +2704,7 @@ impl ToolApprovalStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{ModelToolCall, ModelToolResult, FinishReason, TokenUsage, MAX_PAGE_SIZE};
+    use astra_core::{FinishReason, ModelToolCall, ModelToolResult, TokenUsage, MAX_PAGE_SIZE};
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -3863,7 +3870,10 @@ mod tests {
         let path = directory.path().join("tool-result-checkpoint.sqlite");
         let options = SqliteStoreOptions::new(&path);
         let store = SqliteSessionStore::open(options.clone()).await.unwrap();
-        store.create_session(new_session("session-1")).await.unwrap();
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
         store
             .begin_turn(begin_turn_request(
                 "turn-checkpoint",

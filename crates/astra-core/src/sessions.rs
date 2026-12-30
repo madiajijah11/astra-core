@@ -2247,8 +2247,7 @@ mod tests {
             .create_session(new_session("session-1"))
             .await
             .unwrap();
-        let (service, provider, calls) =
-            conversation_tool_stream_service(Arc::clone(&store)).await;
+        let (service, provider, calls) = conversation_tool_stream_service(Arc::clone(&store)).await;
         let request = conversation_request(
             "turn-stream-tool-checkpoint",
             "user-stream-tool-checkpoint",
@@ -2291,7 +2290,10 @@ mod tests {
 
         let response = terminal.expect("resumed conversation should complete");
         assert_eq!(response.turn.status, TurnStatus::Completed);
-        assert_eq!(response.execution.output, "Astra found the requested record.");
+        assert_eq!(
+            response.execution.output,
+            "Astra found the requested record."
+        );
         assert_eq!(calls.lock().await.len(), 1);
         assert_eq!(provider.requests.lock().await.len(), 2);
 

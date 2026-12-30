@@ -8,8 +8,8 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, FinishReason, ModelMessage,
     ModelStreamEvent, ModelToolCall, ModelToolCallDelta, ModelToolDefinition, ModelToolExchange,
-    ModelToolResult, SessionId, TokenUsage, ToolBatchCheckpoint, ToolCheckpointCall,
-    ToolCallId, ToolEngine, ToolErrorCode, ToolExecutionCheckpointContext, ToolExecutionContext,
+    ModelToolResult, SessionId, TokenUsage, ToolBatchCheckpoint, ToolCallId, ToolCheckpointCall,
+    ToolEngine, ToolErrorCode, ToolExecutionCheckpointContext, ToolExecutionContext,
     ToolExecutionLedgerStatus, ToolExecutionRequest, ToolId, TurnId,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -342,7 +342,9 @@ impl AgentToolUseService {
                     .tools
                     .lookup_execution(call.execution_call_id.clone())
                     .await
-                    .context("tool_recovery_required: failed to inspect checkpointed execution ledger")?;
+                    .context(
+                        "tool_recovery_required: failed to inspect checkpointed execution ledger",
+                    )?;
                 if state.result_for(call.ordinal).is_some() {
                     let Some(record) = ledger else {
                         bail!("tool_recovery_required: result checkpoint has no execution ledger record");
@@ -376,7 +378,9 @@ impl AgentToolUseService {
                 .context("tool_recovery_required: failed to inspect execution ledger")?
                 .is_some()
             {
-                bail!("tool_recovery_required: an execution record exists without a batch checkpoint");
+                bail!(
+                    "tool_recovery_required: an execution record exists without a batch checkpoint"
+                );
             }
         }
 
@@ -786,7 +790,6 @@ impl AgentToolUseService {
         };
         Ok(Box::pin(stream))
     }
-
 
     async fn run_inner(
         &self,
@@ -1423,10 +1426,7 @@ mod tests {
         assert_eq!(calls.lock().await.len(), 2);
         assert_eq!(
             calls.lock().await.as_slice(),
-            &[
-                json!({"query": "Astra"}),
-                json!({"query": "Rust"})
-            ]
+            &[json!({"query": "Astra"}), json!({"query": "Rust"})]
         );
 
         let requests = provider.requests.lock().await;
@@ -1512,7 +1512,10 @@ mod tests {
         }
 
         let response = final_response.expect("resumed model step should complete");
-        assert_eq!(response.execution.output, "Resumed from the result checkpoint.");
+        assert_eq!(
+            response.execution.output,
+            "Resumed from the result checkpoint."
+        );
         assert_eq!(response.tool_calls_requested, 1);
         assert_eq!(response.tool_calls_executed, 1);
         assert_eq!(calls.lock().await.len(), 1);
