@@ -1564,8 +1564,6 @@ fn tool_execution_ledger_record_from_row(row: SqliteRow) -> Result<ToolExecution
     let record = ToolExecutionLedgerRecord {
         call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
         tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
-        tool_name: row.try_get("tool_name")?,
-        summary: row.try_get("summary")?,
         agent_id: row.try_get("agent_id")?,
         session_id: row
             .try_get::<Option<String>, _>("session_id")?
@@ -1917,6 +1915,8 @@ fn tool_approval_record_from_row(row: SqliteRow) -> Result<ToolApprovalRecord> {
         id: ToolApprovalId::new(row.try_get::<String, _>("approval_id")?)?,
         call_id: ToolCallId::new(row.try_get::<String, _>("call_id")?)?,
         tool_id: ToolId::new(row.try_get::<String, _>("tool_id")?)?,
+        tool_name: row.try_get("tool_name")?,
+        summary: row.try_get("summary")?,
         agent_id: row.try_get("agent_id")?,
         session_id: row
             .try_get::<Option<String>, _>("session_id")?
