@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use astra_core::{
+    cosine_similarity, memory_content_sha256, memory_query_terms, memory_relevance_score,
     sort_memory_search_results, sort_memory_vector_search_results, ApproveMemoryReviewRequest,
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
