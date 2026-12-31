@@ -10681,13 +10681,9 @@ mod tests {
         .unwrap();
         assert_eq!(original.lease.expires_at_ms, 11_000);
 
-        let renewed = MemoryMaintenanceStore::renew_lease(
-            &store,
-            original.lease.clone(),
-            5_000,
-        )
-        .await
-        .unwrap();
+        let renewed = MemoryMaintenanceStore::renew_lease(&store, original.lease.clone(), 5_000)
+            .await
+            .unwrap();
         assert_eq!(renewed.fencing_token, original.lease.fencing_token);
         assert_eq!(renewed.owner_id, original.lease.owner_id);
         assert_eq!(renewed.expires_at_ms, 15_000);
