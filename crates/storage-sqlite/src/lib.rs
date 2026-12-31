@@ -14,16 +14,15 @@ use astra_core::{
     MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemorySearchQuery,
     MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession,
     MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
-    MessageListQuery, NewConversationMessage, NewMemory, NewSession, PendingTurnQuery, Session,
-    SessionId, SessionListQuery, SessionStatus, SessionStore, SupersedeMemoryRequest,
-    NewMemoryRelation, ToolApprovalDecision,
-    ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
-    ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
-    ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
-    ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
-    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, ToolResultCheckpoint,
-    TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS,
-    MAX_PAGE_SIZE,
+    MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
+    PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
+    SupersedeMemoryRequest, ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId,
+    ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError,
+    ToolApprovalStoreErrorCode, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink,
+    ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
+    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
+    ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
+    UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -4380,10 +4379,7 @@ impl MemoryStore for SqliteSessionStore {
 
 #[async_trait::async_trait]
 impl MemoryRelationStore for SqliteSessionStore {
-    async fn create_memory_relation(
-        &self,
-        input: NewMemoryRelation,
-    ) -> Result<MemoryRelation> {
+    async fn create_memory_relation(&self, input: NewMemoryRelation) -> Result<MemoryRelation> {
         let input = input.normalized()?;
         if input.kind == MemoryRelationKind::Supersedes {
             bail!("use supersede_memory for atomic supersession");
@@ -4391,8 +4387,7 @@ impl MemoryRelationStore for SqliteSessionStore {
         let mut transaction = self.pool.begin().await?;
         reserve_memory_relation_writer(&mut transaction, &input.source_id, &input.target_id)
             .await?;
-        validate_relation_endpoints(&mut transaction, &input.source_id, &input.target_id)
-            .await?;
+        validate_relation_endpoints(&mut transaction, &input.source_id, &input.target_id).await?;
 
         let relation = MemoryRelation {
             id: input.id,
@@ -4442,17 +4437,13 @@ impl MemoryRelationStore for SqliteSessionStore {
         Ok(relation)
     }
 
-    async fn list_memory_relations(
-        &self,
-        memory_id: MemoryId,
-    ) -> Result<Vec<MemoryRelation>> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)",
-        )
-        .bind(memory_id.as_str())
-        .fetch_one(&self.pool)
-        .await
-        .context("failed to check memory before listing relationships")?;
+    async fn list_memory_relations(&self, memory_id: MemoryId) -> Result<Vec<MemoryRelation>> {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)")
+                .bind(memory_id.as_str())
+                .fetch_one(&self.pool)
+                .await
+                .context("failed to check memory before listing relationships")?;
         if !exists {
             bail!("memory '{}' does not exist", memory_id);
         }
@@ -4513,7 +4504,9 @@ impl MemoryRelationStore for SqliteSessionStore {
             .fetch_optional(&mut *transaction)
             .await
             .context("failed to read archived memory for supersession retry")?
-            .with_context(|| format!("superseded memory '{}' no longer exists", request.target_id))?;
+            .with_context(|| {
+                format!("superseded memory '{}' no longer exists", request.target_id)
+            })?;
             let tags = memory_tags_for_id_tx(&mut transaction, request.target_id.as_str()).await?;
             let archived_memory = memory_from_row(row, tags)?;
             if archived_memory.status != MemoryStatus::Archived {
@@ -4526,16 +4519,14 @@ impl MemoryRelationStore for SqliteSessionStore {
             });
         }
 
-        validate_relation_endpoints(&mut transaction, &request.source_id, &request.target_id)
-            .await?;
+        validate_relation_endpoints(&mut transaction, &request.source_id, &request.target_id).await?;
 
-        let target_row = sqlx::query(
-            "SELECT version, updated_at_ms FROM memories WHERE memory_id = ?1",
-        )
-        .bind(request.target_id.as_str())
-        .fetch_one(&mut *transaction)
-        .await
-        .context("failed to load supersession target state")?;
+        let target_row =
+            sqlx::query("SELECT version, updated_at_ms FROM memories WHERE memory_id = ?1")
+                .bind(request.target_id.as_str())
+                .fetch_one(&mut *transaction)
+                .await
+                .context("failed to load supersession target state")?;
         let target_version: i64 = target_row.try_get("version")?;
         let target_updated_at_ms: i64 = target_row.try_get("updated_at_ms")?;
         if target_version != expected_version {
@@ -5259,37 +5250,33 @@ mod tests {
         assert_eq!(listed_from_source, vec![created.clone()]);
         assert_eq!(listed_from_target, vec![created]);
 
-        assert!(
-            MemoryRelationStore::create_memory_relation(
-                &store,
-                memory_relation(
-                    "cross-namespace",
-                    "relation-a",
-                    "relation-agent",
-                    MemoryRelationKind::DerivedFrom,
-                    1_600,
-                ),
-            )
-            .await
-            .is_err()
-        );
+        assert!(MemoryRelationStore::create_memory_relation(
+            &store,
+            memory_relation(
+                "cross-namespace",
+                "relation-a",
+                "relation-agent",
+                MemoryRelationKind::DerivedFrom,
+                1_600,
+            ),
+        )
+        .await
+        .is_err());
 
         // Reverse symmetric duplicate is canonicalized to the existing tuple
         // and rejected by the database unique constraint.
-        assert!(
-            MemoryRelationStore::create_memory_relation(
-                &store,
-                memory_relation(
-                    "relation-reverse",
-                    "relation-b",
-                    "relation-a",
-                    MemoryRelationKind::RelatedTo,
-                    1_700,
-                ),
-            )
-            .await
-            .is_err()
-        );
+        assert!(MemoryRelationStore::create_memory_relation(
+            &store,
+            memory_relation(
+                "relation-reverse",
+                "relation-b",
+                "relation-a",
+                MemoryRelationKind::RelatedTo,
+                1_700,
+            ),
+        )
+        .await
+        .is_err());
         store.close().await;
     }
 
@@ -5333,13 +5320,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retry, first);
-        let saved_target = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("memory-old").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let saved_target = MemoryStore::get_memory(&store, MemoryId::new("memory-old").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(saved_target.status, MemoryStatus::Archived);
         assert_eq!(saved_target.version, 2);
         let source_relations = MemoryRelationStore::list_memory_relations(
@@ -5387,19 +5371,16 @@ mod tests {
         .await;
         assert!(attempt.is_err());
 
-        let target =
-            MemoryStore::get_memory(&store, MemoryId::new("old").unwrap())
-                .await
-                .unwrap()
-                .unwrap();
+        let target = MemoryStore::get_memory(&store, MemoryId::new("old").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(target.status, MemoryStatus::Active);
         assert_eq!(target.version, 1);
-        let relations = MemoryRelationStore::list_memory_relations(
-            &store,
-            MemoryId::new("old").unwrap(),
-        )
-        .await
-        .unwrap();
+        let relations =
+            MemoryRelationStore::list_memory_relations(&store, MemoryId::new("old").unwrap())
+                .await
+                .unwrap();
         assert!(relations.is_empty());
         store.close().await;
     }
@@ -5977,13 +5958,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(migrated_version, 9);
-        let memory = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("preserved-memory").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let memory = MemoryStore::get_memory(&store, MemoryId::new("preserved-memory").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(memory.tags, vec!["migration"]);
         let saved_vector = MemoryVectorStore::get_memory_embedding(
             &store,

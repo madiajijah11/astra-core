@@ -78,6 +78,6 @@ pub use retrieval::{
 };
 
 pub use memory_relations::{
-    MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemorySupersession, NewMemoryRelation, SupersedeMemoryRequest,
+    MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemorySupersession,
+    NewMemoryRelation, SupersedeMemoryRequest,
 };

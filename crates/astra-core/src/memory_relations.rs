@@ -165,23 +165,15 @@ pub struct MemorySupersession {
 /// Storage contract for explicit memory relationships.
 #[async_trait]
 pub trait MemoryRelationStore: Send + Sync {
-    async fn create_memory_relation(
-        &self,
-        relation: NewMemoryRelation,
-    ) -> Result<MemoryRelation>;
+    async fn create_memory_relation(&self, relation: NewMemoryRelation) -> Result<MemoryRelation>;
 
     /// Return both inbound and outbound relationships in deterministic order.
-    async fn list_memory_relations(
-        &self,
-        memory_id: MemoryId,
-    ) -> Result<Vec<MemoryRelation>>;
+    async fn list_memory_relations(&self, memory_id: MemoryId) -> Result<Vec<MemoryRelation>>;
 
     /// Atomically create Supersedes and archive the target using its expected
     /// version. An exact retry with the same relation ID is idempotent.
-    async fn supersede_memory(
-        &self,
-        request: SupersedeMemoryRequest,
-    ) -> Result<MemorySupersession>;
+    async fn supersede_memory(&self, request: SupersedeMemoryRequest)
+        -> Result<MemorySupersession>;
 }
 
 fn validate_memory_id(id: &MemoryId) -> Result<()> {
