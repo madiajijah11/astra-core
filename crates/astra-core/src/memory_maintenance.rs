@@ -300,6 +300,66 @@ impl MemoryMaintenanceScheduler {
         }
     }
 
+    /// Poll one schedule until the runtime requests shutdown. A long-running
+    /// tick is cancellable; durable per-record checkpoints allow safe resumption.
+    pub async fn run_until_shutdown(
+        &self,
+        schedule_id: MemoryMaintenanceScheduleId,
+        owner_id: String,
+        poll_interval: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> Result<()> {
+        if poll_interval.is_zero() {
+            bail!("memory maintenance poll interval must be greater than zero");
+        }
+        let mut ticker = tokio::time::interval(poll_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow_and_update() {
+                        info!(schedule_id = schedule_id.as_str(), "memory maintenance received shutdown");
+                        return Ok(());
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *shutdown.borrow() {
+                        return Ok(());
+                    }
+                    let now_ms = self.clock.now_ms()?;
+                    let tick = self.tick(schedule_id.clone(), owner_id.clone(), now_ms);
+                    tokio::select! {
+                        biased;
+                        changed = shutdown.changed() => {
+                            if changed.is_err() || *shutdown.borrow_and_update() {
+                                info!(schedule_id = schedule_id.as_str(), "memory maintenance tick cancelled for shutdown");
+                                return Ok(());
+                            }
+                        }
+                        result = tick => {
+                            match result {
+                                Ok(Some(report)) => info!(
+                                    schedule_id = report.schedule_id.as_str(),
+                                    run_id = %report.run_id,
+                                    processed = report.processed_count,
+                                    proposals = report.proposals_persisted,
+                                    "memory maintenance run completed"
+                                ),
+                                Ok(None) => {}
+                                Err(error) => warn!(
+                                    schedule_id = schedule_id.as_str(),
+                                    error = ?error,
+                                    "memory maintenance tick failed; durable retry will be used"
+                                ),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Claim and execute one due run. Expired leases are reclaimed with a new
     /// fencing token; scan progress and already-submitted proposals are reused.
     pub async fn tick(
