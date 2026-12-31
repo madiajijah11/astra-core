@@ -119,9 +119,9 @@ pub use memory_interop::{
     MemoryExportRequest, MemoryExportScope, MemoryImportItemStatus, MemoryImportPlan,
     MemoryImportPlanItem, MemoryImportPlanRelation, MemoryImportReport, MemoryImportTarget,
     MemoryInterchangeBundle, MemoryInterchangeRecord, MemoryInterchangeRelation,
-    MemoryInteroperabilityEngine, ObsidianMemoryNote, MEMORY_INTERCHANGE_FORMAT_VERSION,
-    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
-    MAX_MEMORY_INTERCHANGE_RELATIONS,
+    MemoryInteroperabilityEngine, ObsidianMemoryNote, MAX_MEMORY_INTERCHANGE_BYTES,
+    MAX_MEMORY_INTERCHANGE_RECORDS, MAX_MEMORY_INTERCHANGE_RELATIONS,
+    MEMORY_INTERCHANGE_FORMAT_VERSION,
 };
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,
