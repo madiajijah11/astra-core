@@ -346,10 +346,7 @@ impl MemoryReviewEngine {
             .context("failed to retrieve memory review candidate")
     }
 
-    pub async fn list(
-        &self,
-        query: MemoryReviewListQuery,
-    ) -> Result<Vec<MemoryReviewCandidate>> {
+    pub async fn list(&self, query: MemoryReviewListQuery) -> Result<Vec<MemoryReviewCandidate>> {
         query.validate()?;
         let candidates = self
             .store
@@ -376,10 +373,7 @@ impl MemoryReviewEngine {
         Ok(decision)
     }
 
-    pub async fn reject(
-        &self,
-        request: RejectMemoryReviewRequest,
-    ) -> Result<MemoryReviewDecision> {
+    pub async fn reject(&self, request: RejectMemoryReviewRequest) -> Result<MemoryReviewDecision> {
         request.validate()?;
         let decision = self
             .store
