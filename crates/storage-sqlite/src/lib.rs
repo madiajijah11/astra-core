@@ -5432,7 +5432,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         if status != "running"
             || fencing_token != i64::try_from(lease.fencing_token)?
             || owner.as_deref() != Some(lease.owner_id.as_str())
-            || current_expiry.is_none_or(|expires_at_ms| expires_at_ms <= now_ms)
+            || match current_expiry {
+                Some(expires_at_ms) => expires_at_ms <= now_ms,
+                None => true,
+            }
         {
             bail!("memory maintenance worker lost its lease before renewal");
         }
@@ -10656,6 +10659,47 @@ mod tests {
             .await
             .unwrap();
         reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_lease_renewal_extends_expiry_without_changing_fence() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let schedule = memory_maintenance_schedule("renewable-maintenance", 1_000, 3);
+        MemoryMaintenanceStore::create_schedule(&store, schedule.clone())
+            .await
+            .unwrap();
+
+        let original = MemoryMaintenanceStore::claim_due_run(
+            &store,
+            schedule.id.clone(),
+            "worker-renew".into(),
+            1_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(original.lease.expires_at_ms, 11_000);
+
+        let renewed = MemoryMaintenanceStore::renew_lease(
+            &store,
+            original.lease.clone(),
+            5_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(renewed.fencing_token, original.lease.fencing_token);
+        assert_eq!(renewed.owner_id, original.lease.owner_id);
+        assert_eq!(renewed.expires_at_ms, 15_000);
+        assert!(!original.lease.is_active_at(12_000));
+        assert!(renewed.is_active_at(12_000));
+
+        assert!(
+            MemoryMaintenanceStore::renew_lease(&store, renewed.clone(), 15_000)
+                .await
+                .is_err()
+        );
+        store.close().await;
     }
 
     #[tokio::test]
