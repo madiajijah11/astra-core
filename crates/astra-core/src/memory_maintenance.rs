@@ -454,11 +454,11 @@ fn validate_scan_page(
         if memory.status != crate::MemoryStatus::Active
             || memory
                 .expires_at_ms
-                .map_or(false, |expires| expires <= as_of_ms)
+                .is_some_and(|expires| expires <= as_of_ms)
         {
             bail!("memory scan returned an inactive or expired record");
         }
-        if previous.map_or(false, |id| &memory.id <= id) {
+        if previous.is_some_and(|id| &memory.id <= id) {
             bail!("memory scan cursor ordering is not strictly increasing");
         }
         previous = Some(&memory.id);
