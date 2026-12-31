@@ -306,12 +306,10 @@ mod tests {
             })
             .unwrap();
 
-        assert!(
-            runtime
-                .shutdown_and_wait(Duration::from_millis(10))
-                .await
-                .is_err()
-        );
+        assert!(runtime
+            .shutdown_and_wait(Duration::from_millis(10))
+            .await
+            .is_err());
         assert_eq!(runtime.state(), RuntimeState::Stopped);
     }
 
