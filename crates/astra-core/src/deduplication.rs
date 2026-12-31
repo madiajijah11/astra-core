@@ -395,7 +395,7 @@ impl MemoryDeduplicationEngine {
             if memory.status != MemoryStatus::Active
                 || memory
                     .expires_at_ms
-                    .map_or(false, |expires_at_ms| expires_at_ms <= request.as_of_ms)
+                    .is_some_and(|expires_at_ms| expires_at_ms <= request.as_of_ms)
                 || memory.namespace != request.proposed_memory.namespace
                 || (request.policy.require_same_kind && memory.kind != request.proposed_memory.kind)
             {
@@ -424,7 +424,7 @@ impl MemoryDeduplicationEngine {
             if !exact_content && content_similarity >= request.policy.min_content_similarity {
                 reasons.push(MemoryDuplicateReason::LexicalNearDuplicate);
             }
-            if semantic_similarity.map_or(false, |score| {
+            if semantic_similarity.is_some_and(|score| {
                 score >= request.policy.min_semantic_similarity
             }) {
                 reasons.push(MemoryDuplicateReason::SemanticNearDuplicate);
