@@ -6255,6 +6255,26 @@ mod tests {
         .unwrap()
     }
 
+    fn memory_maintenance_schedule(
+        id: &str,
+        next_run_at_ms: i64,
+        max_attempts: u32,
+    ) -> MemoryMaintenanceSchedule {
+        MemoryMaintenanceSchedule {
+            id: MemoryMaintenanceScheduleId::new(id).unwrap(),
+            enabled: true,
+            interval_ms: 86_400_000,
+            batch_size: 2,
+            max_candidates_per_memory: 20,
+            max_sources_per_plan: 5,
+            lease_ttl_ms: 10_000,
+            max_attempts,
+            next_run_at_ms,
+            created_at_ms: 1_000,
+            version: 1,
+        }
+    }
+
     fn approval_record(
         approval_id: &str,
         call_id: &str,
@@ -10371,6 +10391,258 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(final_record.status, ToolApprovalStatus::Consumed);
+    }
+
+    #[tokio::test]
+    async fn active_memory_scan_is_ordered_cursor_paginated_and_filters_lifecycle() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+
+        for (id, expires_at_ms) in [
+            ("scan-a", None),
+            ("scan-b", None),
+            ("scan-c", Some(1_500)),
+            ("scan-d", None),
+        ] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace: MemoryNamespace::Shared,
+                    kind: MemoryKind::Fact,
+                    title: "Maintenance scan fixture",
+                    content: "Active memory scan pagination fixture.",
+                    tags: &["maintenance"],
+                    created_at_ms: 1_000,
+                    expires_at_ms,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        MemoryStore::archive_memory(
+            &store,
+            ArchiveMemoryRequest {
+                id: MemoryId::new("scan-d").unwrap(),
+                expected_version: 1,
+                archived_at_ms: 1_800,
+            },
+        )
+        .await
+        .unwrap();
+
+        let first = MemoryScanStore::scan_active_memories(
+            &store,
+            MemoryScanQuery {
+                after_id: None,
+                as_of_ms: 2_000,
+                limit: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id.as_str(), "scan-a");
+
+        let second = MemoryScanStore::scan_active_memories(
+            &store,
+            MemoryScanQuery {
+                after_id: Some(first[0].id.clone()),
+                as_of_ms: 2_000,
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            second.iter().map(|memory| memory.id.as_str()).collect::<Vec<_>>(),
+            vec!["scan-b"]
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_schedule_creation_is_idempotent_and_only_one_worker_claims_due_run() {
+        let directory = TempDir::new().unwrap();
+        let store = Arc::new(
+            SqliteSessionStore::open(
+                SqliteStoreOptions::new(directory.path().join("maintenance-claim.sqlite"))
+                    .with_max_connections(8)
+                    .with_busy_timeout(Duration::from_secs(20)),
+            )
+            .await
+            .unwrap(),
+        );
+        let schedule = memory_maintenance_schedule("daily-memory-review", 1_000, 3);
+        let created = MemoryMaintenanceStore::create_schedule(store.as_ref(), schedule.clone())
+            .await
+            .unwrap();
+        let repeated = MemoryMaintenanceStore::create_schedule(store.as_ref(), schedule.clone())
+            .await
+            .unwrap();
+        assert_eq!(created, repeated);
+
+        let first_claim = MemoryMaintenanceStore::claim_due_run(
+            store.as_ref(),
+            schedule.id.clone(),
+            "worker-a".into(),
+            1_000,
+        );
+        let second_claim = MemoryMaintenanceStore::claim_due_run(
+            store.as_ref(),
+            schedule.id.clone(),
+            "worker-b".into(),
+            1_000,
+        );
+        let (first, second) = tokio::join!(first_claim, second_claim);
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_ne!(first.is_some(), second.is_some());
+        let claimed = first.or(second).unwrap();
+        assert_eq!(claimed.attempt_count, 1);
+        assert_eq!(claimed.lease.fencing_token, 1);
+        assert!(claimed.lease.is_active_at(1_001));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_checkpoint_survives_reopen_and_expired_lease_takeover_fences_old_worker() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("maintenance-resume.sqlite");
+        let schedule = memory_maintenance_schedule("resumable-maintenance", 1_000, 3);
+        let store = SqliteSessionStore::open(
+            SqliteStoreOptions::new(&path)
+                .with_max_connections(8)
+                .with_busy_timeout(Duration::from_secs(20)),
+        )
+        .await
+        .unwrap();
+        MemoryMaintenanceStore::create_schedule(&store, schedule.clone())
+            .await
+            .unwrap();
+
+        let lease_one = MemoryMaintenanceStore::claim_due_run(
+            &store,
+            schedule.id.clone(),
+            "worker-before-restart".into(),
+            1_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let mut saved = lease_one.clone();
+        saved.cursor_after = Some(MemoryId::new("memory-010").unwrap());
+        saved.processed_count = 1;
+        saved.skipped_without_duplicates = 1;
+        MemoryMaintenanceStore::advance_checkpoint(&store, saved.clone(), 2_000)
+            .await
+            .unwrap();
+        store.close().await;
+
+        let reopened = SqliteSessionStore::open(
+            SqliteStoreOptions::new(&path)
+                .with_max_connections(8)
+                .with_busy_timeout(Duration::from_secs(20)),
+        )
+        .await
+        .unwrap();
+        let lease_two = MemoryMaintenanceStore::claim_due_run(
+            &reopened,
+            schedule.id.clone(),
+            "worker-after-restart".into(),
+            12_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(lease_two.cursor_after, saved.cursor_after);
+        assert_eq!(lease_two.processed_count, 1);
+        assert_eq!(lease_two.skipped_without_duplicates, 1);
+        assert_eq!(lease_two.attempt_count, 2);
+        assert_eq!(lease_two.lease.fencing_token, lease_one.lease.fencing_token + 1);
+        assert!(MemoryMaintenanceStore::advance_checkpoint(&reopened, saved, 12_001)
+            .await
+            .is_err());
+
+        let mut next = lease_two.clone();
+        next.cursor_after = Some(MemoryId::new("memory-020").unwrap());
+        next.processed_count = 2;
+        next.skipped_without_duplicates = 2;
+        MemoryMaintenanceStore::advance_checkpoint(&reopened, next, 12_001)
+            .await
+            .unwrap();
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn maintenance_retry_backoff_and_exhaustion_follow_schedule_max_attempts() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let schedule = memory_maintenance_schedule("retry-maintenance", 1_000, 2);
+        MemoryMaintenanceStore::create_schedule(&store, schedule.clone())
+            .await
+            .unwrap();
+
+        let first = MemoryMaintenanceStore::claim_due_run(
+            &store,
+            schedule.id.clone(),
+            "worker-a".into(),
+            1_000,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        MemoryMaintenanceStore::fail_run(
+            &store,
+            first.lease.clone(),
+            1_001,
+            MemoryMaintenanceFailureCode::ScanFailed,
+        )
+        .await
+        .unwrap();
+        assert!(MemoryMaintenanceStore::claim_due_run(
+            &store,
+            schedule.id.clone(),
+            "worker-b".into(),
+            2_000,
+        )
+        .await
+        .unwrap()
+        .is_none());
+
+        let second = MemoryMaintenanceStore::claim_due_run(
+            &store,
+            schedule.id.clone(),
+            "worker-b".into(),
+            2_001,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(second.attempt_count, 2);
+        MemoryMaintenanceStore::fail_run(
+            &store,
+            second.lease.clone(),
+            2_002,
+            MemoryMaintenanceFailureCode::CandidateSourceFailed,
+        )
+        .await
+        .unwrap();
+
+        let run_status: String = sqlx::query_scalar(
+            "SELECT status FROM memory_maintenance_runs WHERE run_id = ?1",
+        )
+        .bind(&second.lease.run_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(run_status, "failed");
+        let updated_schedule = MemoryMaintenanceStore::get_schedule(&store, schedule.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated_schedule.next_run_at_ms, 2_002 + schedule.interval_ms);
+        store.close().await;
     }
 
     #[tokio::test]
