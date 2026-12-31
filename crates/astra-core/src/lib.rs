@@ -112,8 +112,7 @@ pub use consolidation_workflow::{
 pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_context::{
     HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContext, MemoryContextConfig,
-    MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS,
-    MAX_MEMORY_CONTEXT_TOKENS,
+    MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS, MAX_MEMORY_CONTEXT_TOKENS,
 };
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,
