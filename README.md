@@ -393,9 +393,10 @@ or required. Durable vector storage, semantic recall, and hybrid ranking remain
 separate implementation slices.
 
 
-Durable memory vectors are stored in SQLite schema v9 (introduced in v8),
-bound to exact provider/model/vector-space identity and a SHA-256 digest of
-the memory content. Schema v9 also stores explicit memory graph relationships.
+Durable memory vectors were introduced in SQLite schema v8 and remain bound to
+exact provider/model/vector-space identity and a SHA-256 digest of the memory
+content. Schema v9 added explicit memory graph relationships; schema v10 adds
+the durable memory review queue.
 Semantic retrieval excludes stale vectors and enforces the same namespace,
 active-status, and expiry boundaries as lexical recall. The current SQLite
 semantic search is an exact scan; a vector index is a later optimization.
@@ -421,3 +422,15 @@ are symmetric; DerivedFrom and Supersedes are directed. Relationship endpoints
 must share the exact namespace. Explicit supersession creates the relation and
 archives the target atomically with optimistic version checking. The original
 memory content remains preserved.
+
+### Memory review queue
+
+SQLite schema v10 adds a durable review queue. Submitted candidates remain
+separate from active memories and are excluded from lexical and semantic recall.
+A caller must explicitly approve a candidate before an active MemoryRecord is
+created. Approval and candidate status transition commit atomically; rejection
+records reviewer metadata and a bounded reason without creating an active
+memory. Review decisions use optimistic versions and stable idempotency.
+The core MemoryReviewEngine validates requests and results; it does not
+authenticate reviewers or expose an HTTP endpoint by itself.
+

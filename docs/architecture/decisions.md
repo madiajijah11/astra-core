@@ -454,3 +454,43 @@ on each platform (API 1, core 112, provider 9, SQLite 49), and Clippy with
 warnings denied passed.
 
 [Successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52878737631).
+
+
+## ADR-019: Proposed memories require explicit review before activation
+
+Status: Accepted for Milestone 2D.5.2
+
+Extracted or imported candidate memory is not trusted active memory by default.
+The MemoryReviewStore persists review candidates in a table separate from
+memories. A pending candidate is excluded from MemoryStore reads/search and
+MemoryVectorStore search because it has not yet been inserted into those stores.
+
+A review candidate contains the complete proposed NewMemory payload, stable
+candidate ID, submission timestamp, status, reviewer metadata, optional
+rejection reason, and an optimistic version. A memory ID may have at most one
+pending candidate. Candidate and active-memory IDs cannot collide.
+
+Approval is atomic: the adapter inserts the active memory and tags, then changes
+the candidate from Pending to Approved in the same SQLite transaction. If any
+step fails, neither change commits. Approval uses the expected candidate
+version. An exact retry with the same reviewer and decision timestamp returns
+the existing decision; retry remains stable if the approved memory is later
+updated or archived.
+
+Rejection only changes the candidate to Rejected and stores reviewer, decision
+timestamp, and bounded reason. It never creates an active memory. Exact
+rejection retries are idempotent. Cross-decision transitions (Rejected to
+Approved or Approved to Rejected) are rejected.
+
+Direct MemoryStore creation is blocked when a pending candidate reserves the
+same memory ID, so callers cannot bypass the review gate with a direct write.
+Submission also refuses an ID that already exists as an active memory.
+Reviewer identity is supplied by the caller. Authentication, authorization,
+multi-reviewer quorum, review assignment, HTTP API, and audit identity trust
+are outside this slice and must be implemented at the application boundary
+before exposing review decisions to untrusted clients.
+
+SQLite schema v10 adds CHECK constraints, one-pending-candidate-per-memory
+partial unique index, and stable status/submission queue index. Migration from
+v9 to v10 is transactional and preserves existing memory relations and data.
+
