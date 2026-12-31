@@ -8,8 +8,8 @@
 use crate::{
     memory_content_sha256, MemoryConsolidationPlan, MemoryDeduplicationEngine,
     MemoryDeduplicationReport, MemoryDeduplicationRequest, MemoryId, MemoryReviewCandidate,
-    MemoryReviewEngine, MemoryReviewId, MAX_CONSOLIDATION_SOURCES,
-    MAX_DEDUPLICATION_CANDIDATES, MIN_CONSOLIDATION_SOURCES,
+    MemoryReviewEngine, MemoryReviewId, MAX_CONSOLIDATION_SOURCES, MAX_DEDUPLICATION_CANDIDATES,
+    MIN_CONSOLIDATION_SOURCES,
 };
 use anyhow::{bail, Result};
 use std::collections::BTreeSet;
@@ -173,10 +173,7 @@ impl MemoryConsolidationWorkflow {
                 .take(request.max_sources_per_plan)
                 .map(|matched| matched.memory.id.clone())
                 .collect::<Vec<_>>();
-            let plan = report.build_consolidation_plan(
-                &selected_source_ids,
-                report.as_of_ms,
-            )?;
+            let plan = report.build_consolidation_plan(&selected_source_ids, report.as_of_ms)?;
             let review_id =
                 deterministic_review_id(&request.run_id, &plan, request.submitted_at_ms)?;
             let review_candidate = self
@@ -243,9 +240,9 @@ fn append_component(target: &mut String, value: &str) {
 mod tests {
     use super::*;
     use crate::{
-        ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin,
-        MemoryProvenance, MemoryReviewDecision, MemoryReviewListQuery, MemoryReviewStatus,
-        MemoryReviewStore, NewMemory, RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
+        ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+        MemoryReviewDecision, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
+        NewMemory, RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
     use anyhow::{bail, Result};
     use async_trait::async_trait;
@@ -524,11 +521,7 @@ mod tests {
                     "Astra memory source.",
                     candidates.clone(),
                 ),
-                item(
-                    "proposal-budget-c",
-                    "Astra memory source.",
-                    candidates,
-                ),
+                item("proposal-budget-c", "Astra memory source.", candidates),
             ],
         );
         assert!(request.validate().is_err());

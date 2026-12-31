@@ -2,9 +2,9 @@
 
 pub mod agent;
 pub mod config;
+pub mod consolidation_workflow;
 pub mod conversation;
 pub mod deduplication;
-pub mod consolidation_workflow;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
