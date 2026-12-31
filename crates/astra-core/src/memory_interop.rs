@@ -910,7 +910,7 @@ fn parse_frontmatter<T: DeserializeOwned>(fields: &BTreeMap<&str, &str>, key: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InMemoryMemoryStore, MemoryWritePolicy};
+    use crate::{InMemoryMemoryStore, MemoryStore, MemoryWritePolicy};
     use std::sync::Arc;
 
     fn test_record(id: &str, content: &str) -> MemoryRecord {
