@@ -6,7 +6,7 @@
 
 use crate::{
     memory_query_terms, AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
-    MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory,
+    MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory,
 };
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -264,7 +264,7 @@ impl HostMemoryWriteGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InMemoryMemoryStore, MemoryStore};
+    use crate::{InMemoryMemoryStore, MemoryProvenance, MemoryStore};
     use std::sync::Arc;
 
     fn new_memory(
