@@ -3,9 +3,13 @@
 use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    memory_content_sha256, memory_query_terms, MemoryDeduplicationEngine,
-    MemoryDeduplicationRequest, MemoryId, MemoryMaintenanceCandidateSource, MemoryNamespace,
-    MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
+    memory_content_sha256, memory_query_terms, MemoryConsolidationWorkflow,
+    MemoryDeduplicationEngine, MemoryDeduplicationRequest, MemoryId,
+    MemoryMaintenanceCandidateSource, MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId,
+    MemoryMaintenanceScheduler, MemoryMaintenanceStore, MemoryNamespace, MemoryRecord,
+    MemoryReviewEngine, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
+    MemoryScanStore, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
+    SystemMemoryMaintenanceClock,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -212,6 +216,82 @@ mod tests {
 
         let second_request = source.build_request(second, 2_000, 20).await.unwrap();
         assert!(second_request.is_none());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn native_scheduler_persists_one_review_for_a_real_sqlite_duplicate_group() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let first = MemoryStore::create_memory(store.as_ref(), memory("memory-a"))
+            .await
+            .unwrap();
+        MemoryStore::create_memory(store.as_ref(), memory("memory-b"))
+            .await
+            .unwrap();
+
+        let now_ms = SystemMemoryMaintenanceClock.now_ms().unwrap();
+        let schedule = MemoryMaintenanceSchedule {
+            id: MemoryMaintenanceScheduleId::new("sqlite-duplicate-integration").unwrap(),
+            enabled: true,
+            interval_ms: 86_400_000,
+            batch_size: 10,
+            max_candidates_per_memory: 20,
+            max_sources_per_plan: 5,
+            lease_ttl_ms: 60_000,
+            max_attempts: 3,
+            next_run_at_ms: now_ms,
+            created_at_ms: now_ms,
+            version: 1,
+        };
+        MemoryMaintenanceStore::create_schedule(store.as_ref(), schedule.clone())
+            .await
+            .unwrap();
+
+        let maintenance_store: Arc<dyn MemoryMaintenanceStore> = store.clone();
+        let scan_store: Arc<dyn MemoryScanStore> = store.clone();
+        let review_store: Arc<dyn MemoryReviewStore> = store.clone();
+        let candidate_source: Arc<dyn MemoryMaintenanceCandidateSource> = Arc::new(
+            SqliteMemoryMaintenanceCandidateSource::new(store.clone()),
+        );
+        let workflow =
+            MemoryConsolidationWorkflow::new(MemoryReviewEngine::new(review_store));
+        let scheduler = MemoryMaintenanceScheduler::new(
+            maintenance_store,
+            scan_store,
+            candidate_source,
+            workflow,
+        );
+
+        let report = scheduler
+            .tick(
+                schedule.id.clone(),
+                "sqlite-integration-worker".into(),
+                now_ms,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(report.processed_count, 2);
+        assert_eq!(report.proposals_persisted, 1);
+        assert_eq!(report.skipped_without_duplicates, 1);
+        assert_eq!(report.skipped_with_insufficient_sources, 0);
+
+        let pending = MemoryReviewStore::list_memory_reviews(
+            store.as_ref(),
+            MemoryReviewListQuery {
+                status: Some(MemoryReviewStatus::Pending),
+                limit: 10,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].status, MemoryReviewStatus::Pending);
+        assert_eq!(pending[0].consolidation_sources.len(), 2);
+        assert_ne!(pending[0].memory.id, first.id);
+
         store.close().await;
     }
 
