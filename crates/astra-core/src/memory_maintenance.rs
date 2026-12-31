@@ -551,7 +551,7 @@ mod tests {
     use crate::{
         ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
         MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine, MemoryReviewId,
-        MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus, NewMemory,
+        MemoryReviewListQuery, MemoryReviewStore, MemoryStatus, NewMemory,
         RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
     use anyhow::bail;
