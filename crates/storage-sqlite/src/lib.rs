@@ -10,7 +10,8 @@ use astra_core::{
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
-    MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance,
     MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
     MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery,
     MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery, MemorySearchResult,
@@ -36,7 +37,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -181,6 +182,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -192,6 +194,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -202,6 +205,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -211,6 +215,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -219,6 +224,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -226,27 +232,31 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
         }
         9 => create_schema_v10(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -935,6 +945,23 @@ async fn create_schema_v10(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
     Ok(())
 }
 
+async fn create_schema_v11(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        "ALTER TABLE memory_review_candidates
+         ADD COLUMN consolidation_sources_json TEXT NOT NULL DEFAULT '[]'",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to add consolidation source snapshots to memory review candidates")?;
+
+    sqlx::query("PRAGMA user_version = 11")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 11")?;
+
+    Ok(())
+}
+
 fn turn_lease_from_row(row: SqliteRow) -> Result<ConversationTurnLease> {
     let lease = ConversationTurnLease {
         turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
@@ -1189,9 +1216,14 @@ fn memory_review_candidate_from_row(row: SqliteRow) -> Result<MemoryReviewCandid
         created_at_ms: row.try_get("created_at_ms")?,
         expires_at_ms: row.try_get("expires_at_ms")?,
     };
+    let consolidation_sources_json: String = row.try_get("consolidation_sources_json")?;
+    let consolidation_sources: Vec<MemoryConsolidationSourceSnapshot> =
+        serde_json::from_str(&consolidation_sources_json)
+            .context("SQLite consolidation source snapshot JSON is invalid")?;
     let candidate = MemoryReviewCandidate {
         id: MemoryReviewId::new(row.try_get::<String, _>("candidate_id")?)?,
         memory,
+        consolidation_sources,
         status: MemoryReviewStatus::from_db_str(&row.try_get::<String, _>("status")?)?,
         submitted_at_ms: row.try_get("submitted_at_ms")?,
         reviewed_at_ms: row.try_get("reviewed_at_ms")?,
@@ -1208,7 +1240,7 @@ const MEMORY_REVIEW_COLUMNS: &str = "
     candidate_id, memory_id, namespace_kind, agent_id, kind, title, content,
     tags_json, provenance_origin, provenance_reference, confidence, importance,
     created_at_ms, expires_at_ms, status, submitted_at_ms, reviewed_at_ms,
-    reviewer_id, rejection_reason, version
+    reviewer_id, rejection_reason, version, consolidation_sources_json
 ";
 
 async fn reserve_memory_review_writer(
@@ -1220,6 +1252,136 @@ async fn reserve_memory_review_writer(
         .execute(&mut **transaction)
         .await
         .context("failed to reserve memory review writer")?;
+    Ok(())
+}
+
+async fn validate_consolidation_sources_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    candidate: &MemoryReviewCandidate,
+    reviewed_at_ms: i64,
+) -> Result<()> {
+    for source in &candidate.consolidation_sources {
+        let row = sqlx::query(
+            r#"
+            SELECT namespace_kind, agent_id, kind, status, version, content,
+                   provenance_origin, provenance_reference, created_at_ms,
+                   updated_at_ms, expires_at_ms
+            FROM memories
+            WHERE memory_id = ?1
+            "#,
+        )
+        .bind(source.memory_id.as_str())
+        .fetch_optional(&mut **transaction)
+        .await
+        .context("failed to load consolidation source memory")?
+        .with_context(|| {
+            format!("consolidation source '{}' no longer exists", source.memory_id)
+        })?;
+
+        let namespace_kind: String = row.try_get("namespace_kind")?;
+        let agent_id: Option<String> = row.try_get("agent_id")?;
+        let namespace = match (namespace_kind.as_str(), agent_id) {
+            ("shared", None) => MemoryNamespace::Shared,
+            ("agent", Some(agent_id)) => MemoryNamespace::agent(agent_id)?,
+            _ => bail!("consolidation source namespace fields are inconsistent"),
+        };
+        let kind = memory_kind_from_db(&row.try_get::<String, _>("kind")?)?;
+        let status: String = row.try_get("status")?;
+        let version: i64 = row.try_get("version")?;
+        let content: String = row.try_get("content")?;
+        let provenance = MemoryProvenance {
+            origin: memory_origin_from_db(&row.try_get::<String, _>("provenance_origin")?)?,
+            reference: row.try_get("provenance_reference")?,
+        };
+        let created_at_ms: i64 = row.try_get("created_at_ms")?;
+        let updated_at_ms: i64 = row.try_get("updated_at_ms")?;
+        let expires_at_ms: Option<i64> = row.try_get("expires_at_ms")?;
+
+        if status != "active"
+            || version != i64::try_from(source.expected_version)?
+            || namespace != source.namespace
+            || kind != source.kind
+            || provenance != source.provenance
+            || created_at_ms != source.created_at_ms
+            || updated_at_ms != source.updated_at_ms
+            || memory_content_sha256(&content) != source.source_content_sha256
+        {
+            bail!(
+                "consolidation source '{}' changed after the proposal was generated",
+                source.memory_id
+            );
+        }
+        if updated_at_ms > reviewed_at_ms {
+            bail!(
+                "consolidation decision timestamp precedes source '{}' update time",
+                source.memory_id
+            );
+        }
+        if expires_at_ms.map_or(false, |expires| expires <= reviewed_at_ms) {
+            bail!(
+                "expired source '{}' cannot be consolidated",
+                source.memory_id
+            );
+        }
+        if version >= i64::MAX {
+            bail!("consolidation source version cannot be incremented");
+        }
+    }
+    Ok(())
+}
+
+async fn apply_consolidation_sources_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    candidate: &MemoryReviewCandidate,
+    reviewed_at_ms: i64,
+) -> Result<()> {
+    for source in &candidate.consolidation_sources {
+        for relation_kind in ["derived_from", "supersedes"] {
+            let relation_material = format!(
+                "{}|{}|{}",
+                candidate.id.as_str(),
+                source.memory_id.as_str(),
+                relation_kind
+            );
+            let relation_id = format!(
+                "consolidation-{}",
+                memory_content_sha256(&relation_material)
+            );
+            sqlx::query(
+                "INSERT INTO memory_relations (
+                    relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .bind(relation_id)
+            .bind(candidate.memory.id.as_str())
+            .bind(source.memory_id.as_str())
+            .bind(relation_kind)
+            .bind(reviewed_at_ms)
+            .execute(&mut **transaction)
+            .await
+            .context("failed to create consolidation lineage relationship")?;
+        }
+
+        let archived = sqlx::query(
+            "UPDATE memories
+             SET status = 'archived', updated_at_ms = ?3, version = version + 1
+             WHERE memory_id = ?1 AND version = ?2 AND status = 'active'
+               AND updated_at_ms <= ?3 AND version < ?4",
+        )
+        .bind(source.memory_id.as_str())
+        .bind(i64::try_from(source.expected_version)?)
+        .bind(reviewed_at_ms)
+        .bind(i64::MAX)
+        .execute(&mut **transaction)
+        .await
+        .context("failed to archive consolidated source memory")?;
+        if archived.rows_affected() != 1 {
+            bail!(
+                "consolidation source '{}' changed during approval",
+                source.memory_id
+            );
+        }
+    }
     Ok(())
 }
 
@@ -4806,6 +4968,7 @@ impl MemoryReviewStore for SqliteSessionStore {
         let candidate = MemoryReviewCandidate {
             id: request.id,
             memory: request.memory,
+            consolidation_sources: request.consolidation_sources,
             status: MemoryReviewStatus::Pending,
             submitted_at_ms: request.submitted_at_ms,
             reviewed_at_ms: None,
@@ -4817,6 +4980,9 @@ impl MemoryReviewStore for SqliteSessionStore {
         let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
         let tags_json = serde_json::to_string(&candidate.memory.tags)
             .context("failed to serialize memory review tags")?;
+        let consolidation_sources_json =
+            serde_json::to_string(&candidate.consolidation_sources)
+                .context("failed to serialize consolidation source snapshots")?;
 
         let mut transaction = self.pool.begin().await?;
         // Serialize submission against other submissions and direct memory writes.
@@ -4836,6 +5002,7 @@ impl MemoryReviewStore for SqliteSessionStore {
         if let Some(row) = existing {
             let saved = memory_review_candidate_from_row(row)?;
             if saved.memory != candidate.memory
+                || saved.consolidation_sources != candidate.consolidation_sources
                 || saved.submitted_at_ms != candidate.submitted_at_ms
             {
                 bail!(
@@ -4866,10 +5033,10 @@ impl MemoryReviewStore for SqliteSessionStore {
                 candidate_id, memory_id, namespace_kind, agent_id, kind, title, content,
                 tags_json, provenance_origin, provenance_reference, confidence, importance,
                 created_at_ms, expires_at_ms, status, submitted_at_ms, reviewed_at_ms,
-                reviewer_id, rejection_reason, version
+                reviewer_id, rejection_reason, version, consolidation_sources_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, 'pending', ?15, NULL, NULL, NULL, 1
+                ?13, ?14, 'pending', ?15, NULL, NULL, NULL, 1, ?16
             )
             "#,
         )
@@ -4888,6 +5055,7 @@ impl MemoryReviewStore for SqliteSessionStore {
         .bind(candidate.memory.created_at_ms)
         .bind(candidate.memory.expires_at_ms)
         .bind(candidate.submitted_at_ms)
+        .bind(consolidation_sources_json)
         .execute(&mut *transaction)
         .await
         .context("memory review candidate already exists or violates SQLite constraints")?;
@@ -4997,6 +5165,12 @@ impl MemoryReviewStore for SqliteSessionStore {
         if request.reviewed_at_ms < candidate.submitted_at_ms {
             bail!("memory review decision timestamp precedes candidate submission");
         }
+        validate_consolidation_sources_tx(
+            &mut transaction,
+            &candidate,
+            request.reviewed_at_ms,
+        )
+        .await?;
 
         let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
         sqlx::query(
@@ -5027,6 +5201,12 @@ impl MemoryReviewStore for SqliteSessionStore {
             &mut transaction,
             candidate.memory.id.as_str(),
             &candidate.memory.tags,
+        )
+        .await?;
+        apply_consolidation_sources_tx(
+            &mut transaction,
+            &candidate,
+            request.reviewed_at_ms,
         )
         .await?;
 
@@ -6758,7 +6938,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v9_database_to_v10_and_preserves_memory_relations() {
+    async fn migrates_v9_database_to_v11_and_preserves_memory_relations() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v9-to-v10.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6812,7 +6992,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 10);
+        assert_eq!(migrated_version, 11);
         let relations = MemoryRelationStore::list_memory_relations(
             &store,
             MemoryId::new("review-migration-a").unwrap(),
@@ -6836,7 +7016,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v8_database_to_v10_and_preserves_existing_memory_vectors() {
+    async fn migrates_v8_database_to_v11_and_preserves_existing_memory_vectors() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v8-to-v9.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6909,7 +7089,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 10);
+        assert_eq!(migrated_version, 11);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preserved-memory").unwrap())
             .await
             .unwrap()
@@ -6939,7 +7119,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v7_database_to_v10_and_preserves_existing_memories() {
+    async fn migrates_v7_database_to_v11_and_preserves_existing_memories() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v7-to-v8.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6988,7 +7168,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 10);
+        assert_eq!(migrated_version, 11);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
             .await
             .unwrap()
@@ -7013,7 +7193,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v10_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v11_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -7039,7 +7219,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 10);
+        assert_eq!(migrated_version, 11);
 
         let session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -7406,7 +7586,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -7975,7 +8155,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v10_without_losing_turns() {
+    async fn migrates_v2_database_to_v11_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8006,7 +8186,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -8047,7 +8227,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v10_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v11_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8084,7 +8264,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -9089,7 +9269,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v10_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v11_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9119,7 +9299,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())

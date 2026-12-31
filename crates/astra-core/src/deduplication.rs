@@ -205,7 +205,6 @@ impl MemoryDeduplicationReport {
         }
 
         let mut sources = Vec::with_capacity(selected.len());
-        let mut evidence = Vec::with_capacity(selected.len());
         for source_id in &selected {
             let matched = self
                 .matches
@@ -218,13 +217,11 @@ impl MemoryDeduplicationReport {
                     )
                 })?;
             sources.push(MemoryConsolidationSourceSnapshot::from_match(matched)?);
-            evidence.push(matched.clone());
         }
 
         let plan = MemoryConsolidationPlan {
             proposed_memory: self.proposed_memory.clone().normalized()?,
             sources,
-            evidence,
             generated_at_ms,
         };
         plan.validate()?;

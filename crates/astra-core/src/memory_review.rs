@@ -69,7 +69,7 @@ impl MemoryReviewStatus {
 
 /// A candidate and its review history. Its memory payload is not active until
 /// the candidate is approved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryReviewCandidate {
     pub id: MemoryReviewId,
     pub memory: NewMemory,
@@ -158,7 +158,7 @@ impl MemoryReviewCandidate {
 }
 
 /// Insert-only request to submit a proposed memory for review.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubmitMemoryReviewRequest {
     pub id: MemoryReviewId,
     pub memory: NewMemory,
@@ -265,7 +265,7 @@ impl MemoryReviewListQuery {
 }
 
 /// Outcome of a review decision. Rejection never creates an active memory.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MemoryReviewDecision {
     pub candidate: MemoryReviewCandidate,
     pub approved_memory: Option<MemoryRecord>,
