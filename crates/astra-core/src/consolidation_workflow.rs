@@ -8,8 +8,7 @@
 use crate::{
     memory_content_sha256, MemoryConsolidationPlan, MemoryDeduplicationEngine,
     MemoryDeduplicationReport, MemoryDeduplicationRequest, MemoryId, MemoryReviewCandidate,
-    MemoryReviewEngine, MemoryReviewId, MAX_CONSOLIDATION_SOURCES, MAX_DEDUPLICATION_CANDIDATES,
-    MIN_CONSOLIDATION_SOURCES,
+    MemoryReviewEngine, MemoryReviewId, MAX_CONSOLIDATION_SOURCES, MIN_CONSOLIDATION_SOURCES,
 };
 use anyhow::{bail, Result};
 use std::collections::BTreeSet;
@@ -241,6 +240,7 @@ mod tests {
     use super::*;
     use crate::{
         ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+        MAX_DEDUPLICATION_CANDIDATES,
         MemoryReviewDecision, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
         NewMemory, RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
