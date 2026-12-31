@@ -4946,6 +4946,22 @@ mod tests {
         .unwrap()
     }
 
+    fn memory_relation(
+        id: &str,
+        source_id: &str,
+        target_id: &str,
+        kind: MemoryRelationKind,
+        created_at_ms: i64,
+    ) -> NewMemoryRelation {
+        NewMemoryRelation {
+            id: MemoryRelationId::new(id).unwrap(),
+            source_id: MemoryId::new(source_id).unwrap(),
+            target_id: MemoryId::new(target_id).unwrap(),
+            kind,
+            created_at_ms,
+        }
+    }
+
     fn memory_vector_query(
         scope: MemorySearchScope,
         query_values: Vec<f32>,
@@ -5184,6 +5200,207 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tie-a", "tie-b"]
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_relations_are_namespace_local_canonical_and_listable_from_both_ends() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        for (id, namespace) in [
+            ("relation-a", MemoryNamespace::Shared),
+            ("relation-b", MemoryNamespace::Shared),
+            ("relation-agent", MemoryNamespace::agent("agent-a").unwrap()),
+        ] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace,
+                    kind: MemoryKind::Fact,
+                    title: id,
+                    content: format!("Memory {id}"),
+                    tags: &["relation"],
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let created = MemoryRelationStore::create_memory_relation(
+            &store,
+            memory_relation(
+                "relation-shared",
+                "relation-b",
+                "relation-a",
+                MemoryRelationKind::RelatedTo,
+                1_500,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.source_id.as_str(), "relation-a");
+        assert_eq!(created.target_id.as_str(), "relation-b");
+
+        let listed_from_source = MemoryRelationStore::list_memory_relations(
+            &store,
+            MemoryId::new("relation-a").unwrap(),
+        )
+        .await
+        .unwrap();
+        let listed_from_target = MemoryRelationStore::list_memory_relations(
+            &store,
+            MemoryId::new("relation-b").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed_from_source, vec![created.clone()]);
+        assert_eq!(listed_from_target, vec![created]);
+
+        assert!(
+            MemoryRelationStore::create_memory_relation(
+                &store,
+                memory_relation(
+                    "cross-namespace",
+                    "relation-a",
+                    "relation-agent",
+                    MemoryRelationKind::DerivedFrom,
+                    1_600,
+                ),
+            )
+            .await
+            .is_err()
+        );
+
+        // Reverse symmetric duplicate is canonicalized to the existing tuple
+        // and rejected by the database unique constraint.
+        assert!(
+            MemoryRelationStore::create_memory_relation(
+                &store,
+                memory_relation(
+                    "relation-reverse",
+                    "relation-b",
+                    "relation-a",
+                    MemoryRelationKind::RelatedTo,
+                    1_700,
+                ),
+            )
+            .await
+            .is_err()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn memory_supersession_archives_target_atomically_and_is_idempotent() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        for id in ["memory-new", "memory-old"] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace: MemoryNamespace::Shared,
+                    kind: MemoryKind::Fact,
+                    title: id,
+                    content: format!("Content for {id}"),
+                    tags: &["history"],
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let request = SupersedeMemoryRequest {
+            relation_id: MemoryRelationId::new("supersession-1").unwrap(),
+            source_id: MemoryId::new("memory-new").unwrap(),
+            target_id: MemoryId::new("memory-old").unwrap(),
+            expected_target_version: 1,
+            superseded_at_ms: 2_000,
+        };
+        let first = MemoryRelationStore::supersede_memory(&store, request.clone())
+            .await
+            .unwrap();
+        assert_eq!(first.relation.kind, MemoryRelationKind::Supersedes);
+        assert_eq!(first.archived_memory.status, MemoryStatus::Archived);
+        assert_eq!(first.archived_memory.version, 2);
+
+        let retry = MemoryRelationStore::supersede_memory(&store, request)
+            .await
+            .unwrap();
+        assert_eq!(retry, first);
+        let saved_target = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("memory-old").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved_target.status, MemoryStatus::Archived);
+        assert_eq!(saved_target.version, 2);
+        let source_relations = MemoryRelationStore::list_memory_relations(
+            &store,
+            MemoryId::new("memory-new").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source_relations.len(), 1);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn supersession_version_conflict_rolls_back_relation_and_archive() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        for id in ["new", "old"] {
+            MemoryStore::create_memory(
+                &store,
+                new_memory(MemoryFixture {
+                    id,
+                    namespace: MemoryNamespace::agent("agent-a").unwrap(),
+                    kind: MemoryKind::Fact,
+                    title: id,
+                    content: format!("Content {id}"),
+                    tags: &["supersede"],
+                    created_at_ms: 1_000,
+                    expires_at_ms: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+
+        let attempt = MemoryRelationStore::supersede_memory(
+            &store,
+            SupersedeMemoryRequest {
+                relation_id: MemoryRelationId::new("conflicted-supersession").unwrap(),
+                source_id: MemoryId::new("new").unwrap(),
+                target_id: MemoryId::new("old").unwrap(),
+                expected_target_version: 7,
+                superseded_at_ms: 2_000,
+            },
+        )
+        .await;
+        assert!(attempt.is_err());
+
+        let target =
+            MemoryStore::get_memory(&store, MemoryId::new("old").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(target.status, MemoryStatus::Active);
+        assert_eq!(target.version, 1);
+        let relations = MemoryRelationStore::list_memory_relations(
+            &store,
+            MemoryId::new("old").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(relations.is_empty());
         store.close().await;
     }
 
@@ -5686,7 +5903,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v7_database_to_v8_and_preserves_existing_memories() {
+    async fn migrates_v8_database_to_v9_and_preserves_existing_memory_vectors() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v8-to-v9.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        create_schema_v7(&mut transaction).await.unwrap();
+        create_schema_v8(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO memories (
+                memory_id, namespace_kind, agent_id, kind, title, content,
+                provenance_origin, provenance_reference, confidence, importance,
+                status, created_at_ms, updated_at_ms, expires_at_ms, version
+            ) VALUES (
+                'preserved-memory', 'shared', NULL, 'fact', 'Before v9',
+                'Keep both record and vector through relation migration.',
+                'imported', 'migration:v8', 90, 4, 'active', 1_000, 1_000, NULL, 1
+            )
+            "#,
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO memory_tags(memory_id, tag) VALUES ('preserved-memory', 'migration')",
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+
+        let model = embedding_model();
+        let content = "Keep both record and vector through relation migration.";
+        let vector = EmbeddingVector::new(vec![0.25, 0.5, 0.75]).unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO memory_embeddings (
+                memory_id, provider_id, model_id, space_id, dimensions,
+                vector_blob, source_content_sha256, indexed_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+        )
+        .bind("preserved-memory")
+        .bind(&model.provider_id)
+        .bind(&model.model_id)
+        .bind(&model.space_id)
+        .bind(i64::try_from(model.dimensions).unwrap())
+        .bind(encode_embedding_vector(&vector))
+        .bind(memory_content_sha256(content))
+        .bind(1_500_i64)
+        .execute(&legacy)
+        .await
+        .unwrap();
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 8);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let migrated_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated_version, 9);
+        let memory = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("preserved-memory").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(memory.tags, vec!["migration"]);
+        let saved_vector = MemoryVectorStore::get_memory_embedding(
+            &store,
+            MemoryId::new("preserved-memory").unwrap(),
+            model,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved_vector.vector, vector);
+
+        let relation_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'memory_relations'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(relation_table_exists);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn migrates_v7_database_to_v9_and_preserves_existing_memories() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v7-to-v8.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -5735,7 +6058,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 8);
+        assert_eq!(migrated_version, 9);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
             .await
             .unwrap()
@@ -5760,7 +6083,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v8_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v9_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6153,7 +6476,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 8);
+        assert_eq!(version, 9);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -6722,7 +7045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v8_without_losing_turns() {
+    async fn migrates_v2_database_to_v9_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6794,7 +7117,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v8_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v9_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -7836,7 +8159,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v8_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v9_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
