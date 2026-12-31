@@ -39,6 +39,9 @@ use std::{
     time::Duration,
 };
 
+mod maintenance;
+pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
+
 const SCHEMA_VERSION: i64 = 12;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
