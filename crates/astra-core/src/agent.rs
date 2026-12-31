@@ -430,7 +430,7 @@ impl AgentEngine {
         let provider_id = provider.provider_id().to_owned();
         let model = profile.model.model.clone();
         let mut model_request = Self::build_model_request(&profile, request.input);
-        Self::append_system_context(&mut model_request, system_context.as_deref());
+        Self::append_system_context(&mut model_request, system_context);
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
@@ -665,7 +665,7 @@ impl AgentEngine {
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
         let mut model_request = Self::build_model_request(&profile, request.input);
-        Self::append_system_context(&mut model_request, system_context.as_deref());
+        Self::append_system_context(&mut model_request, system_context);
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
