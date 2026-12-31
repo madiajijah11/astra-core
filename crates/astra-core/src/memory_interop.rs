@@ -296,6 +296,11 @@ impl MemoryImportTarget {
         )?;
         validate_interchange_key(&self.agent_id, "memory_import.agent_id", 128)?;
         self.namespace.validate()?;
+        if let MemoryNamespace::Agent { agent_id } = &self.namespace {
+            if agent_id != &self.agent_id {
+                bail!("private import namespace must match the host-authorized agent_id");
+            }
+        }
         Ok(())
     }
 }
