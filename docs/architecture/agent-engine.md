@@ -421,3 +421,31 @@ may have happened after a handler reached an external system but before its
 result transaction committed. This milestone provides resumability from
 atomically committed results, not exactly-once execution across arbitrary
 external systems.
+
+
+## Native memory context integration — Milestone 2D.6
+
+The Memory Engine remains a separate provider/storage-neutral subsystem.
+ConversationService can opt into `MemoryContextEngine` through a builder;
+the existing constructors remain text/tool compatible when memory is not
+configured. The context builder derives the retrieval namespace from the fixed
+session agent identity, never from model output. Shared inclusion is an explicit
+host setting and is disabled by default.
+
+Recall is bounded by both record count and an estimated-token budget. The
+result is injected as a separate system message after the registered agent
+prompt and before conversation history/current input. Memory content is
+serialized as JSON and labeled untrusted reference data; it cannot override
+system/developer instructions. The current turn input is the retrieval query,
+so the model does not select its own memory namespace or filters.
+
+`HostMemoryWriteGate` is a separate host capability. The model-facing tool
+registry is not given this capability. Agent-private writes must match the
+host-selected agent ID; Shared writes and provenance origins require explicit
+allowlisting. The default write policy denies all writes. No automatic
+conversation extraction is performed.
+
+The token count is currently a provider-neutral estimate based on UTF-8 byte
+length, not an exact model tokenizer count. Pending-turn retries retrieve
+memory again rather than restoring a prompt-time snapshot; deterministic memory
+snapshot replay is deferred.
