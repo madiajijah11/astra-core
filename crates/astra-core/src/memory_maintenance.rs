@@ -478,7 +478,8 @@ impl MemoryMaintenanceScheduler {
                             "candidate source exceeded the configured per-memory candidate budget"
                         );
                     }
-                    if let Err(error) = validate_candidate_request(&memory, &request, scan_as_of_ms) {
+                    if let Err(error) = validate_candidate_request(&memory, &request, scan_as_of_ms)
+                    {
                         let _ = self
                             .store
                             .fail_run(
