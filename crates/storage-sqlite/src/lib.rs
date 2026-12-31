@@ -5912,12 +5912,10 @@ mod tests {
             Some("Source is insufficiently reliable.")
         );
         assert!(rejected.approved_memory.is_none());
-        let rejected_memory = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("review-memory-rejected").unwrap(),
-        )
-        .await
-        .unwrap();
+        let rejected_memory =
+            MemoryStore::get_memory(&store, MemoryId::new("review-memory-rejected").unwrap())
+                .await
+                .unwrap();
         assert!(rejected_memory.is_none());
         let retry = MemoryReviewStore::reject_memory_review(&store, request)
             .await
@@ -5979,12 +5977,10 @@ mod tests {
         .unwrap();
         assert_eq!(saved.status, MemoryReviewStatus::Pending);
         assert_eq!(saved.version, 1);
-        let conflicted_memory = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("review-memory-conflict").unwrap(),
-        )
-        .await
-        .unwrap();
+        let conflicted_memory =
+            MemoryStore::get_memory(&store, MemoryId::new("review-memory-conflict").unwrap())
+                .await
+                .unwrap();
         assert!(conflicted_memory.is_none());
         store.close().await;
     }
