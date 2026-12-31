@@ -341,7 +341,9 @@ impl MemoryMaintenanceScheduler {
                     .context("maintenance processed counter overflow")?;
 
                 if let Some(request) = request {
-                    let candidate_count = request.candidates.len()
+                    let candidate_count = request
+                        .candidates
+                        .len()
                         .saturating_add(request.semantic_matches.len());
                     if candidate_count > schedule.max_candidates_per_memory as usize {
                         let _ = self
@@ -352,7 +354,9 @@ impl MemoryMaintenanceScheduler {
                                 MemoryMaintenanceFailureCode::CandidateSourceFailed,
                             )
                             .await;
-                        bail!("candidate source exceeded the configured per-memory candidate budget");
+                        bail!(
+                            "candidate source exceeded the configured per-memory candidate budget"
+                        );
                     }
                     if request.proposed_memory.id != memory.id || request.as_of_ms != scan_as_of_ms
                     {
