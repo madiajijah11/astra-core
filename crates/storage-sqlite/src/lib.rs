@@ -10,7 +10,9 @@ use astra_core::{
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
-    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryConsolidationPlan, MemoryConsolidationSourceSnapshot, MemoryDeduplicationEngine,
+    MemoryDeduplicationPolicy, MemoryDeduplicationRequest, MemoryEmbedding, MemoryId, MemoryKind,
+    MemoryNamespace,
     MemoryOrigin, MemoryProvenance,
     MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
     MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery,
@@ -1317,7 +1319,7 @@ async fn validate_consolidation_sources_tx(
                 source.memory_id
             );
         }
-        if expires_at_ms.map_or(false, |expires| expires <= reviewed_at_ms) {
+        if expires_at_ms.is_some_and(|expires| expires <= reviewed_at_ms) {
             bail!(
                 "expired source '{}' cannot be consolidated",
                 source.memory_id
