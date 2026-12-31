@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod conversation;
 pub mod deduplication;
+pub mod consolidation_workflow;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
@@ -95,4 +96,11 @@ pub use deduplication::{
     MemoryDeduplicationPolicy, MemoryDeduplicationReport, MemoryDeduplicationRequest,
     MemoryDuplicateMatch, MemoryDuplicateReason, MAX_CONSOLIDATION_SOURCES,
     MAX_DEDUPLICATION_CANDIDATES, MAX_DEDUPLICATION_RESULTS, MIN_CONSOLIDATION_SOURCES,
+};
+
+pub use consolidation_workflow::{
+    MemoryConsolidationWorkflow, MemoryConsolidationWorkflowItemResult,
+    MemoryConsolidationWorkflowItemStatus, MemoryConsolidationWorkflowRequest,
+    MemoryConsolidationWorkflowResult, MAX_MEMORY_CONSOLIDATION_BATCH_CANDIDATES,
+    MAX_MEMORY_CONSOLIDATION_BATCH_ITEMS,
 };
