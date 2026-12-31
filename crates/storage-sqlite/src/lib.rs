@@ -15,15 +15,16 @@ use astra_core::{
     MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery, MemorySearchResult,
     MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
     MemoryVectorSearchResult, MemoryVectorStore, MessageId, MessageListQuery,
-    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery, Session,
-    SessionId, SessionListQuery, SessionStatus, SessionStore, SupersedeMemoryRequest,
-    ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
-    ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
-    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
-    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger,
-    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
-    ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest,
-    RejectMemoryReviewRequest, SubmitMemoryReviewRequest, MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
+    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery,
+    RejectMemoryReviewRequest, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
+    SubmitMemoryReviewRequest, SupersedeMemoryRequest, ToolApprovalDecision,
+    ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
+    ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
+    ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
+    ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
+    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, ToolResultCheckpoint,
+    TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS,
+    MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -1215,9 +1216,9 @@ async fn reserve_memory_review_writer(
 ) -> Result<()> {
     sqlx::query("UPDATE memory_review_candidates SET version = version WHERE candidate_id = ?1")
         .bind(candidate_id.as_str())
-    .execute(&mut **transaction)
-    .await
-    .context("failed to reserve memory review writer")?;
+        .execute(&mut **transaction)
+        .await
+        .context("failed to reserve memory review writer")?;
     Ok(())
 }
 
@@ -5805,12 +5806,10 @@ mod tests {
         assert_eq!(candidate.status, MemoryReviewStatus::Pending);
         assert_eq!(candidate.version, 1);
 
-        let before_approval = MemoryStore::get_memory(
-            &store,
-            MemoryId::new("review-memory-approved").unwrap(),
-        )
-        .await
-        .unwrap();
+        let before_approval =
+            MemoryStore::get_memory(&store, MemoryId::new("review-memory-approved").unwrap())
+                .await
+                .unwrap();
         assert!(before_approval.is_none());
         let lexical_before = MemoryStore::search_memories(
             &store,
@@ -5913,15 +5912,13 @@ mod tests {
             Some("Source is insufficiently reliable.")
         );
         assert!(rejected.approved_memory.is_none());
-        assert!(
-            MemoryStore::get_memory(
-                &store,
-                MemoryId::new("review-memory-rejected").unwrap(),
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
+        let rejected_memory = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("review-memory-rejected").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(rejected_memory.is_none());
         let retry = MemoryReviewStore::reject_memory_review(&store, request)
             .await
             .unwrap();
@@ -5930,7 +5927,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn review_version_conflict_keeps_candidate_pending_and_direct_create_cannot_bypass_queue() {
+    async fn review_version_conflict_keeps_candidate_pending_and_direct_create_cannot_bypass_queue()
+    {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
         MemoryReviewStore::submit_memory_review(
@@ -5981,15 +5979,13 @@ mod tests {
         .unwrap();
         assert_eq!(saved.status, MemoryReviewStatus::Pending);
         assert_eq!(saved.version, 1);
-        assert!(
-            MemoryStore::get_memory(
-                &store,
-                MemoryId::new("review-memory-conflict").unwrap(),
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
+        let conflicted_memory = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("review-memory-conflict").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(conflicted_memory.is_none());
         store.close().await;
     }
 
