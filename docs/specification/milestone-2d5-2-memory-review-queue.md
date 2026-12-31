@@ -78,3 +78,13 @@ GitHub Actions run #52896270472, Rust 1.100.1:
 
 [Successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52896270472).
 
+
+
+## Schema v11 follow-up
+
+Milestone 2D.5.3 extends the review record with
+\`consolidation_sources_json TEXT NOT NULL DEFAULT '[]'\`. Existing schema v10
+review candidates migrate without data loss and decode with an empty source
+list. Consolidation proposals persist source snapshots and evidence in this
+field; normal memory reviews remain unchanged.
+

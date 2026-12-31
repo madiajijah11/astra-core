@@ -396,7 +396,8 @@ separate implementation slices.
 Durable memory vectors were introduced in SQLite schema v8 and remain bound to
 exact provider/model/vector-space identity and a SHA-256 digest of the memory
 content. Schema v9 added explicit memory graph relationships; schema v10 adds
-the durable memory review queue.
+the durable memory review queue; schema v11 adds source snapshots for reviewed
+memory consolidation proposals.
 Semantic retrieval excludes stale vectors and enforces the same namespace,
 active-status, and expiry boundaries as lexical recall. The current SQLite
 semantic search is an exact scan; a vector index is a later optimization.
@@ -434,3 +435,25 @@ memory. Review decisions use optimistic versions and stable idempotency.
 The core MemoryReviewEngine validates requests and results; it does not
 authenticate reviewers or expose an HTTP endpoint by itself.
 
+
+
+### Memory deduplication and consolidation
+
+The provider-neutral \`MemoryDeduplicationEngine\` analyzes a bounded candidate
+pool using normalized exact-content matches, lexical Jaccard similarity, and
+optional semantic similarity supplied from a compatible embedding search.
+It reports evidence and never mutates active memories. Archived, expired,
+cross-namespace, and (by default) cross-kind candidates are excluded.
+
+A selected group can become a \`MemoryConsolidationPlan\`. The review candidate
+persists each source memory's ID, expected version, content SHA-256, namespace,
+kind, provenance, timestamps, and duplicate evidence. Schema v11 adds the
+serialized source snapshots while defaulting legacy review rows to an empty
+source list.
+
+Approval rechecks every source snapshot inside the SQLite transaction. It
+creates the replacement memory, adds \`DerivedFrom\` and \`Supersedes\` lineage
+relationships, archives every source, and marks the review approved atomically.
+A changed or missing source aborts the entire transaction. Rejection leaves
+all source memories active. Original source records are retained as archived
+history; consolidation never hard-deletes them.

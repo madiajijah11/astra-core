@@ -494,3 +494,44 @@ SQLite schema v10 adds CHECK constraints, one-pending-candidate-per-memory
 partial unique index, and stable status/submission queue index. Migration from
 v9 to v10 is transactional and preserves existing memory relations and data.
 
+
+
+## ADR-020: Memory consolidation is proposal-first and approval-atomic
+
+Status: Accepted for Milestone 2D.5.3
+
+Duplicate detection is analysis-only. The core evaluates a bounded candidate
+pool using normalized exact-content matching, lexical Jaccard similarity, and
+optional semantic similarity supplied by a caller using a compatible embedding
+space. The detector returns inspectable reason codes and similarity evidence.
+It does not write to memory storage.
+
+A consolidation plan is explicit about its sources. Each selected source carries
+its memory ID, expected version, SHA-256 content digest, namespace, kind,
+provenance, timestamps, and duplicate evidence. A plan is submitted through the
+existing MemoryReviewStore review gate; ordinary review candidates carry an
+empty source list.
+
+SQLite schema v11 stores consolidation source snapshots in
+\`consolidation_sources_json\`. The migration from v10 is additive and defaults
+existing review candidates to an empty list. Earlier schema versions migrate
+through v10 and then v11.
+
+Approval revalidates each source against its live row inside one SQLite
+transaction. The source must still be active and match the expected version,
+content digest, namespace, kind, provenance, and timestamps; it must not have
+expired by the decision timestamp. The transaction inserts the replacement
+memory and tags, creates deterministic \`DerivedFrom\` and \`Supersedes\`
+relationships from the replacement to each source, archives each source with
+a version increment, and marks the candidate Approved. Any mismatch or write
+failure rolls back all effects.
+
+Rejection never creates the replacement and never changes source memories.
+The old records remain available as archived history and retain their original
+content and provenance. No hard deletion is performed.
+
+This slice does not automatically generate or rewrite proposed content, choose
+which candidates should be merged, authenticate reviewers, or expose review
+operations over HTTP. Candidate retrieval and embedding generation remain
+caller-owned. Human approval is required before consolidation mutates lifecycle
+state.
