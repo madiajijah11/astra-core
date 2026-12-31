@@ -4,8 +4,8 @@ use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
     memory_content_sha256, memory_query_terms, MemoryDeduplicationEngine,
-    MemoryDeduplicationRequest, MemoryId, MemoryMaintenanceCandidateSource,
-    MemoryNamespace, MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
+    MemoryDeduplicationRequest, MemoryId, MemoryMaintenanceCandidateSource, MemoryNamespace,
+    MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
