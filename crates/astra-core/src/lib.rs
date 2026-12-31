@@ -24,7 +24,9 @@ pub use agent::{
     ModelRequest, ModelResponse, ModelRoute, ModelStreamEvent, ModelToolCall, ModelToolCallDelta,
     ModelToolDefinition, ModelToolExchange, ModelToolResult, TokenUsage,
 };
-pub use config::{ApiConfig, AstraConfig, ObservabilityConfig, RuntimeConfig};
+pub use config::{
+    ApiConfig, AstraConfig, MemoryMaintenanceConfig, ObservabilityConfig, RuntimeConfig,
+};
 pub use conversation::{
     ConversationEventStream, ConversationRequest, ConversationResponse, ConversationService,
     ConversationServiceConfig, ConversationStreamEvent,

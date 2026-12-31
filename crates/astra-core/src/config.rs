@@ -7,6 +7,7 @@ use std::{fs, net::SocketAddr, path::Path};
 pub struct AstraConfig {
     pub runtime: RuntimeConfig,
     pub api: ApiConfig,
+    pub memory_maintenance: MemoryMaintenanceConfig,
     pub observability: ObservabilityConfig,
 }
 
@@ -22,6 +23,41 @@ pub struct RuntimeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ApiConfig {
     pub bind_addr: String,
+}
+
+/// Optional native maintenance service settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryMaintenanceConfig {
+    pub enabled: bool,
+    pub database_path: String,
+    pub schedule_id: String,
+    pub worker_id: String,
+    pub poll_interval_ms: u64,
+    pub interval_ms: u64,
+    pub batch_size: u32,
+    pub max_candidates_per_memory: u32,
+    pub max_sources_per_plan: u32,
+    pub lease_ttl_ms: u64,
+    pub max_attempts: u32,
+}
+
+impl Default for MemoryMaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            database_path: "data/astra.sqlite".into(),
+            schedule_id: "memory-maintenance-default".into(),
+            worker_id: "astra-api".into(),
+            poll_interval_ms: 15_000,
+            interval_ms: 86_400_000,
+            batch_size: 25,
+            max_candidates_per_memory: 20,
+            max_sources_per_plan: 5,
+            lease_ttl_ms: 60_000,
+            max_attempts: 3,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -90,6 +126,45 @@ impl AstraConfig {
             bail!("observability.log_filter must not be empty");
         }
 
+        if self.memory_maintenance.enabled {
+            let maintenance = &self.memory_maintenance;
+            if maintenance.database_path.trim().is_empty() {
+                bail!("memory_maintenance.database_path must not be empty when enabled");
+            }
+            for (field, value) in [
+                ("schedule_id", maintenance.schedule_id.as_str()),
+                ("worker_id", maintenance.worker_id.as_str()),
+            ] {
+                if value.trim().is_empty()
+                    || value != value.trim()
+                    || value.len() > 100
+                    || value.chars().any(char::is_control)
+                {
+                    bail!("memory_maintenance.{field} is invalid");
+                }
+            }
+            if !(100..=3_600_000).contains(&maintenance.poll_interval_ms) {
+                bail!("memory_maintenance.poll_interval_ms must be between 100 and 3600000");
+            }
+            if !(1_000..=2_592_000_000).contains(&maintenance.interval_ms) {
+                bail!("memory_maintenance.interval_ms is outside the supported range");
+            }
+            if !(1..=100).contains(&maintenance.batch_size)
+                || !(1..=100).contains(&maintenance.max_candidates_per_memory)
+            {
+                bail!("memory_maintenance batch or candidate limit is outside the supported range");
+            }
+            if !(2..=10).contains(&maintenance.max_sources_per_plan) {
+                bail!("memory_maintenance.max_sources_per_plan must be between 2 and 10");
+            }
+            if !(1_000..=86_400_000).contains(&maintenance.lease_ttl_ms) {
+                bail!("memory_maintenance.lease_ttl_ms is outside the supported range");
+            }
+            if !(1..=10).contains(&maintenance.max_attempts) {
+                bail!("memory_maintenance.max_attempts must be between 1 and 10");
+            }
+        }
+
         Ok(())
     }
 }
@@ -141,6 +216,42 @@ mod tests {
         };
 
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn maintenance_is_disabled_by_default_and_enabled_config_is_validated() {
+        let config = AstraConfig::default();
+        assert!(!config.memory_maintenance.enabled);
+        assert!(config.validate().is_ok());
+
+        let enabled: AstraConfig = toml::from_str(
+            r#"
+            [memory_maintenance]
+            enabled = true
+            database_path = "data/maintenance.sqlite"
+            schedule_id = "daily-memory"
+            worker_id = "api-worker"
+            poll_interval_ms = 5000
+            interval_ms = 86400000
+            batch_size = 25
+            max_candidates_per_memory = 20
+            max_sources_per_plan = 5
+            lease_ttl_ms = 60000
+            max_attempts = 3
+            "#,
+        )
+        .unwrap();
+        assert!(enabled.validate().is_ok());
+
+        let invalid = AstraConfig {
+            memory_maintenance: MemoryMaintenanceConfig {
+                enabled: true,
+                database_path: " ".into(),
+                ..MemoryMaintenanceConfig::default()
+            },
+            ..AstraConfig::default()
+        };
+        assert!(invalid.validate().is_err());
     }
 
     #[test]
