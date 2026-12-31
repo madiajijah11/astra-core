@@ -12,14 +12,13 @@ use astra_core::{
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
     MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
     MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
-    MemoryRelationKind, MemoryRelationStore,
-    MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery,
-    MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery, MemorySearchResult,
-    MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
-    MemoryVectorSearchResult, MemoryVectorStore, MessageId, MessageListQuery,
-    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery,
-    RejectMemoryReviewRequest, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
-    SubmitMemoryReviewRequest, SupersedeMemoryRequest, ToolApprovalDecision,
+    MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision,
+    MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery,
+    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession,
+    MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
+    MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
+    PendingTurnQuery, RejectMemoryReviewRequest, Session, SessionId, SessionListQuery, SessionStatus,
+    SessionStore, SubmitMemoryReviewRequest, SupersedeMemoryRequest, ToolApprovalDecision,
     ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
     ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
     ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
@@ -6350,10 +6349,9 @@ mod tests {
             assert_eq!(archived.provenance, source.provenance);
         }
 
-        let lineage =
-            MemoryRelationStore::list_memory_relations(&store, consolidated.id.clone())
-                .await
-                .unwrap();
+        let lineage = MemoryRelationStore::list_memory_relations(&store, consolidated.id.clone())
+            .await
+            .unwrap();
         assert_eq!(lineage.len(), 4);
         assert_eq!(
             lineage
@@ -6480,10 +6478,9 @@ mod tests {
         assert_eq!(changed.status, MemoryStatus::Active);
         assert_eq!(stable.version, sources[0].version);
         assert_eq!(changed.version, sources[1].version + 1);
-        let relations =
-            MemoryRelationStore::list_memory_relations(&store, sources[0].id.clone())
-                .await
-                .unwrap();
+        let relations = MemoryRelationStore::list_memory_relations(&store, sources[0].id.clone())
+            .await
+            .unwrap();
         assert!(relations.is_empty());
         store.close().await;
     }
@@ -6552,15 +6549,13 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(
-            MemoryStore::get_memory(
-                &store,
-                MemoryId::new("consolidation-rejected-memory").unwrap(),
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
+        assert!(MemoryStore::get_memory(
+            &store,
+            MemoryId::new("consolidation-rejected-memory").unwrap(),
+        )
+        .await
+        .unwrap()
+        .is_none());
         for source in sources {
             let saved = MemoryStore::get_memory(&store, source.id)
                 .await
