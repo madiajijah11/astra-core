@@ -4,7 +4,7 @@ use astra_core::{
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
     MemoryInterchangeBundle, MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin,
     MemoryRelationStore, MemoryScanStore, MemoryStore, MemoryWritePolicy,
-    MemoryInterchangeBundle as InterchangeBundle, ObsidianMemoryNote,
+    ObsidianMemoryNote,
     PendingTurnQuery, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
     MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
@@ -401,7 +401,7 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             let bundle = read_import(format, &input).await?;
             let store = open_store(&database_path).await?;
             let interop = build_interoperability_engine(store.clone(), target_shared);
-            let target = import_target(source_key, agent_id, target_shared);
+            let target = import_target(source_key, agent_id, target_shared)?;
             let plan = interop.plan_import(&bundle, target).await?;
             print_import_plan(&plan);
             println!("Preview only: no database writes were performed.");
@@ -468,16 +468,17 @@ fn import_target(
     source_key: String,
     agent_id: String,
     target_shared: bool,
-) -> MemoryImportTarget {
-    MemoryImportTarget {
+) -> Result<MemoryImportTarget> {
+    let namespace = if target_shared {
+        MemoryNamespace::Shared
+    } else {
+        MemoryNamespace::agent(agent_id.clone())?
+    };
+    Ok(MemoryImportTarget {
         source_key,
         agent_id,
-        namespace: if target_shared {
-            MemoryNamespace::Shared
-        } else {
-            MemoryNamespace::agent(agent_id).expect("CLI agent ID must be validated by planner")
-        },
-    }
+        namespace,
+    })
 }
 
 async fn write_export(
