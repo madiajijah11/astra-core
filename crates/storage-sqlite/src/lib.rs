@@ -11,7 +11,9 @@ use astra_core::{
     ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
     ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest, MemoryEmbedding,
     MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord,
-    MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemorySearchQuery,
+    ApproveMemoryReviewRequest, MemoryRelation, MemoryRelationId, MemoryRelationKind,
+    MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
+    MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery,
     MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession,
     MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
     MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
@@ -1155,6 +1157,71 @@ fn memory_embedding_from_row(row: SqliteRow) -> Result<MemoryEmbedding> {
     };
     embedding.validate()?;
     Ok(embedding)
+}
+
+fn memory_review_candidate_from_row(row: SqliteRow) -> Result<MemoryReviewCandidate> {
+    let namespace_kind: String = row.try_get("namespace_kind")?;
+    let agent_id: Option<String> = row.try_get("agent_id")?;
+    let namespace = match (namespace_kind.as_str(), agent_id) {
+        ("shared", None) => MemoryNamespace::Shared,
+        ("agent", Some(agent_id)) => MemoryNamespace::agent(agent_id)?,
+        _ => bail!("SQLite memory review namespace fields are inconsistent"),
+    };
+    let tags_json: String = row.try_get("tags_json")?;
+    let tags: Vec<String> =
+        serde_json::from_str(&tags_json).context("SQLite memory review tags JSON is invalid")?;
+    let memory = NewMemory {
+        id: MemoryId::new(row.try_get::<String, _>("memory_id")?)?,
+        namespace,
+        kind: memory_kind_from_db(&row.try_get::<String, _>("kind")?)?,
+        title: row.try_get("title")?,
+        content: row.try_get("content")?,
+        tags,
+        provenance: MemoryProvenance {
+            origin: memory_origin_from_db(&row.try_get::<String, _>("provenance_origin")?)?,
+            reference: row.try_get("provenance_reference")?,
+        },
+        confidence: u8::try_from(row.try_get::<i64, _>("confidence")?)
+            .context("SQLite review confidence is out of range")?,
+        importance: u8::try_from(row.try_get::<i64, _>("importance")?)
+            .context("SQLite review importance is out of range")?,
+        created_at_ms: row.try_get("created_at_ms")?,
+        expires_at_ms: row.try_get("expires_at_ms")?,
+    };
+    let candidate = MemoryReviewCandidate {
+        id: MemoryReviewId::new(row.try_get::<String, _>("candidate_id")?)?,
+        memory,
+        status: MemoryReviewStatus::from_db_str(&row.try_get::<String, _>("status")?)?,
+        submitted_at_ms: row.try_get("submitted_at_ms")?,
+        reviewed_at_ms: row.try_get("reviewed_at_ms")?,
+        reviewer_id: row.try_get("reviewer_id")?,
+        rejection_reason: row.try_get("rejection_reason")?,
+        version: u64::try_from(row.try_get::<i64, _>("version")?)
+            .context("SQLite memory review version is out of range")?,
+    };
+    candidate.validate()?;
+    Ok(candidate)
+}
+
+const MEMORY_REVIEW_COLUMNS: &str = "
+    candidate_id, memory_id, namespace_kind, agent_id, kind, title, content,
+    tags_json, provenance_origin, provenance_reference, confidence, importance,
+    created_at_ms, expires_at_ms, status, submitted_at_ms, reviewed_at_ms,
+    reviewer_id, rejection_reason, version
+";
+
+async fn reserve_memory_review_writer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    candidate_id: &MemoryReviewId,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE memory_review_candidates SET version = version WHERE candidate_id = ?1",
+    )
+    .bind(candidate_id.as_str())
+    .execute(&mut **transaction)
+    .await
+    .context("failed to reserve memory review writer")?;
+    Ok(())
 }
 
 fn memory_relation_from_row(row: SqliteRow) -> Result<MemoryRelation> {
@@ -4699,6 +4766,383 @@ impl MemoryRelationStore for SqliteSessionStore {
             relation,
             archived_memory,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryReviewStore for SqliteSessionStore {
+    async fn submit_memory_review(
+        &self,
+        request: SubmitMemoryReviewRequest,
+    ) -> Result<MemoryReviewCandidate> {
+        let request = request.normalized()?;
+        let candidate = MemoryReviewCandidate {
+            id: request.id,
+            memory: request.memory,
+            status: MemoryReviewStatus::Pending,
+            submitted_at_ms: request.submitted_at_ms,
+            reviewed_at_ms: None,
+            reviewer_id: None,
+            rejection_reason: None,
+            version: 1,
+        };
+        candidate.validate()?;
+        let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
+        let tags_json = serde_json::to_string(&candidate.memory.tags)
+            .context("failed to serialize memory review tags")?;
+
+        let mut transaction = self.pool.begin().await?;
+        // Serialize submission against other submissions and direct memory writes.
+        sqlx::query("UPDATE memories SET version = version WHERE memory_id = ?1")
+            .bind(candidate.memory.id.as_str())
+            .execute(&mut *transaction)
+            .await
+            .context("failed to reserve memory ID for review submission")?;
+
+        let existing = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(candidate.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to check existing memory review candidate")?;
+        if let Some(row) = existing {
+            let saved = memory_review_candidate_from_row(row)?;
+            if saved.memory != candidate.memory || saved.submitted_at_ms != candidate.submitted_at_ms {
+                bail!(
+                    "memory review ID '{}' is already bound to different candidate data",
+                    candidate.id
+                );
+            }
+            transaction.commit().await?;
+            return Ok(saved);
+        }
+
+        let existing_memory: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)",
+        )
+        .bind(candidate.memory.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("failed to check existing memory before review submission")?;
+        if existing_memory {
+            bail!(
+                "memory '{}' already exists; submit a distinct memory ID for review",
+                candidate.memory.id
+            );
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO memory_review_candidates (
+                candidate_id, memory_id, namespace_kind, agent_id, kind, title, content,
+                tags_json, provenance_origin, provenance_reference, confidence, importance,
+                created_at_ms, expires_at_ms, status, submitted_at_ms, reviewed_at_ms,
+                reviewer_id, rejection_reason, version
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, 'pending', ?15, NULL, NULL, NULL, 1
+            )
+            "#,
+        )
+        .bind(candidate.id.as_str())
+        .bind(candidate.memory.id.as_str())
+        .bind(namespace_kind)
+        .bind(agent_id)
+        .bind(memory_kind_to_db(candidate.memory.kind))
+        .bind(candidate.memory.title.as_deref())
+        .bind(&candidate.memory.content)
+        .bind(tags_json)
+        .bind(memory_origin_to_db(candidate.memory.provenance.origin))
+        .bind(candidate.memory.provenance.reference.as_deref())
+        .bind(i64::from(candidate.memory.confidence))
+        .bind(i64::from(candidate.memory.importance))
+        .bind(candidate.memory.created_at_ms)
+        .bind(candidate.memory.expires_at_ms)
+        .bind(candidate.submitted_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("memory review candidate already exists or violates SQLite constraints")?;
+
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory review submission")?;
+        Ok(candidate)
+    }
+
+    async fn get_memory_review(
+        &self,
+        id: MemoryReviewId,
+    ) -> Result<Option<MemoryReviewCandidate>> {
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to read memory review candidate")?;
+        row.map(memory_review_candidate_from_row).transpose()
+    }
+
+    async fn list_memory_reviews(
+        &self,
+        query: MemoryReviewListQuery,
+    ) -> Result<Vec<MemoryReviewCandidate>> {
+        query.validate()?;
+        let status = query.status.unwrap_or(MemoryReviewStatus::Pending);
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates
+             WHERE status = ?1
+             ORDER BY submitted_at_ms ASC, candidate_id ASC
+             LIMIT ?2"
+        ))
+        .bind(status.as_db_str())
+        .bind(i64::from(query.limit))
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list memory review candidates")?;
+        rows.into_iter()
+            .map(memory_review_candidate_from_row)
+            .collect()
+    }
+
+    async fn approve_memory_review(
+        &self,
+        request: ApproveMemoryReviewRequest,
+    ) -> Result<MemoryReviewDecision> {
+        request.validate()?;
+        let expected_version = i64::try_from(request.expected_version)
+            .context("memory review expected version exceeds SQLite integer range")?;
+        if expected_version == i64::MAX {
+            bail!("memory review version cannot be incremented beyond SQLite integer range");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        reserve_memory_review_writer(&mut transaction, &request.id).await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(request.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to read memory review candidate before approval")?
+        .with_context(|| format!("memory review '{}' does not exist", request.id))?;
+        let candidate = memory_review_candidate_from_row(row)?;
+
+        if candidate.status == MemoryReviewStatus::Approved {
+            if candidate.reviewer_id.as_deref() != Some(request.reviewer_id.as_str())
+                || candidate.reviewed_at_ms != Some(request.reviewed_at_ms)
+            {
+                bail!(
+                    "memory review '{}' was already approved with different decision metadata",
+                    request.id
+                );
+            }
+            let memory_row = sqlx::query(&format!(
+                "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+            ))
+            .bind(candidate.memory.id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read approved memory on review retry")?
+            .with_context(|| "approved memory is missing")?;
+            let tags = memory_tags_for_id_tx(&mut transaction, candidate.memory.id.as_str()).await?;
+            let approved_memory = memory_from_row(memory_row, tags)?;
+            let decision = MemoryReviewDecision {
+                candidate,
+                approved_memory: Some(approved_memory),
+            };
+            decision.validate()?;
+            transaction.commit().await?;
+            return Ok(decision);
+        }
+        if candidate.status != MemoryReviewStatus::Pending {
+            bail!("rejected memory review cannot be approved");
+        }
+        if candidate.version != request.expected_version {
+            bail!(
+                "memory review '{}' version conflict: expected {}, current {}",
+                request.id,
+                request.expected_version,
+                candidate.version
+            );
+        }
+        if request.reviewed_at_ms < candidate.submitted_at_ms {
+            bail!("memory review decision timestamp precedes candidate submission");
+        }
+
+        let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
+        sqlx::query(
+            r#"
+            INSERT INTO memories (
+                memory_id, namespace_kind, agent_id, kind, title, content,
+                provenance_origin, provenance_reference, confidence, importance,
+                status, created_at_ms, updated_at_ms, expires_at_ms, version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', ?11, ?11, ?12, 1)
+            "#,
+        )
+        .bind(candidate.memory.id.as_str())
+        .bind(namespace_kind)
+        .bind(agent_id)
+        .bind(memory_kind_to_db(candidate.memory.kind))
+        .bind(candidate.memory.title.as_deref())
+        .bind(&candidate.memory.content)
+        .bind(memory_origin_to_db(candidate.memory.provenance.origin))
+        .bind(candidate.memory.provenance.reference.as_deref())
+        .bind(i64::from(candidate.memory.confidence))
+        .bind(i64::from(candidate.memory.importance))
+        .bind(candidate.memory.created_at_ms)
+        .bind(candidate.memory.expires_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("approved memory ID already exists or memory fields violate SQLite constraints")?;
+        insert_memory_tags(
+            &mut transaction,
+            candidate.memory.id.as_str(),
+            &candidate.memory.tags,
+        )
+        .await?;
+
+        let updated = sqlx::query(
+            "UPDATE memory_review_candidates
+             SET status = 'approved', reviewed_at_ms = ?3, reviewer_id = ?4, version = 2
+             WHERE candidate_id = ?1 AND version = ?2 AND status = 'pending'",
+        )
+        .bind(candidate.id.as_str())
+        .bind(expected_version)
+        .bind(request.reviewed_at_ms)
+        .bind(&request.reviewer_id)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to mark memory review as approved")?;
+        if updated.rows_affected() != 1 {
+            bail!("memory review changed while approval was being committed");
+        }
+
+        let candidate_row = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(candidate.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("approved memory review disappeared before commit")?;
+        let approved_candidate = memory_review_candidate_from_row(candidate_row)?;
+
+        let memory_row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
+        .bind(candidate.memory.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("approved memory disappeared before commit")?;
+        let tags = memory_tags_for_id_tx(&mut transaction, candidate.memory.id.as_str()).await?;
+        let approved_memory = memory_from_row(memory_row, tags)?;
+
+        let decision = MemoryReviewDecision {
+            candidate: approved_candidate,
+            approved_memory: Some(approved_memory),
+        };
+        decision.validate()?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory approval")?;
+        Ok(decision)
+    }
+
+    async fn reject_memory_review(
+        &self,
+        request: RejectMemoryReviewRequest,
+    ) -> Result<MemoryReviewDecision> {
+        request.validate()?;
+        let expected_version = i64::try_from(request.expected_version)
+            .context("memory review expected version exceeds SQLite integer range")?;
+        if expected_version == i64::MAX {
+            bail!("memory review version cannot be incremented beyond SQLite integer range");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        reserve_memory_review_writer(&mut transaction, &request.id).await?;
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(request.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to read memory review candidate before rejection")?
+        .with_context(|| format!("memory review '{}' does not exist", request.id))?;
+        let candidate = memory_review_candidate_from_row(row)?;
+
+        if candidate.status == MemoryReviewStatus::Rejected {
+            if candidate.reviewer_id.as_deref() != Some(request.reviewer_id.as_str())
+                || candidate.reviewed_at_ms != Some(request.reviewed_at_ms)
+                || candidate.rejection_reason.as_deref() != Some(request.reason.as_str())
+            {
+                bail!(
+                    "memory review '{}' was already rejected with different decision metadata",
+                    request.id
+                );
+            }
+            let decision = MemoryReviewDecision {
+                candidate,
+                approved_memory: None,
+            };
+            decision.validate()?;
+            transaction.commit().await?;
+            return Ok(decision);
+        }
+        if candidate.status != MemoryReviewStatus::Pending {
+            bail!("approved memory review cannot be rejected");
+        }
+        if candidate.version != request.expected_version {
+            bail!(
+                "memory review '{}' version conflict: expected {}, current {}",
+                request.id,
+                request.expected_version,
+                candidate.version
+            );
+        }
+        if request.reviewed_at_ms < candidate.submitted_at_ms {
+            bail!("memory review decision timestamp precedes candidate submission");
+        }
+
+        let updated = sqlx::query(
+            "UPDATE memory_review_candidates
+             SET status = 'rejected', reviewed_at_ms = ?3, reviewer_id = ?4,
+                 rejection_reason = ?5, version = 2
+             WHERE candidate_id = ?1 AND version = ?2 AND status = 'pending'",
+        )
+        .bind(candidate.id.as_str())
+        .bind(expected_version)
+        .bind(request.reviewed_at_ms)
+        .bind(&request.reviewer_id)
+        .bind(&request.reason)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to mark memory review as rejected")?;
+        if updated.rows_affected() != 1 {
+            bail!("memory review changed while rejection was being committed");
+        }
+
+        let candidate_row = sqlx::query(&format!(
+            "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
+        ))
+        .bind(candidate.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("rejected memory review disappeared before commit")?;
+        let rejected_candidate = memory_review_candidate_from_row(candidate_row)?;
+        let decision = MemoryReviewDecision {
+            candidate: rejected_candidate,
+            approved_memory: None,
+        };
+        decision.validate()?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory rejection")?;
+        Ok(decision)
     }
 }
 
