@@ -240,7 +240,6 @@ mod tests {
     use super::*;
     use crate::{
         ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-        MAX_DEDUPLICATION_CANDIDATES,
         MemoryReviewDecision, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
         NewMemory, RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
@@ -505,7 +504,7 @@ mod tests {
 
     #[test]
     fn rejects_batches_that_exceed_the_total_candidate_budget() {
-        let candidates = (0..MAX_DEDUPLICATION_CANDIDATES)
+        let candidates = (0..crate::MAX_DEDUPLICATION_CANDIDATES)
             .map(|index| record(&format!("source-{index}"), "Astra memory source."))
             .collect::<Vec<_>>();
         let request = run_request(
