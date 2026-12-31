@@ -566,8 +566,9 @@ The workflow never mutates active memories. It submits proposals only. The
 existing explicit review/approval process remains responsible for activation,
 source revalidation, lineage creation, and archival.
 
-This is an invocation-driven runner, not a scheduler service. It creates no
-background task or timer and owns no durable scan cursor/checkpoint. A future
-scheduler can call the runner at its configured cadence using stable run IDs.
-Full-store enumeration, incremental cursors, scheduler leases, and schedule
-configuration are deferred until the native scheduler milestone.
+At the time ADR-021 was accepted, this was an invocation-driven runner.
+Milestone 2D.5.5 subsequently adds a separate native maintenance scheduler
+that invokes this workflow with stable persisted run IDs. The scheduler owns
+bounded full-store enumeration, durable cursor checkpoints, schedule cadence,
+retry state, worker leases, and fencing tokens. The workflow itself remains
+invocation-driven and continues to own no timers or background tasks.

@@ -475,7 +475,12 @@ transaction. The runner does not mutate active memories. Approval remains
 explicit and uses the atomic source validation/lineage/archive transaction
 described above.
 
-The runner is invocation-driven, not a background scheduler. Candidate
-retrieval and embedding generation are supplied by the caller; periodic
-scheduling, cursor-based full-store scanning, and scheduler-owned checkpoints
-remain future work.
+The workflow is now driven by the native maintenance scheduler described
+in [Milestone 2D.5.5](docs/specification/milestone-2d5-5-native-memory-maintenance-runtime.md).
+SQLite schema v12 persists schedule definitions, run state, scan cursors,
+retry metadata, and fenced worker leases. The API can run the scheduler as a
+runtime-managed task when `[memory_maintenance].enabled = true`; it is disabled
+by default. The SQLite candidate source performs bounded lexical retrieval and
+submits proposals to the review queue. It does not mutate active memories.
+Semantic candidate retrieval, reviewer authentication, and review HTTP routes
+remain outside this milestone.

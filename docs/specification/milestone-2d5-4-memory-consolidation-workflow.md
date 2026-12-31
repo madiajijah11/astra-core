@@ -74,3 +74,10 @@ GitHub Actions run #52923517726, Rust 1.100.1:
 
 [Successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52923517726).
 
+
+## Follow-up
+
+The scheduler and runtime integration were delivered separately in
+[Milestone 2D.5.5](milestone-2d5-5-native-memory-maintenance-runtime.md).
+This preserves the separation between the invocation-driven workflow and the
+service that schedules it.
