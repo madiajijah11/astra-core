@@ -500,6 +500,17 @@ async fn write_export(
             write_new_file(output, content.as_bytes()).await?;
         }
         MemoryFormatArg::Obsidian => {
+            match tokio::fs::symlink_metadata(output).await {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("refusing to export into a symlinked Obsidian directory");
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    bail!("Obsidian export destination must be a directory");
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
             tokio::fs::create_dir_all(output).await?;
             let notes = MemoryInteroperabilityEngine::to_obsidian_notes(bundle)?;
             for note in notes {
@@ -522,6 +533,10 @@ async fn read_import(format: MemoryFormatArg, input: &Path) -> Result<MemoryInte
             MemoryInterchangeBundle::from_json(&content)
         }
         MemoryFormatArg::Obsidian => {
+            let metadata = tokio::fs::symlink_metadata(input).await?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                bail!("Obsidian import root must be a real directory, not a symlink");
+            }
             let mut notes = Vec::new();
             let mut total_bytes = 0_usize;
             collect_markdown_notes(input, input, &mut notes, &mut total_bytes).await?;
