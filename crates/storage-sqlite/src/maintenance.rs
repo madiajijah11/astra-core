@@ -4,7 +4,7 @@ use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
     memory_content_sha256, memory_query_terms, MemoryDeduplicationEngine,
-    MemoryDeduplicationRequest, MemoryId, MemoryKind, MemoryMaintenanceCandidateSource,
+    MemoryDeduplicationRequest, MemoryId, MemoryMaintenanceCandidateSource,
     MemoryNamespace, MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
 };
 use async_trait::async_trait;
@@ -156,7 +156,7 @@ impl MemoryMaintenanceCandidateSource for SqliteMemoryMaintenanceCandidateSource
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{MemoryOrigin, MemoryProvenance};
+    use astra_core::{MemoryKind, MemoryOrigin, MemoryProvenance};
     use tempfile::TempDir;
 
     async fn open_store(directory: &TempDir) -> Arc<SqliteSessionStore> {
