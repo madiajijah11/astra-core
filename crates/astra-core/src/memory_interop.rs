@@ -9,7 +9,7 @@ use crate::{
     AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId, MemoryKind,
     MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelationId,
     MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore, MemoryStatus,
-    NewMemory, MAX_MEMORY_CONTENT_BYTES, NewMemoryRelation,
+    NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
