@@ -10,25 +10,25 @@ use astra_core::{
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
-    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind,
     MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode, MemoryMaintenanceLease,
-    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceStore, MemoryScanQuery,
-    MemoryScanStore,
-    MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
-    MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision,
-    MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
-    MemorySearchQuery, MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
-    MemorySupersession, MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore,
-    MessageId, MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
-    PendingTurnQuery, RejectMemoryReviewRequest, Session, SessionId, SessionListQuery,
-    SessionStatus, SessionStore, SubmitMemoryReviewRequest, SupersedeMemoryRequest,
-    ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
-    ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
-    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
-    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger,
-    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
-    ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest,
-    MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
+    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceStore,
+    MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
+    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate,
+    MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus,
+    MemoryReviewStore, MemoryScanQuery, MemoryScanStore, MemorySearchQuery, MemorySearchResult,
+    MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
+    MemoryVectorSearchResult, MemoryVectorStore, MessageId, MessageListQuery,
+    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery,
+    RejectMemoryReviewRequest, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
+    SubmitMemoryReviewRequest, SupersedeMemoryRequest, ToolApprovalDecision,
+    ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
+    ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
+    ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
+    ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
+    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, ToolResultCheckpoint,
+    TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS,
+    MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -1088,19 +1088,23 @@ fn maintenance_checkpoint_from_row(row: SqliteRow) -> Result<MemoryMaintenanceCh
     let lease = MemoryMaintenanceLease {
         schedule_id: MemoryMaintenanceScheduleId::new(row.try_get::<String, _>("schedule_id")?)?,
         run_id: row.try_get("run_id")?,
-        owner_id: row.try_get::<Option<String>, _>("lease_owner_id")?
+        owner_id: row
+            .try_get::<Option<String>, _>("lease_owner_id")?
             .context("SQLite maintenance lease owner is missing")?,
         fencing_token: u64::try_from(row.try_get::<i64, _>("fencing_token")?)?,
-        acquired_at_ms: row.try_get::<Option<i64>, _>("lease_acquired_at_ms")?
+        acquired_at_ms: row
+            .try_get::<Option<i64>, _>("lease_acquired_at_ms")?
             .context("SQLite maintenance lease acquisition time is missing")?,
-        expires_at_ms: row.try_get::<Option<i64>, _>("lease_expires_at_ms")?
+        expires_at_ms: row
+            .try_get::<Option<i64>, _>("lease_expires_at_ms")?
             .context("SQLite maintenance lease expiry is missing")?,
     };
     let checkpoint = MemoryMaintenanceCheckpoint {
         lease,
         scheduled_for_ms: row.try_get("scheduled_for_ms")?,
         started_at_ms: row.try_get("started_at_ms")?,
-        cursor_after: row.try_get::<Option<String>, _>("cursor_after_memory_id")?
+        cursor_after: row
+            .try_get::<Option<String>, _>("cursor_after_memory_id")?
             .map(MemoryId::new)
             .transpose()?,
         processed_count: u64::try_from(row.try_get::<i64, _>("processed_count")?)?,
@@ -4926,7 +4930,10 @@ impl MemoryScanStore for SqliteSessionStore {
             let tags = memory_tags_for_id_tx(&mut transaction, &id).await?;
             records.push(memory_from_row(row, tags)?);
         }
-        transaction.commit().await.context("failed to finish memory scan")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to finish memory scan")?;
         Ok(records)
     }
 }
@@ -5211,7 +5218,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         .execute(&mut *transaction)
         .await
         .context("failed to create memory maintenance schedule")?;
-        transaction.commit().await.context("failed to commit memory maintenance schedule")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory maintenance schedule")?;
         Ok(schedule)
     }
 
@@ -5236,8 +5246,11 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         owner_id: String,
         now_ms: i64,
     ) -> Result<Option<MemoryMaintenanceCheckpoint>> {
-        if now_ms < 0 || owner_id.trim().is_empty() || owner_id != owner_id.trim()
-            || owner_id.len() > 128 || owner_id.chars().any(char::is_control)
+        if now_ms < 0
+            || owner_id.trim().is_empty()
+            || owner_id != owner_id.trim()
+            || owner_id.len() > 128
+            || owner_id.chars().any(char::is_control)
         {
             bail!("memory maintenance worker identity or timestamp is invalid");
         }
@@ -5302,7 +5315,8 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         let old_expiry: Option<i64> = row.try_get("lease_expires_at_ms")?;
         let retry_at: Option<i64> = row.try_get("next_attempt_at_ms")?;
 
-        if status == "completed" || status == "failed"
+        if status == "completed"
+            || status == "failed"
             || (status == "running" && old_expiry.is_some_and(|expiry| expiry > now_ms))
             || (status == "retry_wait" && retry_at.is_some_and(|retry| retry > now_ms))
         {
@@ -5333,12 +5347,15 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
             return Ok(None);
         }
 
-        let fencing_token = old_fence.checked_add(1)
+        let fencing_token = old_fence
+            .checked_add(1)
             .filter(|token| *token <= i64::MAX as u64)
             .context("memory maintenance fencing token overflow")?;
-        let attempt_count = attempts.checked_add(1)
+        let attempt_count = attempts
+            .checked_add(1)
             .context("memory maintenance attempt count overflow")?;
-        let lease_expiry = now_ms.checked_add(schedule.lease_ttl_ms)
+        let lease_expiry = now_ms
+            .checked_add(schedule.lease_ttl_ms)
             .context("memory maintenance lease expiry overflow")?;
         sqlx::query(
             "UPDATE memory_maintenance_runs
@@ -5363,7 +5380,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         .fetch_one(&mut *transaction)
         .await?;
         let checkpoint = maintenance_checkpoint_from_row(row)?;
-        transaction.commit().await.context("failed to commit maintenance lease claim")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit maintenance lease claim")?;
         Ok(Some(checkpoint))
     }
 
@@ -5405,8 +5425,12 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
             || checkpoint.processed_count < saved.processed_count
             || checkpoint.proposals_persisted < saved.proposals_persisted
             || checkpoint.skipped_without_duplicates < saved.skipped_without_duplicates
-            || checkpoint.skipped_with_insufficient_sources < saved.skipped_with_insufficient_sources
-            || checkpoint.cursor_after.as_ref().zip(saved.cursor_after.as_ref())
+            || checkpoint.skipped_with_insufficient_sources
+                < saved.skipped_with_insufficient_sources
+            || checkpoint
+                .cursor_after
+                .as_ref()
+                .zip(saved.cursor_after.as_ref())
                 .is_some_and(|(next, previous)| next <= previous)
         {
             bail!("memory maintenance checkpoint cannot regress or change run identity");
@@ -5434,7 +5458,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         if updated.rows_affected() != 1 {
             bail!("memory maintenance lease was lost while saving checkpoint");
         }
-        transaction.commit().await.context("failed to commit maintenance checkpoint")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit maintenance checkpoint")?;
         Ok(checkpoint)
     }
 
@@ -5459,7 +5486,8 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         let status: String = row.try_get("status")?;
         let fence: i64 = row.try_get("fencing_token")?;
         let owner: Option<String> = row.try_get("lease_owner_id")?;
-        if status != "running" || fence != i64::try_from(lease.fencing_token)?
+        if status != "running"
+            || fence != i64::try_from(lease.fencing_token)?
             || owner.as_deref() != Some(lease.owner_id.as_str())
         {
             bail!("memory maintenance worker lost its lease before completion");
@@ -5486,7 +5514,8 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         .bind(lease.schedule_id.as_str())
         .fetch_one(&mut *transaction)
         .await?;
-        let next_run = completed_at_ms.checked_add(interval)
+        let next_run = completed_at_ms
+            .checked_add(interval)
             .context("next maintenance run timestamp overflow")?;
         sqlx::query(
             "UPDATE memory_maintenance_schedules
@@ -5498,7 +5527,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         .bind(scheduled_for)
         .execute(&mut *transaction)
         .await?;
-        transaction.commit().await.context("failed to commit maintenance completion")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit maintenance completion")?;
         Ok(())
     }
 
@@ -5562,7 +5594,8 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
             .bind(lease.schedule_id.as_str())
             .fetch_one(&mut *transaction)
             .await?;
-            let next_run = failed_at_ms.checked_add(interval)
+            let next_run = failed_at_ms
+                .checked_add(interval)
                 .context("next maintenance run timestamp overflow")?;
             sqlx::query(
                 "UPDATE memory_maintenance_schedules
@@ -5575,7 +5608,10 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
             .execute(&mut *transaction)
             .await?;
         }
-        transaction.commit().await.context("failed to commit maintenance failure")?;
+        transaction
+            .commit()
+            .await
+            .context("failed to commit maintenance failure")?;
         Ok(())
     }
 }
