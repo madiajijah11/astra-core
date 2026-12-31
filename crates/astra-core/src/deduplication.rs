@@ -10,6 +10,7 @@ use crate::{
     MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_DEDUPLICATION_CANDIDATES: usize = MAX_MEMORY_SEARCH_RESULTS as usize;
@@ -60,7 +61,8 @@ impl MemoryDeduplicationPolicy {
 }
 
 /// Why a record was considered a possible duplicate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryDuplicateReason {
     ExactContent,
     LexicalNearDuplicate,
@@ -215,9 +217,7 @@ impl MemoryDeduplicationReport {
                         source_id
                     )
                 })?;
-            sources.push(MemoryConsolidationSourceSnapshot::from_memory(
-                &matched.memory,
-            )?);
+            sources.push(MemoryConsolidationSourceSnapshot::from_match(matched)?);
             evidence.push(matched.clone());
         }
 
@@ -234,7 +234,7 @@ impl MemoryDeduplicationReport {
 
 /// Immutable source snapshot carried forward for optimistic consolidation
 /// approval. The source record itself remains stored and unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryConsolidationSourceSnapshot {
     pub memory_id: MemoryId,
     pub expected_version: u64,
@@ -244,23 +244,33 @@ pub struct MemoryConsolidationSourceSnapshot {
     pub provenance: MemoryProvenance,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    pub content_similarity: f32,
+    pub title_similarity: f32,
+    pub tag_similarity: f32,
+    pub semantic_similarity: Option<f32>,
+    pub reasons: Vec<MemoryDuplicateReason>,
 }
 
 impl MemoryConsolidationSourceSnapshot {
-    pub fn from_memory(memory: &MemoryRecord) -> Result<Self> {
-        memory.validate()?;
-        if memory.status != MemoryStatus::Active {
+    pub fn from_match(matched: &MemoryDuplicateMatch) -> Result<Self> {
+        matched.validate()?;
+        if matched.memory.status != MemoryStatus::Active {
             bail!("archived memories cannot be consolidation sources");
         }
         Ok(Self {
-            memory_id: memory.id.clone(),
-            expected_version: memory.version,
-            source_content_sha256: memory_content_sha256(&memory.content),
-            namespace: memory.namespace.clone(),
-            kind: memory.kind,
-            provenance: memory.provenance.clone(),
-            created_at_ms: memory.created_at_ms,
-            updated_at_ms: memory.updated_at_ms,
+            memory_id: matched.memory.id.clone(),
+            expected_version: matched.memory.version,
+            source_content_sha256: memory_content_sha256(&matched.memory.content),
+            namespace: matched.memory.namespace.clone(),
+            kind: matched.memory.kind,
+            provenance: matched.memory.provenance.clone(),
+            created_at_ms: matched.memory.created_at_ms,
+            updated_at_ms: matched.memory.updated_at_ms,
+            content_similarity: matched.content_similarity,
+            title_similarity: matched.title_similarity,
+            tag_similarity: matched.tag_similarity,
+            semantic_similarity: matched.semantic_similarity,
+            reasons: matched.reasons.clone(),
         })
     }
 
@@ -281,6 +291,24 @@ impl MemoryConsolidationSourceSnapshot {
         if self.updated_at_ms < self.created_at_ms || self.created_at_ms < 0 {
             bail!("consolidation source timestamps are invalid");
         }
+        for (field, score) in [
+            ("content_similarity", self.content_similarity),
+            ("title_similarity", self.title_similarity),
+            ("tag_similarity", self.tag_similarity),
+        ] {
+            if !score.is_finite() || !(0.0..=1.0).contains(&score) {
+                bail!("consolidation source {field} must be between 0 and 1");
+            }
+        }
+        if self
+            .semantic_similarity
+            .is_some_and(|score| !score.is_finite() || !(-1.0..=1.0).contains(&score))
+        {
+            bail!("consolidation source semantic similarity must be between -1 and 1");
+        }
+        if self.reasons.is_empty() {
+            bail!("consolidation source must preserve duplicate evidence");
+        }
         Ok(())
     }
 }
@@ -291,7 +319,6 @@ impl MemoryConsolidationSourceSnapshot {
 pub struct MemoryConsolidationPlan {
     pub proposed_memory: NewMemory,
     pub sources: Vec<MemoryConsolidationSourceSnapshot>,
-    pub evidence: Vec<MemoryDuplicateMatch>,
     pub generated_at_ms: i64,
 }
 
@@ -322,15 +349,6 @@ impl MemoryConsolidationPlan {
             }
             if !ids.insert(source.memory_id.clone()) {
                 bail!("consolidation source IDs must be unique");
-            }
-        }
-        if self.evidence.len() != self.sources.len() {
-            bail!("each consolidation source must have one duplicate evidence record");
-        }
-        for evidence in &self.evidence {
-            evidence.validate()?;
-            if !ids.contains(&evidence.memory.id) {
-                bail!("consolidation evidence references an unselected source");
             }
         }
         Ok(())

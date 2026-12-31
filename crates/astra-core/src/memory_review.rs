@@ -3,7 +3,10 @@
 //! Review candidates are separate from active MemoryStore records. A store
 //! implementation must create an active memory only as part of approval.
 
-use crate::{MemoryRecord, NewMemory};
+use crate::{
+    MemoryConsolidationPlan, MemoryConsolidationSourceSnapshot, MemoryRecord, NewMemory,
+    MAX_CONSOLIDATION_SOURCES, MIN_CONSOLIDATION_SOURCES,
+};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -70,6 +73,8 @@ impl MemoryReviewStatus {
 pub struct MemoryReviewCandidate {
     pub id: MemoryReviewId,
     pub memory: NewMemory,
+    /// Empty for ordinary review; populated for an explicit consolidation proposal.
+    pub consolidation_sources: Vec<MemoryConsolidationSourceSnapshot>,
     pub status: MemoryReviewStatus,
     pub submitted_at_ms: i64,
     pub reviewed_at_ms: Option<i64>,
@@ -87,6 +92,7 @@ impl MemoryReviewCandidate {
             MAX_REVIEW_IDENTIFIER_BYTES,
         )?;
         self.memory.validate()?;
+        validate_consolidation_sources(&self.memory, &self.consolidation_sources)?;
         if self.submitted_at_ms < 0 {
             bail!("memory_review.submitted_at_ms must not be negative");
         }
@@ -156,12 +162,14 @@ impl MemoryReviewCandidate {
 pub struct SubmitMemoryReviewRequest {
     pub id: MemoryReviewId,
     pub memory: NewMemory,
+    pub consolidation_sources: Vec<MemoryConsolidationSourceSnapshot>,
     pub submitted_at_ms: i64,
 }
 
 impl SubmitMemoryReviewRequest {
     pub fn validate(&self) -> Result<()> {
         self.memory.validate()?;
+        validate_consolidation_sources(&self.memory, &self.consolidation_sources)?;
         if self.submitted_at_ms < 0 {
             bail!("memory_review.submitted_at_ms must not be negative");
         }
@@ -339,6 +347,27 @@ impl MemoryReviewEngine {
         Ok(candidate)
     }
 
+    /// Submit a consolidated replacement for human review. Source snapshots
+    /// are persisted with the candidate; no source memory is changed here.
+    pub async fn submit_consolidation(
+        &self,
+        id: MemoryReviewId,
+        plan: MemoryConsolidationPlan,
+        submitted_at_ms: i64,
+    ) -> Result<MemoryReviewCandidate> {
+        plan.validate()?;
+        if submitted_at_ms < plan.generated_at_ms {
+            bail!("consolidation review submission cannot precede proposal generation");
+        }
+        self.submit(SubmitMemoryReviewRequest {
+            id,
+            memory: plan.proposed_memory,
+            consolidation_sources: plan.sources,
+            submitted_at_ms,
+        })
+        .await
+    }
+
     pub async fn get(&self, id: MemoryReviewId) -> Result<Option<MemoryReviewCandidate>> {
         self.store
             .get_memory_review(id)
@@ -385,6 +414,37 @@ impl MemoryReviewEngine {
     }
 }
 
+fn validate_consolidation_sources(
+    proposed_memory: &NewMemory,
+    sources: &[MemoryConsolidationSourceSnapshot],
+) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
+    if sources.len() < MIN_CONSOLIDATION_SOURCES || sources.len() > MAX_CONSOLIDATION_SOURCES {
+        bail!(
+            "consolidation requires {MIN_CONSOLIDATION_SOURCES} to {MAX_CONSOLIDATION_SOURCES} source memories"
+        );
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for source in sources {
+        source.validate()?;
+        if source.memory_id == proposed_memory.id {
+            bail!("consolidation source ID must differ from proposed memory ID");
+        }
+        if source.namespace != proposed_memory.namespace {
+            bail!("consolidation review cannot cross namespace boundaries");
+        }
+        if source.kind != proposed_memory.kind {
+            bail!("consolidation source kind must match proposed memory kind");
+        }
+        if !ids.insert(source.memory_id.clone()) {
+            bail!("consolidation source IDs must be unique");
+        }
+    }
+    Ok(())
+}
+
 fn validate_review_text(value: &str, field: &str, max_bytes: usize) -> Result<()> {
     if value.trim().is_empty() || value != value.trim() {
         bail!("{field} must not be empty or padded with whitespace");
@@ -426,6 +486,7 @@ mod tests {
         MemoryReviewCandidate {
             id: MemoryReviewId::new("review-1").unwrap(),
             memory: new_memory(),
+            consolidation_sources: Vec::new(),
             status: MemoryReviewStatus::Pending,
             submitted_at_ms: 1_500,
             reviewed_at_ms: None,
@@ -475,6 +536,7 @@ mod tests {
         let mut submit = SubmitMemoryReviewRequest {
             id: MemoryReviewId::new("review-1").unwrap(),
             memory: new_memory(),
+            consolidation_sources: Vec::new(),
             submitted_at_ms: 1_500,
         };
         assert!(submit.clone().normalized().is_ok());
