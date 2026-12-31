@@ -421,7 +421,7 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             let bundle = read_import(format, &input).await?;
             let store = open_store(&database_path).await?;
             let interop = build_interoperability_engine(store.clone(), target_shared);
-            let target = import_target(source_key, agent_id, target_shared);
+            let target = import_target(source_key, agent_id, target_shared)?;
             let plan = interop.plan_import(&bundle, target).await?;
             print_import_plan(&plan);
             if plan.conflict_count() > 0 {
