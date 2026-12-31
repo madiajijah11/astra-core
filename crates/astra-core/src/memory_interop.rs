@@ -715,8 +715,22 @@ impl MemoryInteroperabilityEngine {
         for item in &plan.items {
             match item.status {
                 MemoryImportItemStatus::AlreadyPresent => {
-                    report.memories_already_present =
-                        report.memories_already_present.saturating_add(1);
+                    let expected = item
+                        .memory
+                        .as_ref()
+                        .context("memory import plan is missing its expected existing record")?;
+                    match self.memory.get(item.target_id.clone()).await? {
+                        Some(existing) if imported_record_matches(&existing, expected) => {
+                            report.memories_already_present =
+                                report.memories_already_present.saturating_add(1);
+                        }
+                        _ => {
+                            bail!(
+                                "memory '{}' changed after preview; rebuild the import plan",
+                                item.source_id
+                            );
+                        }
+                    }
                 }
                 MemoryImportItemStatus::Conflict => {
                     bail!("memory import plan unexpectedly contains a conflict");
@@ -778,7 +792,8 @@ impl MemoryInteroperabilityEngine {
 }
 
 fn imported_record_matches(existing: &MemoryRecord, expected: &NewMemory) -> bool {
-    existing.status == MemoryStatus::Active
+    existing.id == expected.id
+        && existing.status == MemoryStatus::Active
         && existing.namespace == expected.namespace
         && existing.kind == expected.kind
         && existing.title == expected.title
