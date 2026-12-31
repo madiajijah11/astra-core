@@ -84,7 +84,8 @@ pub use memory_relations::{
 };
 
 pub use memory_review::{
-    ApproveMemoryReviewRequest, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
-    MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, RejectMemoryReviewRequest,
+    ApproveMemoryReviewRequest, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine,
+    MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
+    RejectMemoryReviewRequest,
     SubmitMemoryReviewRequest, MAX_MEMORY_REVIEW_RESULTS,
 };

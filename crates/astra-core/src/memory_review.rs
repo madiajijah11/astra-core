@@ -7,7 +7,7 @@ use crate::{MemoryRecord, NewMemory};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 pub const MAX_MEMORY_REVIEW_RESULTS: u32 = 100;
 const MAX_REVIEW_IDENTIFIER_BYTES: usize = 128;
@@ -313,6 +313,82 @@ pub trait MemoryReviewStore: Send + Sync {
         &self,
         request: RejectMemoryReviewRequest,
     ) -> Result<MemoryReviewDecision>;
+}
+
+/// Core facade for review lifecycle validation and storage orchestration.
+#[derive(Clone)]
+pub struct MemoryReviewEngine {
+    store: Arc<dyn MemoryReviewStore>,
+}
+
+impl MemoryReviewEngine {
+    pub fn new(store: Arc<dyn MemoryReviewStore>) -> Self {
+        Self { store }
+    }
+
+    pub async fn submit(
+        &self,
+        request: SubmitMemoryReviewRequest,
+    ) -> Result<MemoryReviewCandidate> {
+        let candidate = self
+            .store
+            .submit_memory_review(request.normalized()?)
+            .await
+            .context("failed to submit memory review candidate")?;
+        candidate.validate()?;
+        Ok(candidate)
+    }
+
+    pub async fn get(&self, id: MemoryReviewId) -> Result<Option<MemoryReviewCandidate>> {
+        self.store
+            .get_memory_review(id)
+            .await
+            .context("failed to retrieve memory review candidate")
+    }
+
+    pub async fn list(
+        &self,
+        query: MemoryReviewListQuery,
+    ) -> Result<Vec<MemoryReviewCandidate>> {
+        query.validate()?;
+        let candidates = self
+            .store
+            .list_memory_reviews(query)
+            .await
+            .context("failed to list memory review candidates")?;
+        for candidate in &candidates {
+            candidate.validate()?;
+        }
+        Ok(candidates)
+    }
+
+    pub async fn approve(
+        &self,
+        request: ApproveMemoryReviewRequest,
+    ) -> Result<MemoryReviewDecision> {
+        request.validate()?;
+        let decision = self
+            .store
+            .approve_memory_review(request)
+            .await
+            .context("failed to approve memory review candidate")?;
+        decision.validate()?;
+        Ok(decision)
+    }
+
+    pub async fn reject(
+        &self,
+        request: RejectMemoryReviewRequest,
+    ) -> Result<MemoryReviewDecision> {
+        request.validate()?;
+        let decision = self
+            .store
+            .reject_memory_review(request)
+            .await
+            .context("failed to reject memory review candidate")?;
+        decision.validate()?;
+        Ok(decision)
+    }
 }
 
 fn validate_review_text(value: &str, field: &str, max_bytes: usize) -> Result<()> {
