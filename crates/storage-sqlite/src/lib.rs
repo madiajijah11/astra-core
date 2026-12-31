@@ -32,7 +32,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -175,6 +175,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -184,6 +185,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -192,6 +194,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -199,27 +202,35 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
         }
-        7 => create_schema_v8(&mut transaction).await?,
+        7 => {
+            create_schema_v8(&mut transaction).await?;
+            create_schema_v9(&mut transaction).await?;
+        }
+        8 => create_schema_v9(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -770,6 +781,52 @@ async fn create_schema_v8(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 8")?;
+
+    Ok(())
+}
+
+async fn create_schema_v9(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_relations (
+            relation_id TEXT PRIMARY KEY NOT NULL
+                CHECK(length(trim(relation_id)) BETWEEN 1 AND 128),
+            source_memory_id TEXT NOT NULL
+                REFERENCES memories(memory_id) ON DELETE CASCADE,
+            target_memory_id TEXT NOT NULL
+                REFERENCES memories(memory_id) ON DELETE CASCADE,
+            relation_kind TEXT NOT NULL
+                CHECK(relation_kind IN ('related_to', 'contradicts', 'derived_from', 'supersedes')),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            CHECK(source_memory_id <> target_memory_id),
+            UNIQUE(source_memory_id, target_memory_id, relation_kind)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory_relations table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_relations_source
+         ON memory_relations(source_memory_id, created_at_ms, relation_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory relation source index")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_relations_target
+         ON memory_relations(target_memory_id, created_at_ms, relation_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory relation target index")?;
+
+    sqlx::query("PRAGMA user_version = 9")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 9")?;
 
     Ok(())
 }
