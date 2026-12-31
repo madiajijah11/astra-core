@@ -4,7 +4,7 @@
 //! implementation must create an active memory only as part of approval.
 
 use crate::{MemoryId, MemoryRecord, NewMemory};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -250,9 +250,7 @@ pub struct MemoryReviewListQuery {
 impl MemoryReviewListQuery {
     pub fn validate(&self) -> Result<()> {
         if !(1..=MAX_MEMORY_REVIEW_RESULTS).contains(&self.limit) {
-            bail!(
-                "memory_review.limit must be between 1 and {MAX_MEMORY_REVIEW_RESULTS}"
-            );
+            bail!("memory_review.limit must be between 1 and {MAX_MEMORY_REVIEW_RESULTS}");
         }
         Ok(())
     }
@@ -299,10 +297,7 @@ pub trait MemoryReviewStore: Send + Sync {
         request: SubmitMemoryReviewRequest,
     ) -> Result<MemoryReviewCandidate>;
 
-    async fn get_memory_review(
-        &self,
-        id: MemoryReviewId,
-    ) -> Result<Option<MemoryReviewCandidate>>;
+    async fn get_memory_review(&self, id: MemoryReviewId) -> Result<Option<MemoryReviewCandidate>>;
 
     async fn list_memory_reviews(
         &self,
@@ -441,13 +436,11 @@ mod tests {
         candidate.reviewer_id = Some("operator-1".into());
         candidate.rejection_reason = Some("Not reliable.".into());
         candidate.version = 2;
-        assert!(
-            MemoryReviewDecision {
-                candidate,
-                approved_memory: None,
-            }
-            .validate()
-            .is_ok()
-        );
+        assert!(MemoryReviewDecision {
+            candidate,
+            approved_memory: None,
+        }
+        .validate()
+        .is_ok());
     }
 }

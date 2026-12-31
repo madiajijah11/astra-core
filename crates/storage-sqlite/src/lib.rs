@@ -33,7 +33,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -177,6 +177,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -187,6 +188,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -196,6 +198,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -204,6 +207,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -211,27 +215,35 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
         }
-        8 => create_schema_v9(&mut transaction).await?,
+        8 => {
+            create_schema_v9(&mut transaction).await?;
+            create_schema_v10(&mut transaction).await?;
+        }
+        9 => create_schema_v10(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -828,6 +840,94 @@ async fn create_schema_v9(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>)
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 9")?;
+
+    Ok(())
+}
+
+async fn create_schema_v10(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_review_candidates (
+            candidate_id TEXT PRIMARY KEY NOT NULL
+                CHECK(length(trim(candidate_id)) BETWEEN 1 AND 128),
+            memory_id TEXT NOT NULL
+                CHECK(length(trim(memory_id)) BETWEEN 1 AND 128),
+            namespace_kind TEXT NOT NULL
+                CHECK(namespace_kind IN ('shared', 'agent')),
+            agent_id TEXT,
+            kind TEXT NOT NULL
+                CHECK(kind IN ('fact', 'preference', 'procedure', 'episode', 'note')),
+            title TEXT,
+            content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) BETWEEN 1 AND 32768),
+            tags_json TEXT NOT NULL,
+            provenance_origin TEXT NOT NULL
+                CHECK(provenance_origin IN (
+                    'user_provided', 'conversation_extracted', 'tool_observed', 'imported'
+                )),
+            provenance_reference TEXT,
+            confidence INTEGER NOT NULL CHECK(confidence BETWEEN 0 AND 100),
+            importance INTEGER NOT NULL CHECK(importance BETWEEN 1 AND 5),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            expires_at_ms INTEGER,
+            status TEXT NOT NULL CHECK(status IN ('pending', 'approved', 'rejected')),
+            submitted_at_ms INTEGER NOT NULL CHECK(submitted_at_ms >= created_at_ms),
+            reviewed_at_ms INTEGER,
+            reviewer_id TEXT,
+            rejection_reason TEXT,
+            version INTEGER NOT NULL CHECK(version IN (1, 2)),
+            CHECK(
+                (namespace_kind = 'shared' AND agent_id IS NULL)
+                OR
+                (namespace_kind = 'agent' AND agent_id IS NOT NULL
+                    AND length(trim(agent_id)) BETWEEN 1 AND 128)
+            ),
+            CHECK(expires_at_ms IS NULL OR expires_at_ms >= created_at_ms),
+            CHECK(
+                (status = 'pending'
+                    AND reviewed_at_ms IS NULL AND reviewer_id IS NULL
+                    AND rejection_reason IS NULL AND version = 1)
+                OR
+                (status = 'approved'
+                    AND reviewed_at_ms >= submitted_at_ms
+                    AND reviewer_id IS NOT NULL
+                    AND length(trim(reviewer_id)) BETWEEN 1 AND 128
+                    AND rejection_reason IS NULL AND version = 2)
+                OR
+                (status = 'rejected'
+                    AND reviewed_at_ms >= submitted_at_ms
+                    AND reviewer_id IS NOT NULL
+                    AND length(trim(reviewer_id)) BETWEEN 1 AND 128
+                    AND rejection_reason IS NOT NULL
+                    AND length(trim(rejection_reason)) BETWEEN 1 AND 1000
+                    AND version = 2)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory_review_candidates table")?;
+
+    sqlx::query(
+        "CREATE UNIQUE INDEX idx_memory_review_pending_memory
+         ON memory_review_candidates(memory_id) WHERE status = 'pending'",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create unique pending memory review index")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_review_status_queue
+         ON memory_review_candidates(status, submitted_at_ms, candidate_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory review queue index")?;
+
+    sqlx::query("PRAGMA user_version = 10")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 10")?;
 
     Ok(())
 }
