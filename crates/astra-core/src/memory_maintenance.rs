@@ -190,11 +190,8 @@ pub trait MemoryMaintenanceStore: Send + Sync {
         now_ms: i64,
     ) -> Result<MemoryMaintenanceCheckpoint>;
 
-    async fn complete_run(
-        &self,
-        lease: MemoryMaintenanceLease,
-        completed_at_ms: i64,
-    ) -> Result<()>;
+    async fn complete_run(&self, lease: MemoryMaintenanceLease, completed_at_ms: i64)
+        -> Result<()>;
 
     async fn fail_run(
         &self,
@@ -244,7 +241,12 @@ impl MemoryMaintenanceScheduler {
         candidate_source: Arc<dyn MemoryMaintenanceCandidateSource>,
         workflow: MemoryConsolidationWorkflow,
     ) -> Self {
-        Self { store, scan_store, candidate_source, workflow }
+        Self {
+            store,
+            scan_store,
+            candidate_source,
+            workflow,
+        }
     }
 
     /// Claim and execute one due run. Expired leases are reclaimed with a new
@@ -259,14 +261,18 @@ impl MemoryMaintenanceScheduler {
             bail!("memory_maintenance.now_ms must not be negative");
         }
         validate_identifier(&owner_id, "memory_maintenance.owner_id")?;
-        let Some(mut checkpoint) = self.store
+        let Some(mut checkpoint) = self
+            .store
             .claim_due_run(schedule_id.clone(), owner_id, now_ms)
             .await?
         else {
             return Ok(None);
         };
         checkpoint.validate()?;
-        let schedule = self.store.get_schedule(schedule_id.clone()).await?
+        let schedule = self
+            .store
+            .get_schedule(schedule_id.clone())
+            .await?
             .context("maintenance schedule disappeared after claim")?;
         schedule.validate()?;
         let resumed_from_cursor = checkpoint.cursor_after.clone();
@@ -274,14 +280,25 @@ impl MemoryMaintenanceScheduler {
         let run_id = checkpoint.lease.run_id.clone();
 
         loop {
-            let page = match self.scan_store.scan_active_memories(MemoryScanQuery {
-                after_id: checkpoint.cursor_after.clone(),
-                as_of_ms: scan_as_of_ms,
-                limit: schedule.batch_size,
-            }).await {
+            let page = match self
+                .scan_store
+                .scan_active_memories(MemoryScanQuery {
+                    after_id: checkpoint.cursor_after.clone(),
+                    as_of_ms: scan_as_of_ms,
+                    limit: schedule.batch_size,
+                })
+                .await
+            {
                 Ok(page) => page,
                 Err(error) => {
-                    let _ = self.store.fail_run(checkpoint.lease.clone(), now_ms, MemoryMaintenanceFailureCode::ScanFailed).await;
+                    let _ = self
+                        .store
+                        .fail_run(
+                            checkpoint.lease.clone(),
+                            now_ms,
+                            MemoryMaintenanceFailureCode::ScanFailed,
+                        )
+                        .await;
                     return Err(error).context("memory maintenance scan failed");
                 }
             };
@@ -291,55 +308,102 @@ impl MemoryMaintenanceScheduler {
             validate_scan_page(&page, &checkpoint, scan_as_of_ms, schedule.batch_size)?;
 
             for memory in page {
-                let request = match self.candidate_source.build_request(
-                    memory.clone(), scan_as_of_ms, schedule.max_candidates_per_memory,
-                ).await {
+                let request = match self
+                    .candidate_source
+                    .build_request(
+                        memory.clone(),
+                        scan_as_of_ms,
+                        schedule.max_candidates_per_memory,
+                    )
+                    .await
+                {
                     Ok(request) => request,
                     Err(error) => {
-                        let _ = self.store.fail_run(checkpoint.lease.clone(), now_ms, MemoryMaintenanceFailureCode::CandidateSourceFailed).await;
+                        let _ = self
+                            .store
+                            .fail_run(
+                                checkpoint.lease.clone(),
+                                now_ms,
+                                MemoryMaintenanceFailureCode::CandidateSourceFailed,
+                            )
+                            .await;
                         return Err(error).context("memory maintenance candidate source failed");
                     }
                 };
-                checkpoint.processed_count = checkpoint.processed_count.checked_add(1)
+                checkpoint.processed_count = checkpoint
+                    .processed_count
+                    .checked_add(1)
                     .context("maintenance processed counter overflow")?;
 
                 if let Some(request) = request {
-                    if request.proposed_memory.id != memory.id || request.as_of_ms != scan_as_of_ms {
-                        let _ = self.store.fail_run(checkpoint.lease.clone(), now_ms, MemoryMaintenanceFailureCode::CandidateSourceFailed).await;
+                    if request.proposed_memory.id != memory.id || request.as_of_ms != scan_as_of_ms
+                    {
+                        let _ = self
+                            .store
+                            .fail_run(
+                                checkpoint.lease.clone(),
+                                now_ms,
+                                MemoryMaintenanceFailureCode::CandidateSourceFailed,
+                            )
+                            .await;
                         bail!("candidate source returned a proposal with mismatched memory ID or scan timestamp");
                     }
-                    let result = self.workflow.run_batch(MemoryConsolidationWorkflowRequest {
-                        run_id: run_id.clone(),
-                        items: vec![request],
-                        submitted_at_ms: scan_as_of_ms,
-                        max_sources_per_plan: schedule.max_sources_per_plan as usize,
-                    }).await;
+                    let result = self
+                        .workflow
+                        .run_batch(MemoryConsolidationWorkflowRequest {
+                            run_id: run_id.clone(),
+                            items: vec![request],
+                            submitted_at_ms: scan_as_of_ms,
+                            max_sources_per_plan: schedule.max_sources_per_plan as usize,
+                        })
+                        .await;
                     let result = match result {
                         Ok(result) => result,
                         Err(error) => {
-                            let _ = self.store.fail_run(checkpoint.lease.clone(), now_ms, MemoryMaintenanceFailureCode::ProposalSubmissionFailed).await;
-                            return Err(error).context("memory maintenance proposal submission failed");
+                            let _ = self
+                                .store
+                                .fail_run(
+                                    checkpoint.lease.clone(),
+                                    now_ms,
+                                    MemoryMaintenanceFailureCode::ProposalSubmissionFailed,
+                                )
+                                .await;
+                            return Err(error)
+                                .context("memory maintenance proposal submission failed");
                         }
                     };
-                    checkpoint.proposals_persisted = checkpoint.proposals_persisted.checked_add(result.proposals_persisted as u64)
+                    checkpoint.proposals_persisted = checkpoint
+                        .proposals_persisted
+                        .checked_add(result.proposals_persisted as u64)
                         .context("maintenance proposal counter overflow")?;
-                    checkpoint.skipped_without_duplicates = checkpoint.skipped_without_duplicates.checked_add(result.skipped_without_duplicates as u64)
+                    checkpoint.skipped_without_duplicates = checkpoint
+                        .skipped_without_duplicates
+                        .checked_add(result.skipped_without_duplicates as u64)
                         .context("maintenance skip counter overflow")?;
-                    checkpoint.skipped_with_insufficient_sources = checkpoint.skipped_with_insufficient_sources.checked_add(result.skipped_with_insufficient_sources as u64)
+                    checkpoint.skipped_with_insufficient_sources = checkpoint
+                        .skipped_with_insufficient_sources
+                        .checked_add(result.skipped_with_insufficient_sources as u64)
                         .context("maintenance skip counter overflow")?;
                 } else {
-                    checkpoint.skipped_without_duplicates = checkpoint.skipped_without_duplicates.checked_add(1)
+                    checkpoint.skipped_without_duplicates = checkpoint
+                        .skipped_without_duplicates
+                        .checked_add(1)
                         .context("maintenance skip counter overflow")?;
                 }
 
                 checkpoint.cursor_after = Some(memory.id);
-                checkpoint = self.store.advance_checkpoint(checkpoint, now_ms).await
+                checkpoint = self
+                    .store
+                    .advance_checkpoint(checkpoint, now_ms)
+                    .await
                     .context("failed to persist memory maintenance checkpoint")?;
             }
         }
 
-        self.store.complete_run(checkpoint.lease.clone(), now_ms.max(scan_as_of_ms))
-            .await.context("failed to complete memory maintenance run")?;
+        self.store
+            .complete_run(checkpoint.lease.clone(), now_ms.max(scan_as_of_ms))
+            .await
+            .context("failed to complete memory maintenance run")?;
         Ok(Some(MemoryMaintenanceRunReport {
             schedule_id,
             run_id,
@@ -366,7 +430,9 @@ fn validate_scan_page(
     for memory in page {
         memory.validate()?;
         if memory.status != crate::MemoryStatus::Active
-            || memory.expires_at_ms.map_or(false, |expires| expires <= as_of_ms)
+            || memory
+                .expires_at_ms
+                .map_or(false, |expires| expires <= as_of_ms)
         {
             bail!("memory scan returned an inactive or expired record");
         }
@@ -379,7 +445,8 @@ fn validate_scan_page(
 }
 
 fn validate_identifier(value: &str, field: &str) -> Result<()> {
-    if value.trim().is_empty() || value != value.trim()
+    if value.trim().is_empty()
+        || value != value.trim()
         || value.len() > MAX_IDENTIFIER_BYTES
         || value.chars().any(char::is_control)
     {
