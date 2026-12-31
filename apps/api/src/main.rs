@@ -202,6 +202,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enabled_memory_maintenance_persists_schedule_and_stops_with_runtime() {
+        use astra_core::{MemoryMaintenanceScheduleId, MemoryMaintenanceStore};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("runtime-maintenance.sqlite");
+        let schedule_id = "api-runtime-maintenance";
+        let maintenance = astra_core::MemoryMaintenanceConfig {
+            enabled: true,
+            database_path: database_path.to_string_lossy().into_owned(),
+            schedule_id: schedule_id.into(),
+            worker_id: "api-test-worker".into(),
+            poll_interval_ms: 100,
+            ..Default::default()
+        };
+
+        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
+        runtime.start().unwrap();
+        start_memory_maintenance(&runtime, &maintenance)
+            .await
+            .unwrap();
+
+        // The scheduler's first interval tick is immediate. Give it an
+        // opportunity to claim and complete the empty-database scan.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        runtime
+            .shutdown_and_wait(Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(runtime.state(), astra_core::RuntimeState::Stopped);
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&database_path))
+            .await
+            .unwrap();
+        let schedule = MemoryMaintenanceStore::get_schedule(
+            store.as_ref(),
+            MemoryMaintenanceScheduleId::new(schedule_id).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(schedule.enabled);
+        assert_eq!(schedule.interval_ms, 86_400_000);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn health_endpoint_reports_runtime_status() {
         let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
         runtime.start().unwrap();
