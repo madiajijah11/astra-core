@@ -544,3 +544,399 @@ fn validate_identifier(value: &str, field: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin,
+        MemoryProvenance, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
+        MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus, NewMemory,
+        RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
+    };
+    use anyhow::bail;
+    use async_trait::async_trait;
+    use std::{
+        collections::BTreeMap,
+        sync::{
+            atomic::{AtomicI64, AtomicUsize, Ordering},
+            Arc,
+        },
+    };
+    use tokio::sync::Mutex;
+
+    struct AdvancingClock {
+        now_ms: AtomicI64,
+        step_ms: i64,
+    }
+
+    impl AdvancingClock {
+        fn new(now_ms: i64, step_ms: i64) -> Self {
+            Self {
+                now_ms: AtomicI64::new(now_ms),
+                step_ms,
+            }
+        }
+    }
+
+    impl MemoryMaintenanceClock for AdvancingClock {
+        fn now_ms(&self) -> Result<i64> {
+            Ok(self.now_ms.fetch_add(self.step_ms, Ordering::SeqCst))
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingMaintenanceStore {
+        schedule: Mutex<Option<MemoryMaintenanceSchedule>>,
+        checkpoint: Mutex<Option<MemoryMaintenanceCheckpoint>>,
+        completed: Mutex<bool>,
+        renewals: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl MemoryMaintenanceStore for RecordingMaintenanceStore {
+        async fn create_schedule(
+            &self,
+            schedule: MemoryMaintenanceSchedule,
+        ) -> Result<MemoryMaintenanceSchedule> {
+            schedule.validate()?;
+            let mut saved = self.schedule.lock().await;
+            if let Some(existing) = saved.as_ref() {
+                if existing.id != schedule.id {
+                    bail!("another schedule is already stored by this test adapter");
+                }
+                return Ok(existing.clone());
+            }
+            *saved = Some(schedule.clone());
+            Ok(schedule)
+        }
+
+        async fn get_schedule(
+            &self,
+            id: MemoryMaintenanceScheduleId,
+        ) -> Result<Option<MemoryMaintenanceSchedule>> {
+            Ok(self
+                .schedule
+                .lock()
+                .await
+                .as_ref()
+                .filter(|schedule| schedule.id == id)
+                .cloned())
+        }
+
+        async fn claim_due_run(
+            &self,
+            schedule_id: MemoryMaintenanceScheduleId,
+            owner_id: String,
+            now_ms: i64,
+        ) -> Result<Option<MemoryMaintenanceCheckpoint>> {
+            let schedule = self
+                .get_schedule(schedule_id.clone())
+                .await?
+                .context("test schedule is missing")?;
+            if !schedule.enabled || schedule.next_run_at_ms > now_ms {
+                return Ok(None);
+            }
+            if *self.completed.lock().await {
+                return Ok(None);
+            }
+
+            let mut saved = self.checkpoint.lock().await;
+            if let Some(checkpoint) = saved.as_mut() {
+                if checkpoint.lease.is_active_at(now_ms) {
+                    return Ok(None);
+                }
+                checkpoint.lease.owner_id = owner_id;
+                checkpoint.lease.fencing_token += 1;
+                checkpoint.lease.acquired_at_ms = now_ms;
+                checkpoint.lease.expires_at_ms = now_ms + schedule.lease_ttl_ms;
+                checkpoint.attempt_count += 1;
+                return Ok(Some(checkpoint.clone()));
+            }
+
+            let lease = MemoryMaintenanceLease {
+                schedule_id,
+                run_id: "test-maintenance-run".into(),
+                owner_id,
+                fencing_token: 1,
+                acquired_at_ms: now_ms,
+                expires_at_ms: now_ms + schedule.lease_ttl_ms,
+            };
+            let checkpoint = MemoryMaintenanceCheckpoint {
+                lease,
+                scheduled_for_ms: schedule.next_run_at_ms,
+                started_at_ms: now_ms,
+                cursor_after: None,
+                processed_count: 0,
+                proposals_persisted: 0,
+                skipped_without_duplicates: 0,
+                skipped_with_insufficient_sources: 0,
+                attempt_count: 1,
+            };
+            checkpoint.validate()?;
+            *saved = Some(checkpoint.clone());
+            Ok(Some(checkpoint))
+        }
+
+        async fn renew_lease(
+            &self,
+            lease: MemoryMaintenanceLease,
+            now_ms: i64,
+        ) -> Result<MemoryMaintenanceLease> {
+            let schedule = self
+                .get_schedule(lease.schedule_id.clone())
+                .await?
+                .context("test schedule is missing")?;
+            let mut saved = self.checkpoint.lock().await;
+            let checkpoint = saved.as_mut().context("test checkpoint is missing")?;
+            if !lease.is_active_at(now_ms) || !checkpoint.lease.matches_fence(&lease) {
+                bail!("test maintenance lease is stale");
+            }
+            let mut renewed = lease;
+            renewed.expires_at_ms = now_ms + schedule.lease_ttl_ms;
+            checkpoint.lease = renewed.clone();
+            self.renewals.fetch_add(1, Ordering::SeqCst);
+            Ok(renewed)
+        }
+
+        async fn advance_checkpoint(
+            &self,
+            checkpoint: MemoryMaintenanceCheckpoint,
+            now_ms: i64,
+        ) -> Result<MemoryMaintenanceCheckpoint> {
+            checkpoint.validate()?;
+            let mut saved = self.checkpoint.lock().await;
+            let current = saved.as_ref().context("test checkpoint is missing")?;
+            if !current.lease.matches_fence(&checkpoint.lease)
+                || !checkpoint.lease.is_active_at(now_ms)
+                || checkpoint.processed_count < current.processed_count
+            {
+                bail!("test maintenance checkpoint lost its lease or regressed");
+            }
+            *saved = Some(checkpoint.clone());
+            Ok(checkpoint)
+        }
+
+        async fn complete_run(
+            &self,
+            lease: MemoryMaintenanceLease,
+            completed_at_ms: i64,
+        ) -> Result<()> {
+            let saved = self.checkpoint.lock().await;
+            let checkpoint = saved.as_ref().context("test checkpoint is missing")?;
+            if !lease.is_active_at(completed_at_ms) || !checkpoint.lease.matches_fence(&lease) {
+                bail!("test maintenance lease is stale at completion");
+            }
+            *self.completed.lock().await = true;
+            Ok(())
+        }
+
+        async fn fail_run(
+            &self,
+            _lease: MemoryMaintenanceLease,
+            _failed_at_ms: i64,
+            _failure_code: MemoryMaintenanceFailureCode,
+        ) -> Result<()> {
+            bail!("failure path is not expected in this test")
+        }
+    }
+
+    struct OrderedScanStore {
+        records: Vec<MemoryRecord>,
+    }
+
+    #[async_trait]
+    impl MemoryScanStore for OrderedScanStore {
+        async fn scan_active_memories(&self, query: MemoryScanQuery) -> Result<Vec<MemoryRecord>> {
+            query.validate()?;
+            let mut records = self
+                .records
+                .iter()
+                .filter(|memory| {
+                    memory.status == MemoryStatus::Active
+                        && memory
+                            .expires_at_ms
+                            .map_or(true, |expires_at_ms| expires_at_ms > query.as_of_ms)
+                        && query
+                            .after_id
+                            .as_ref()
+                            .map_or(true, |after_id| &memory.id > after_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            records.sort_by(|left, right| left.id.cmp(&right.id));
+            records.truncate(query.limit as usize);
+            Ok(records)
+        }
+    }
+
+    struct NoCandidateSource;
+
+    #[async_trait]
+    impl MemoryMaintenanceCandidateSource for NoCandidateSource {
+        async fn build_request(
+            &self,
+            _memory: MemoryRecord,
+            _as_of_ms: i64,
+            _max_candidates: u32,
+        ) -> Result<Option<MemoryDeduplicationRequest>> {
+            Ok(None)
+        }
+    }
+
+    struct UnusedReviewStore;
+
+    #[async_trait]
+    impl MemoryReviewStore for UnusedReviewStore {
+        async fn submit_memory_review(
+            &self,
+            _request: SubmitMemoryReviewRequest,
+        ) -> Result<MemoryReviewCandidate> {
+            bail!("review store must not be used without duplicate candidates")
+        }
+
+        async fn get_memory_review(
+            &self,
+            _id: MemoryReviewId,
+        ) -> Result<Option<MemoryReviewCandidate>> {
+            bail!("review store must not be used in this test")
+        }
+
+        async fn list_memory_reviews(
+            &self,
+            _query: MemoryReviewListQuery,
+        ) -> Result<Vec<MemoryReviewCandidate>> {
+            bail!("review store must not be used in this test")
+        }
+
+        async fn approve_memory_review(
+            &self,
+            _request: ApproveMemoryReviewRequest,
+        ) -> Result<MemoryReviewDecision> {
+            bail!("review store must not be used in this test")
+        }
+
+        async fn reject_memory_review(
+            &self,
+            _request: RejectMemoryReviewRequest,
+        ) -> Result<MemoryReviewDecision> {
+            bail!("review store must not be used in this test")
+        }
+    }
+
+    fn test_schedule() -> MemoryMaintenanceSchedule {
+        MemoryMaintenanceSchedule {
+            id: MemoryMaintenanceScheduleId::new("test-daily-maintenance").unwrap(),
+            enabled: true,
+            interval_ms: 60_000,
+            batch_size: 2,
+            max_candidates_per_memory: 20,
+            max_sources_per_plan: 5,
+            lease_ttl_ms: 10_000,
+            max_attempts: 3,
+            next_run_at_ms: 1_000,
+            created_at_ms: 1_000,
+            version: 1,
+        }
+    }
+
+    fn test_memory(id: &str) -> MemoryRecord {
+        NewMemory {
+            id: MemoryId::new(id).unwrap(),
+            namespace: MemoryNamespace::Shared,
+            kind: MemoryKind::Fact,
+            title: Some("Maintenance test memory".into()),
+            content: format!("Maintenance fixture for {id}."),
+            tags: vec!["maintenance".into()],
+            provenance: MemoryProvenance {
+                origin: MemoryOrigin::Imported,
+                reference: Some(format!("test:{id}")),
+            },
+            confidence: 90,
+            importance: 3,
+            created_at_ms: 500,
+            expires_at_ms: None,
+        }
+        .into_record()
+        .unwrap()
+    }
+
+    #[test]
+    fn validates_schedule_lease_and_checkpoint_invariants() {
+        let schedule = test_schedule();
+        assert!(schedule.validate().is_ok());
+
+        let lease = MemoryMaintenanceLease {
+            schedule_id: schedule.id.clone(),
+            run_id: "test-run".into(),
+            owner_id: "worker-a".into(),
+            fencing_token: 1,
+            acquired_at_ms: 1_000,
+            expires_at_ms: 11_000,
+        };
+        assert!(lease.validate().is_ok());
+        assert!(lease.is_active_at(10_999));
+        assert!(!lease.is_active_at(11_000));
+
+        let checkpoint = MemoryMaintenanceCheckpoint {
+            lease,
+            scheduled_for_ms: 1_000,
+            started_at_ms: 1_000,
+            cursor_after: Some(MemoryId::new("memory-a").unwrap()),
+            processed_count: 3,
+            proposals_persisted: 1,
+            skipped_without_duplicates: 2,
+            skipped_with_insufficient_sources: 0,
+            attempt_count: 1,
+        };
+        assert!(checkpoint.validate().is_ok());
+        let mut invalid = checkpoint;
+        invalid.processed_count = 2;
+        assert!(invalid.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn scheduler_scans_multiple_pages_and_renews_lease_until_completion() {
+        let store = Arc::new(RecordingMaintenanceStore::default());
+        store.create_schedule(test_schedule()).await.unwrap();
+        let scan_store = Arc::new(OrderedScanStore {
+            records: vec![
+                test_memory("memory-a"),
+                test_memory("memory-b"),
+                test_memory("memory-c"),
+                test_memory("memory-d"),
+                test_memory("memory-e"),
+            ],
+        });
+        let review_engine = MemoryReviewEngine::new(Arc::new(UnusedReviewStore));
+        let workflow = MemoryConsolidationWorkflow::new(review_engine);
+        let clock = Arc::new(AdvancingClock::new(2_000, 1_500));
+        let scheduler = MemoryMaintenanceScheduler::with_clock(
+            store.clone(),
+            scan_store,
+            Arc::new(NoCandidateSource),
+            workflow,
+            clock,
+        );
+
+        let report = scheduler
+            .tick(test_schedule().id, "worker-a".into(), 1_000)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(report.processed_count, 5);
+        assert_eq!(report.proposals_persisted, 0);
+        assert_eq!(report.skipped_without_duplicates, 5);
+        assert_eq!(report.attempt_count, 1);
+        assert_eq!(store.renewals.load(Ordering::SeqCst), 14);
+        assert!(*store.completed.lock().await);
+        let checkpoint = store.checkpoint.lock().await.clone().unwrap();
+        assert_eq!(checkpoint.cursor_after.unwrap().as_str(), "memory-e");
+    }
+
+    #[test]
+    fn system_clock_returns_a_non_negative_unix_timestamp() {
+        assert!(SystemMemoryMaintenanceClock.now_ms().unwrap() >= 0);
+    }
+}
