@@ -1317,6 +1317,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_system_context_is_preserved_across_tool_model_rounds() {
+        let (service, provider, _calls) = setup(
+            vec![
+                tool_response(vec![tool_call("context-call-1", "astra_tool_0")]),
+                final_response("Astra context was used."),
+            ],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        service
+            .run_with_system_context(request(), Some("Trusted memory context".into()))
+            .await
+            .expect("tool-use run with host context");
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        for model_request in requests.iter() {
+            assert_eq!(model_request.messages[0].role, crate::MessageRole::System);
+            assert_eq!(model_request.messages[1].role, crate::MessageRole::System);
+            assert_eq!(model_request.messages[1].content, "Trusted memory context");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_system_context_is_forwarded_to_streaming_tool_model_step() {
+        let (service, provider, _calls) = setup_streaming(
+            vec![vec![
+                ModelStreamEvent::TextDelta("Streaming response.".into()),
+                stream_completed(FinishReason::Stop),
+            ]],
+            false,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut stream = service
+            .run_stream_with_system_context(request(), Some("Streaming memory context".into()))
+            .await
+            .expect("stream startup");
+        while let Some(event) = stream.next().await {
+            event.expect("stream execution");
+        }
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages[0].role, crate::MessageRole::System);
+        assert_eq!(requests[0].messages[1].role, crate::MessageRole::System);
+        assert_eq!(requests[0].messages[1].content, "Streaming memory context");
+    }
+
+    #[tokio::test]
     async fn executes_read_only_tool_and_returns_final_model_response() {
         let (service, provider, calls) = setup(
             vec![
