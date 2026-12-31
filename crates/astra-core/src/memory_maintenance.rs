@@ -138,6 +138,11 @@ impl MemoryMaintenanceCheckpoint {
             || self.proposals_persisted > self.processed_count
             || self.skipped_without_duplicates > self.processed_count
             || self.skipped_with_insufficient_sources > self.processed_count
+            || self
+                .proposals_persisted
+                .saturating_add(self.skipped_without_duplicates)
+                .saturating_add(self.skipped_with_insufficient_sources)
+                > self.processed_count
         {
             bail!("memory_maintenance checkpoint is invalid");
         }
@@ -336,6 +341,19 @@ impl MemoryMaintenanceScheduler {
                     .context("maintenance processed counter overflow")?;
 
                 if let Some(request) = request {
+                    let candidate_count = request.candidates.len()
+                        .saturating_add(request.semantic_matches.len());
+                    if candidate_count > schedule.max_candidates_per_memory as usize {
+                        let _ = self
+                            .store
+                            .fail_run(
+                                checkpoint.lease.clone(),
+                                now_ms,
+                                MemoryMaintenanceFailureCode::CandidateSourceFailed,
+                            )
+                            .await;
+                        bail!("candidate source exceeded the configured per-memory candidate budget");
+                    }
                     if request.proposed_memory.id != memory.id || request.as_of_ms != scan_as_of_ms
                     {
                         let _ = self

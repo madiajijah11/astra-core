@@ -5546,8 +5546,13 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         }
         let mut transaction = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT scheduled_for_ms, attempt_count, status, fencing_token, lease_owner_id
-             FROM memory_maintenance_runs WHERE run_id = ?1",
+            "SELECT runs.scheduled_for_ms, runs.attempt_count, runs.status,
+                    runs.fencing_token, runs.lease_owner_id, schedules.max_attempts,
+                    schedules.interval_ms
+             FROM memory_maintenance_runs AS runs
+             JOIN memory_maintenance_schedules AS schedules
+               ON schedules.schedule_id = runs.schedule_id
+             WHERE runs.run_id = ?1",
         )
         .bind(&lease.run_id)
         .fetch_optional(&mut *transaction)
@@ -5556,14 +5561,17 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         let status: String = row.try_get("status")?;
         let fence: i64 = row.try_get("fencing_token")?;
         let owner: Option<String> = row.try_get("lease_owner_id")?;
-        if status != "running" || fence != i64::try_from(lease.fencing_token)?
+        if status != "running"
+            || fence != i64::try_from(lease.fencing_token)?
             || owner.as_deref() != Some(lease.owner_id.as_str())
         {
             bail!("memory maintenance worker lost its lease before failure recording");
         }
         let attempts: u32 = u32::try_from(row.try_get::<i64, _>("attempt_count")?)?;
+        let max_attempts: u32 = u32::try_from(row.try_get::<i64, _>("max_attempts")?)?;
+        let interval: i64 = row.try_get("interval_ms")?;
         let scheduled_for: i64 = row.try_get("scheduled_for_ms")?;
-        let (next_status, retry_at) = if attempts >= 10 {
+        let (next_status, retry_at) = if attempts >= max_attempts {
             ("failed", None)
         } else {
             let exponent = attempts.saturating_sub(1).min(12);
@@ -5588,12 +5596,6 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
             bail!("memory maintenance run changed before failure recording");
         }
         if next_status == "failed" {
-            let interval: i64 = sqlx::query_scalar(
-                "SELECT interval_ms FROM memory_maintenance_schedules WHERE schedule_id = ?1",
-            )
-            .bind(lease.schedule_id.as_str())
-            .fetch_one(&mut *transaction)
-            .await?;
             let next_run = failed_at_ms
                 .checked_add(interval)
                 .context("next maintenance run timestamp overflow")?;
