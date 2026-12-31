@@ -523,7 +523,6 @@ impl InMemoryMemoryStore {
 }
 
 #[async_trait]
-#[async_trait]
 impl MemoryScanStore for InMemoryMemoryStore {
     async fn scan_active_memories(&self, query: MemoryScanQuery) -> Result<Vec<MemoryRecord>> {
         query.validate()?;
@@ -548,6 +547,7 @@ impl MemoryScanStore for InMemoryMemoryStore {
     }
 }
 
+#[async_trait]
 impl MemoryStore for InMemoryMemoryStore {
     async fn create_memory(&self, input: NewMemory) -> Result<MemoryRecord> {
         let record = input.into_record()?;
