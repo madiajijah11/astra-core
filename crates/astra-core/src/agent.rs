@@ -518,7 +518,8 @@ impl AgentEngine {
         &self,
         request: AgentRunHistoryRequest,
     ) -> Result<AgentRunResult> {
-        self.run_with_history_and_system_context(request, None).await
+        self.run_with_history_and_system_context(request, None)
+            .await
     }
 
     /// Execute with an optional trusted host-supplied system context.
@@ -590,7 +591,8 @@ impl AgentEngine {
         &self,
         request: AgentRunHistoryRequest,
     ) -> Result<ModelEventStream> {
-        self.run_stream_with_history_and_system_context(request, None).await
+        self.run_stream_with_history_and_system_context(request, None)
+            .await
     }
 
     /// Stream an execution with an optional trusted host-supplied system context.
