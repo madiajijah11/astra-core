@@ -5,8 +5,8 @@
 //! has no direct reference to this write gate.
 
 use crate::{
-    AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-    MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory, memory_query_terms,
+    memory_query_terms, AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
+    MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory,
 };
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -399,11 +399,8 @@ mod tests {
 
     #[tokio::test]
     async fn recall_skips_queries_without_searchable_terms() {
-        let context_engine = MemoryContextEngine::new(
-            memory_engine(),
-            MemoryContextConfig::default(),
-        )
-        .unwrap();
+        let context_engine =
+            MemoryContextEngine::new(memory_engine(), MemoryContextConfig::default()).unwrap();
         let context = context_engine
             .build_for_agent("assistant", "??? !!!", 10)
             .await
