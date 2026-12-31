@@ -4519,7 +4519,8 @@ impl MemoryRelationStore for SqliteSessionStore {
             });
         }
 
-        validate_relation_endpoints(&mut transaction, &request.source_id, &request.target_id).await?;
+        validate_relation_endpoints(&mut transaction, &request.source_id, &request.target_id)
+            .await?;
 
         let target_row =
             sqlx::query("SELECT version, updated_at_ms FROM memories WHERE memory_id = ?1")
