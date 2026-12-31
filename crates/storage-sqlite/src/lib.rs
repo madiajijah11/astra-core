@@ -1064,6 +1064,70 @@ async fn create_schema_v12(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
     Ok(())
 }
 
+fn maintenance_schedule_from_row(row: SqliteRow) -> Result<MemoryMaintenanceSchedule> {
+    let schedule = MemoryMaintenanceSchedule {
+        id: MemoryMaintenanceScheduleId::new(row.try_get::<String, _>("schedule_id")?)?,
+        enabled: row.try_get::<i64, _>("enabled")? == 1,
+        interval_ms: row.try_get("interval_ms")?,
+        batch_size: u32::try_from(row.try_get::<i64, _>("batch_size")?)?,
+        max_candidates_per_memory: u32::try_from(
+            row.try_get::<i64, _>("max_candidates_per_memory")?,
+        )?,
+        max_sources_per_plan: u32::try_from(row.try_get::<i64, _>("max_sources_per_plan")?)?,
+        lease_ttl_ms: row.try_get("lease_ttl_ms")?,
+        max_attempts: u32::try_from(row.try_get::<i64, _>("max_attempts")?)?,
+        next_run_at_ms: row.try_get("next_run_at_ms")?,
+        created_at_ms: row.try_get("created_at_ms")?,
+        version: u64::try_from(row.try_get::<i64, _>("version")?)?,
+    };
+    schedule.validate()?;
+    Ok(schedule)
+}
+
+fn maintenance_checkpoint_from_row(row: SqliteRow) -> Result<MemoryMaintenanceCheckpoint> {
+    let lease = MemoryMaintenanceLease {
+        schedule_id: MemoryMaintenanceScheduleId::new(row.try_get::<String, _>("schedule_id")?)?,
+        run_id: row.try_get("run_id")?,
+        owner_id: row.try_get::<Option<String>, _>("lease_owner_id")?
+            .context("SQLite maintenance lease owner is missing")?,
+        fencing_token: u64::try_from(row.try_get::<i64, _>("fencing_token")?)?,
+        acquired_at_ms: row.try_get::<Option<i64>, _>("lease_acquired_at_ms")?
+            .context("SQLite maintenance lease acquisition time is missing")?,
+        expires_at_ms: row.try_get::<Option<i64>, _>("lease_expires_at_ms")?
+            .context("SQLite maintenance lease expiry is missing")?,
+    };
+    let checkpoint = MemoryMaintenanceCheckpoint {
+        lease,
+        scheduled_for_ms: row.try_get("scheduled_for_ms")?,
+        started_at_ms: row.try_get("started_at_ms")?,
+        cursor_after: row.try_get::<Option<String>, _>("cursor_after_memory_id")?
+            .map(MemoryId::new)
+            .transpose()?,
+        processed_count: u64::try_from(row.try_get::<i64, _>("processed_count")?)?,
+        proposals_persisted: u64::try_from(row.try_get::<i64, _>("proposals_persisted")?)?,
+        skipped_without_duplicates: u64::try_from(
+            row.try_get::<i64, _>("skipped_without_duplicates")?,
+        )?,
+        skipped_with_insufficient_sources: u64::try_from(
+            row.try_get::<i64, _>("skipped_with_insufficient_sources")?,
+        )?,
+        attempt_count: u32::try_from(row.try_get::<i64, _>("attempt_count")?)?,
+    };
+    checkpoint.validate()?;
+    Ok(checkpoint)
+}
+
+const MAINTENANCE_RUN_COLUMNS: &str =
+    "run_id, schedule_id, scheduled_for_ms, started_at_ms, cursor_after_memory_id,
+     processed_count, proposals_persisted, skipped_without_duplicates,
+     skipped_with_insufficient_sources, status, attempt_count, fencing_token,
+     lease_owner_id, lease_acquired_at_ms, lease_expires_at_ms, next_attempt_at_ms";
+
+const MAINTENANCE_SCHEDULE_COLUMNS: &str =
+    "schedule_id, enabled, interval_ms, batch_size, max_candidates_per_memory,
+     max_sources_per_plan, lease_ttl_ms, max_attempts, next_run_at_ms,
+     created_at_ms, version";
+
 fn turn_lease_from_row(row: SqliteRow) -> Result<ConversationTurnLease> {
     let lease = ConversationTurnLease {
         turn_id: TurnId::new(row.try_get::<String, _>("turn_id")?)?,
@@ -5089,6 +5153,430 @@ impl MemoryRelationStore for SqliteSessionStore {
             relation,
             archived_memory,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryMaintenanceStore for SqliteSessionStore {
+    async fn create_schedule(
+        &self,
+        schedule: MemoryMaintenanceSchedule,
+    ) -> Result<MemoryMaintenanceSchedule> {
+        schedule.validate()?;
+        let mut transaction = self.pool.begin().await?;
+        let existing = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_SCHEDULE_COLUMNS}
+             FROM memory_maintenance_schedules WHERE schedule_id = ?1"
+        ))
+        .bind(schedule.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to check memory maintenance schedule")?;
+        if let Some(row) = existing {
+            let saved = maintenance_schedule_from_row(row)?;
+            let same_definition = saved.id == schedule.id
+                && saved.enabled == schedule.enabled
+                && saved.interval_ms == schedule.interval_ms
+                && saved.batch_size == schedule.batch_size
+                && saved.max_candidates_per_memory == schedule.max_candidates_per_memory
+                && saved.max_sources_per_plan == schedule.max_sources_per_plan
+                && saved.lease_ttl_ms == schedule.lease_ttl_ms
+                && saved.max_attempts == schedule.max_attempts
+                && saved.created_at_ms == schedule.created_at_ms;
+            if !same_definition {
+                bail!("memory maintenance schedule ID is already bound to different settings");
+            }
+            transaction.commit().await?;
+            return Ok(saved);
+        }
+
+        sqlx::query(
+            "INSERT INTO memory_maintenance_schedules (
+                schedule_id, enabled, interval_ms, batch_size,
+                max_candidates_per_memory, max_sources_per_plan, lease_ttl_ms,
+                max_attempts, next_run_at_ms, created_at_ms, version
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .bind(schedule.id.as_str())
+        .bind(i64::from(schedule.enabled))
+        .bind(schedule.interval_ms)
+        .bind(i64::from(schedule.batch_size))
+        .bind(i64::from(schedule.max_candidates_per_memory))
+        .bind(i64::from(schedule.max_sources_per_plan))
+        .bind(schedule.lease_ttl_ms)
+        .bind(i64::from(schedule.max_attempts))
+        .bind(schedule.next_run_at_ms)
+        .bind(schedule.created_at_ms)
+        .bind(i64::try_from(schedule.version)?)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to create memory maintenance schedule")?;
+        transaction.commit().await.context("failed to commit memory maintenance schedule")?;
+        Ok(schedule)
+    }
+
+    async fn get_schedule(
+        &self,
+        id: MemoryMaintenanceScheduleId,
+    ) -> Result<Option<MemoryMaintenanceSchedule>> {
+        let row = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_SCHEDULE_COLUMNS}
+             FROM memory_maintenance_schedules WHERE schedule_id = ?1"
+        ))
+        .bind(id.as_str())
+        .fetch_optional(&self.pool)
+        .await
+        .context("failed to retrieve memory maintenance schedule")?;
+        row.map(maintenance_schedule_from_row).transpose()
+    }
+
+    async fn claim_due_run(
+        &self,
+        schedule_id: MemoryMaintenanceScheduleId,
+        owner_id: String,
+        now_ms: i64,
+    ) -> Result<Option<MemoryMaintenanceCheckpoint>> {
+        if now_ms < 0 || owner_id.trim().is_empty() || owner_id != owner_id.trim()
+            || owner_id.len() > 128 || owner_id.chars().any(char::is_control)
+        {
+            bail!("memory maintenance worker identity or timestamp is invalid");
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE memory_maintenance_schedules SET version = version WHERE schedule_id = ?1",
+        )
+        .bind(schedule_id.as_str())
+        .execute(&mut *transaction)
+        .await
+        .context("failed to reserve maintenance schedule writer")?;
+        let schedule_row = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_SCHEDULE_COLUMNS}
+             FROM memory_maintenance_schedules WHERE schedule_id = ?1"
+        ))
+        .bind(schedule_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .with_context(|| format!("memory maintenance schedule '{schedule_id}' does not exist"))?;
+        let schedule = maintenance_schedule_from_row(schedule_row)?;
+        if !schedule.enabled || schedule.next_run_at_ms > now_ms {
+            transaction.commit().await?;
+            return Ok(None);
+        }
+
+        let scheduled_for_ms = schedule.next_run_at_ms;
+        let run_id = format!(
+            "maintenance-{}",
+            memory_content_sha256(&format!("{}|{}", schedule_id.as_str(), scheduled_for_ms))
+        );
+        let existing = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_RUN_COLUMNS} FROM memory_maintenance_runs WHERE run_id = ?1"
+        ))
+        .bind(&run_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to read memory maintenance run")?;
+        if existing.is_none() {
+            sqlx::query(
+                "INSERT INTO memory_maintenance_runs (
+                    run_id, schedule_id, scheduled_for_ms, started_at_ms,
+                    status, attempt_count, fencing_token
+                 ) VALUES (?1, ?2, ?3, ?4, 'pending', 0, 0)",
+            )
+            .bind(&run_id)
+            .bind(schedule_id.as_str())
+            .bind(scheduled_for_ms)
+            .bind(now_ms)
+            .execute(&mut *transaction)
+            .await
+            .context("failed to create maintenance checkpoint")?;
+        }
+        let row = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_RUN_COLUMNS} FROM memory_maintenance_runs WHERE run_id = ?1"
+        ))
+        .bind(&run_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let status: String = row.try_get("status")?;
+        let attempts = u32::try_from(row.try_get::<i64, _>("attempt_count")?)?;
+        let old_fence = u64::try_from(row.try_get::<i64, _>("fencing_token")?)?;
+        let old_expiry: Option<i64> = row.try_get("lease_expires_at_ms")?;
+        let retry_at: Option<i64> = row.try_get("next_attempt_at_ms")?;
+
+        if status == "completed" || status == "failed"
+            || (status == "running" && old_expiry.is_some_and(|expiry| expiry > now_ms))
+            || (status == "retry_wait" && retry_at.is_some_and(|retry| retry > now_ms))
+        {
+            transaction.commit().await?;
+            return Ok(None);
+        }
+        if attempts >= schedule.max_attempts {
+            sqlx::query(
+                "UPDATE memory_maintenance_runs SET status = 'failed',
+                 last_error_code = 'max_attempts_exceeded', next_attempt_at_ms = NULL
+                 WHERE run_id = ?1",
+            )
+            .bind(&run_id)
+            .execute(&mut *transaction)
+            .await?;
+            let next_run = scheduled_for_ms.saturating_add(schedule.interval_ms);
+            sqlx::query(
+                "UPDATE memory_maintenance_schedules
+                 SET next_run_at_ms = ?2, version = version + 1
+                 WHERE schedule_id = ?1 AND next_run_at_ms = ?3",
+            )
+            .bind(schedule_id.as_str())
+            .bind(next_run)
+            .bind(scheduled_for_ms)
+            .execute(&mut *transaction)
+            .await?;
+            transaction.commit().await?;
+            return Ok(None);
+        }
+
+        let fencing_token = old_fence.checked_add(1)
+            .filter(|token| *token <= i64::MAX as u64)
+            .context("memory maintenance fencing token overflow")?;
+        let attempt_count = attempts.checked_add(1)
+            .context("memory maintenance attempt count overflow")?;
+        let lease_expiry = now_ms.checked_add(schedule.lease_ttl_ms)
+            .context("memory maintenance lease expiry overflow")?;
+        sqlx::query(
+            "UPDATE memory_maintenance_runs
+             SET status = 'running', attempt_count = ?2, fencing_token = ?3,
+                 lease_owner_id = ?4, lease_acquired_at_ms = ?5,
+                 lease_expires_at_ms = ?6, next_attempt_at_ms = NULL, last_error_code = NULL
+             WHERE run_id = ?1",
+        )
+        .bind(&run_id)
+        .bind(i64::from(attempt_count))
+        .bind(i64::try_from(fencing_token)?)
+        .bind(&owner_id)
+        .bind(now_ms)
+        .bind(lease_expiry)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to claim maintenance run")?;
+        let row = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_RUN_COLUMNS} FROM memory_maintenance_runs WHERE run_id = ?1"
+        ))
+        .bind(&run_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let checkpoint = maintenance_checkpoint_from_row(row)?;
+        transaction.commit().await.context("failed to commit maintenance lease claim")?;
+        Ok(Some(checkpoint))
+    }
+
+    async fn advance_checkpoint(
+        &self,
+        checkpoint: MemoryMaintenanceCheckpoint,
+        now_ms: i64,
+    ) -> Result<MemoryMaintenanceCheckpoint> {
+        checkpoint.validate()?;
+        if !checkpoint.lease.is_active_at(now_ms) {
+            bail!("memory maintenance lease is not active at checkpoint time");
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE memory_maintenance_runs SET fencing_token = fencing_token WHERE run_id = ?1",
+        )
+        .bind(&checkpoint.lease.run_id)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to reserve maintenance checkpoint writer")?;
+        let row = sqlx::query(&format!(
+            "SELECT {MAINTENANCE_RUN_COLUMNS} FROM memory_maintenance_runs WHERE run_id = ?1"
+        ))
+        .bind(&checkpoint.lease.run_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .context("memory maintenance checkpoint does not exist")?;
+        let status: String = row.try_get("status")?;
+        let saved = maintenance_checkpoint_from_row(row)?;
+        if status != "running"
+            || !saved.lease.matches_fence(&checkpoint.lease)
+            || !saved.lease.is_active_at(now_ms)
+        {
+            bail!("memory maintenance worker lost its lease fencing token");
+        }
+        if checkpoint.scheduled_for_ms != saved.scheduled_for_ms
+            || checkpoint.started_at_ms != saved.started_at_ms
+            || checkpoint.attempt_count != saved.attempt_count
+            || checkpoint.processed_count < saved.processed_count
+            || checkpoint.proposals_persisted < saved.proposals_persisted
+            || checkpoint.skipped_without_duplicates < saved.skipped_without_duplicates
+            || checkpoint.skipped_with_insufficient_sources < saved.skipped_with_insufficient_sources
+            || checkpoint.cursor_after.as_ref().zip(saved.cursor_after.as_ref())
+                .is_some_and(|(next, previous)| next <= previous)
+        {
+            bail!("memory maintenance checkpoint cannot regress or change run identity");
+        }
+        let updated = sqlx::query(
+            "UPDATE memory_maintenance_runs
+             SET cursor_after_memory_id = ?2, processed_count = ?3,
+                 proposals_persisted = ?4, skipped_without_duplicates = ?5,
+                 skipped_with_insufficient_sources = ?6
+             WHERE run_id = ?1 AND status = 'running' AND fencing_token = ?7
+               AND lease_owner_id = ?8 AND lease_expires_at_ms > ?9",
+        )
+        .bind(&checkpoint.lease.run_id)
+        .bind(checkpoint.cursor_after.as_ref().map(MemoryId::as_str))
+        .bind(i64::try_from(checkpoint.processed_count)?)
+        .bind(i64::try_from(checkpoint.proposals_persisted)?)
+        .bind(i64::try_from(checkpoint.skipped_without_duplicates)?)
+        .bind(i64::try_from(checkpoint.skipped_with_insufficient_sources)?)
+        .bind(i64::try_from(checkpoint.lease.fencing_token)?)
+        .bind(&checkpoint.lease.owner_id)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to save maintenance checkpoint")?;
+        if updated.rows_affected() != 1 {
+            bail!("memory maintenance lease was lost while saving checkpoint");
+        }
+        transaction.commit().await.context("failed to commit maintenance checkpoint")?;
+        Ok(checkpoint)
+    }
+
+    async fn complete_run(
+        &self,
+        lease: MemoryMaintenanceLease,
+        completed_at_ms: i64,
+    ) -> Result<()> {
+        lease.validate()?;
+        if !lease.is_active_at(completed_at_ms) {
+            bail!("memory maintenance lease expired before run completion");
+        }
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT scheduled_for_ms, status, fencing_token, lease_owner_id
+             FROM memory_maintenance_runs WHERE run_id = ?1",
+        )
+        .bind(&lease.run_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .context("memory maintenance run does not exist")?;
+        let status: String = row.try_get("status")?;
+        let fence: i64 = row.try_get("fencing_token")?;
+        let owner: Option<String> = row.try_get("lease_owner_id")?;
+        if status != "running" || fence != i64::try_from(lease.fencing_token)?
+            || owner.as_deref() != Some(lease.owner_id.as_str())
+        {
+            bail!("memory maintenance worker lost its lease before completion");
+        }
+        let scheduled_for: i64 = row.try_get("scheduled_for_ms")?;
+        let updated = sqlx::query(
+            "UPDATE memory_maintenance_runs
+             SET status = 'completed', completed_at_ms = ?2,
+                 lease_owner_id = NULL, lease_acquired_at_ms = NULL,
+                 lease_expires_at_ms = NULL
+             WHERE run_id = ?1 AND status = 'running' AND fencing_token = ?3",
+        )
+        .bind(&lease.run_id)
+        .bind(completed_at_ms)
+        .bind(i64::try_from(lease.fencing_token)?)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            bail!("memory maintenance run changed before completion");
+        }
+        let interval: i64 = sqlx::query_scalar(
+            "SELECT interval_ms FROM memory_maintenance_schedules WHERE schedule_id = ?1",
+        )
+        .bind(lease.schedule_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await?;
+        let next_run = completed_at_ms.checked_add(interval)
+            .context("next maintenance run timestamp overflow")?;
+        sqlx::query(
+            "UPDATE memory_maintenance_schedules
+             SET next_run_at_ms = ?2, version = version + 1
+             WHERE schedule_id = ?1 AND next_run_at_ms = ?3",
+        )
+        .bind(lease.schedule_id.as_str())
+        .bind(next_run)
+        .bind(scheduled_for)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await.context("failed to commit maintenance completion")?;
+        Ok(())
+    }
+
+    async fn fail_run(
+        &self,
+        lease: MemoryMaintenanceLease,
+        failed_at_ms: i64,
+        failure_code: MemoryMaintenanceFailureCode,
+    ) -> Result<()> {
+        lease.validate()?;
+        if !lease.is_active_at(failed_at_ms) {
+            bail!("memory maintenance lease expired before failure could be recorded");
+        }
+        let mut transaction = self.pool.begin().await?;
+        let row = sqlx::query(
+            "SELECT scheduled_for_ms, attempt_count, status, fencing_token, lease_owner_id
+             FROM memory_maintenance_runs WHERE run_id = ?1",
+        )
+        .bind(&lease.run_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .context("memory maintenance run does not exist")?;
+        let status: String = row.try_get("status")?;
+        let fence: i64 = row.try_get("fencing_token")?;
+        let owner: Option<String> = row.try_get("lease_owner_id")?;
+        if status != "running" || fence != i64::try_from(lease.fencing_token)?
+            || owner.as_deref() != Some(lease.owner_id.as_str())
+        {
+            bail!("memory maintenance worker lost its lease before failure recording");
+        }
+        let attempts: u32 = u32::try_from(row.try_get::<i64, _>("attempt_count")?)?;
+        let scheduled_for: i64 = row.try_get("scheduled_for_ms")?;
+        let (next_status, retry_at) = if attempts >= 10 {
+            ("failed", None)
+        } else {
+            let exponent = attempts.saturating_sub(1).min(12);
+            let delay = (1_000_i64.saturating_mul(1_i64 << exponent)).min(3_600_000);
+            ("retry_wait", Some(failed_at_ms.saturating_add(delay)))
+        };
+        let updated = sqlx::query(
+            "UPDATE memory_maintenance_runs
+             SET status = ?2, next_attempt_at_ms = ?3, last_error_code = ?4,
+                 lease_owner_id = NULL, lease_acquired_at_ms = NULL,
+                 lease_expires_at_ms = NULL
+             WHERE run_id = ?1 AND status = 'running' AND fencing_token = ?5",
+        )
+        .bind(&lease.run_id)
+        .bind(next_status)
+        .bind(retry_at)
+        .bind(failure_code.as_str())
+        .bind(i64::try_from(lease.fencing_token)?)
+        .execute(&mut *transaction)
+        .await?;
+        if updated.rows_affected() != 1 {
+            bail!("memory maintenance run changed before failure recording");
+        }
+        if next_status == "failed" {
+            let interval: i64 = sqlx::query_scalar(
+                "SELECT interval_ms FROM memory_maintenance_schedules WHERE schedule_id = ?1",
+            )
+            .bind(lease.schedule_id.as_str())
+            .fetch_one(&mut *transaction)
+            .await?;
+            let next_run = failed_at_ms.checked_add(interval)
+                .context("next maintenance run timestamp overflow")?;
+            sqlx::query(
+                "UPDATE memory_maintenance_schedules
+                 SET next_run_at_ms = ?2, version = version + 1
+                 WHERE schedule_id = ?1 AND next_run_at_ms = ?3",
+            )
+            .bind(lease.schedule_id.as_str())
+            .bind(next_run)
+            .bind(scheduled_for)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await.context("failed to commit maintenance failure")?;
+        Ok(())
     }
 }
 
