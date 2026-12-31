@@ -180,7 +180,10 @@ impl MemoryInterchangeBundle {
         for record in &self.records {
             validate_interchange_key(&record.id, "memory_interchange.id", 128)?;
             if !record_ids.insert(record.id.as_str()) {
-                bail!("memory interchange contains duplicate record ID '{}'", record.id);
+                bail!(
+                    "memory interchange contains duplicate record ID '{}'",
+                    record.id
+                );
             }
             // Validate all user-controlled fields using the canonical domain
             // rules before planning any write.
@@ -507,9 +510,7 @@ impl MemoryInteroperabilityEngine {
     /// subset using JSON-quoted scalars/arrays, so strings are escaped safely
     /// and the same parser can read the exact format back without a YAML
     /// implementation becoming a runtime dependency.
-    pub fn to_obsidian_notes(
-        bundle: &MemoryInterchangeBundle,
-    ) -> Result<Vec<ObsidianMemoryNote>> {
+    pub fn to_obsidian_notes(bundle: &MemoryInterchangeBundle) -> Result<Vec<ObsidianMemoryNote>> {
         bundle.validate()?;
         let mut notes = Vec::with_capacity(bundle.records.len());
         for record in &bundle.records {
@@ -522,7 +523,10 @@ impl MemoryInteroperabilityEngine {
                 .cloned()
                 .collect::<Vec<_>>();
             let fields = vec![
-                format!("astra_memory_version: {}", MEMORY_INTERCHANGE_FORMAT_VERSION),
+                format!(
+                    "astra_memory_version: {}",
+                    MEMORY_INTERCHANGE_FORMAT_VERSION
+                ),
                 format!("id: {}", serde_json::to_string(&record.id)?),
                 format!("kind: {}", serde_json::to_string(&record.kind)?),
                 format!("title: {}", serde_json::to_string(&record.title)?),
@@ -531,7 +535,10 @@ impl MemoryInteroperabilityEngine {
                 format!("confidence: {}", record.confidence),
                 format!("importance: {}", record.importance),
                 format!("created_at_ms: {}", record.created_at_ms),
-                format!("expires_at_ms: {}", serde_json::to_string(&record.expires_at_ms)?),
+                format!(
+                    "expires_at_ms: {}",
+                    serde_json::to_string(&record.expires_at_ms)?
+                ),
                 format!("relationships: {}", serde_json::to_string(&related)?),
             ];
             let markdown = format!("---\n{}\n---\n{}", fields.join("\n"), record.content);
@@ -600,7 +607,10 @@ impl MemoryInteroperabilityEngine {
         let mut items = Vec::with_capacity(bundle.records.len());
         for record in &bundle.records {
             let target_id = imported_memory_id(&target.source_key, &record.id)?;
-            if mapped_ids.insert(record.id.clone(), target_id.clone()).is_some() {
+            if mapped_ids
+                .insert(record.id.clone(), target_id.clone())
+                .is_some()
+            {
                 bail!("duplicate source memory ID '{}'", record.id);
             }
             let reference = format!("astra-import:{}:{}", target.source_key, record.id);
@@ -658,8 +668,7 @@ impl MemoryInteroperabilityEngine {
             if kind == MemoryRelationKind::Supersedes {
                 bail!("Supersedes relationships require an explicit lifecycle operation");
             }
-            let relation_id =
-                imported_relation_id(&target.source_key, &relation.id)?;
+            let relation_id = imported_relation_id(&target.source_key, &relation.id)?;
             let relation_request = NewMemoryRelation {
                 id: MemoryRelationId::new(relation_id)?,
                 source_id: source_id.clone(),
@@ -687,10 +696,7 @@ impl MemoryInteroperabilityEngine {
     /// Apply a previously reviewed plan. Conflicts abort before the first write.
     /// If interrupted midway, retrying the same plan is safe: record IDs and
     /// relationship IDs are deterministic and exact creates are idempotent.
-    pub async fn apply_import_plan(
-        &self,
-        plan: MemoryImportPlan,
-    ) -> Result<MemoryImportReport> {
+    pub async fn apply_import_plan(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
         if plan.conflict_count() > 0 {
             bail!(
                 "memory import has {} conflicts; no writes were attempted",
@@ -763,8 +769,7 @@ impl MemoryInteroperabilityEngine {
                             relationship.source_id
                         )
                     })?;
-                report.relationships_applied =
-                    report.relationships_applied.saturating_add(1);
+                report.relationships_applied = report.relationships_applied.saturating_add(1);
             }
         }
 
@@ -871,17 +876,15 @@ fn parse_obsidian_note(
         expires_at_ms: parse_frontmatter(&fields, "expires_at_ms")?,
     };
     let relationships = match fields.get("relationships") {
-        Some(value) => serde_json::from_str(value)
-            .context("invalid Obsidian relationships frontmatter")?,
+        Some(value) => {
+            serde_json::from_str(value).context("invalid Obsidian relationships frontmatter")?
+        }
         None => Vec::new(),
     };
     Ok((record, relationships))
 }
 
-fn parse_frontmatter<T: DeserializeOwned>(
-    fields: &BTreeMap<&str, &str>,
-    key: &str,
-) -> Result<T> {
+fn parse_frontmatter<T: DeserializeOwned>(fields: &BTreeMap<&str, &str>, key: &str) -> Result<T> {
     let value = fields
         .get(key)
         .with_context(|| format!("Obsidian frontmatter is missing '{key}'"))?;
@@ -892,9 +895,7 @@ fn parse_frontmatter<T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        InMemoryMemoryStore, MemoryWritePolicy,
-    };
+    use crate::{InMemoryMemoryStore, MemoryWritePolicy};
     use std::sync::Arc;
 
     fn test_record(id: &str, content: &str) -> MemoryRecord {
@@ -918,10 +919,7 @@ mod tests {
         .unwrap()
     }
 
-    fn setup() -> (
-        Arc<InMemoryMemoryStore>,
-        MemoryInteroperabilityEngine,
-    ) {
+    fn setup() -> (Arc<InMemoryMemoryStore>, MemoryInteroperabilityEngine) {
         let store = Arc::new(InMemoryMemoryStore::new());
         let memory = MemoryEngine::new(store.clone());
         let gate = HostMemoryWriteGate::new(
@@ -932,12 +930,7 @@ mod tests {
                 allowed_origins: vec![MemoryOrigin::Imported],
             },
         );
-        let engine = MemoryInteroperabilityEngine::new(
-            memory,
-            store.clone(),
-            None,
-            gate,
-        );
+        let engine = MemoryInteroperabilityEngine::new(memory, store.clone(), None, gate);
         (store, engine)
     }
 
@@ -1049,10 +1042,7 @@ mod tests {
         let restored = MemoryInterchangeBundle::from_json(&json).unwrap();
         assert_eq!(restored, bundle);
 
-        let future = json.replace(
-            "\"format_version\": 1",
-            "\"format_version\": 99",
-        );
+        let future = json.replace("\"format_version\": 1", "\"format_version\": 99");
         assert!(MemoryInterchangeBundle::from_json(&future).is_err());
     }
 
@@ -1082,7 +1072,11 @@ mod tests {
         let plan = engine.plan_import(&bundle, target.clone()).await.unwrap();
         assert_eq!(plan.create_count(), 1);
         assert_eq!(plan.conflict_count(), 0);
-        assert!(store.get_memory(plan.items[0].target_id.clone()).await.unwrap().is_none());
+        assert!(store
+            .get_memory(plan.items[0].target_id.clone())
+            .await
+            .unwrap()
+            .is_none());
 
         let first = engine.apply_import_plan(plan).await.unwrap();
         assert_eq!(first.memories_created, 1);
@@ -1146,7 +1140,10 @@ mod tests {
         let plan = engine.plan_import(&bundle, target).await.unwrap();
         assert_eq!(plan.conflict_count(), 1);
         assert!(engine.apply_import_plan(plan).await.is_err());
-        assert_eq!(store.get_memory(target_id).await.unwrap().unwrap().content, "Different content.");
+        assert_eq!(
+            store.get_memory(target_id).await.unwrap().unwrap().content,
+            "Different content."
+        );
     }
 
     #[test]
