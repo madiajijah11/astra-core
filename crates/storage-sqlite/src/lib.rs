@@ -4387,7 +4387,6 @@ impl MemoryRelationStore for SqliteSessionStore {
         let mut transaction = self.pool.begin().await?;
         reserve_memory_relation_writer(&mut transaction, &input.source_id, &input.target_id)
             .await?;
-        validate_relation_endpoints(&mut transaction, &input.source_id, &input.target_id).await?;
 
         let relation = MemoryRelation {
             id: input.id,
@@ -4415,6 +4414,11 @@ impl MemoryRelationStore for SqliteSessionStore {
             transaction.commit().await?;
             return Ok(saved);
         }
+
+        // Exact retries remain idempotent even if an endpoint was archived
+        // after the relationship was first inserted.
+        validate_relation_endpoints(&mut transaction, &relation.source_id, &relation.target_id)
+            .await?;
 
         sqlx::query(
             "INSERT INTO memory_relations (
@@ -5221,18 +5225,16 @@ mod tests {
             .unwrap();
         }
 
-        let created = MemoryRelationStore::create_memory_relation(
-            &store,
-            memory_relation(
-                "relation-shared",
-                "relation-b",
-                "relation-a",
-                MemoryRelationKind::RelatedTo,
-                1_500,
-            ),
-        )
-        .await
-        .unwrap();
+        let relation_input = memory_relation(
+            "relation-shared",
+            "relation-b",
+            "relation-a",
+            MemoryRelationKind::RelatedTo,
+            1_500,
+        );
+        let created = MemoryRelationStore::create_memory_relation(&store, relation_input.clone())
+            .await
+            .unwrap();
         assert_eq!(created.source_id.as_str(), "relation-a");
         assert_eq!(created.target_id.as_str(), "relation-b");
 
@@ -5249,7 +5251,22 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(listed_from_source, vec![created.clone()]);
-        assert_eq!(listed_from_target, vec![created]);
+        assert_eq!(listed_from_target, vec![created.clone()]);
+
+        MemoryStore::archive_memory(
+            &store,
+            ArchiveMemoryRequest {
+                id: MemoryId::new("relation-b").unwrap(),
+                expected_version: 1,
+                archived_at_ms: 1_800,
+            },
+        )
+        .await
+        .unwrap();
+        let retried = MemoryRelationStore::create_memory_relation(&store, relation_input)
+            .await
+            .unwrap();
+        assert_eq!(retried, created);
 
         assert!(MemoryRelationStore::create_memory_relation(
             &store,
