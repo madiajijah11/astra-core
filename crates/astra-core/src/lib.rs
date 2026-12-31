@@ -8,6 +8,7 @@ pub mod events;
 pub mod memory;
 pub mod memory_relations;
 pub mod memory_review;
+pub mod deduplication;
 pub mod recovery;
 pub mod retrieval;
 pub mod runtime;
@@ -87,4 +88,11 @@ pub use memory_review::{
     ApproveMemoryReviewRequest, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine,
     MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
     RejectMemoryReviewRequest, SubmitMemoryReviewRequest, MAX_MEMORY_REVIEW_RESULTS,
+};
+
+pub use deduplication::{
+    MemoryConsolidationPlan, MemoryConsolidationSourceSnapshot, MemoryDeduplicationEngine,
+    MemoryDeduplicationPolicy, MemoryDeduplicationReport, MemoryDeduplicationRequest,
+    MemoryDuplicateMatch, MemoryDuplicateReason, MAX_CONSOLIDATION_SOURCES,
+    MAX_DEDUPLICATION_CANDIDATES, MAX_DEDUPLICATION_RESULTS, MIN_CONSOLIDATION_SOURCES,
 };
