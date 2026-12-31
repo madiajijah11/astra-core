@@ -108,7 +108,9 @@ pub use consolidation_workflow::{
 
 pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_maintenance::{
-    MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode,
-    MemoryMaintenanceLease, MemoryMaintenanceRunReport, MemoryMaintenanceSchedule,
+    MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,
+    MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceRunReport,
+    MemoryMaintenanceSchedule,
     MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler, MemoryMaintenanceStore,
+    SystemMemoryMaintenanceClock,
 };

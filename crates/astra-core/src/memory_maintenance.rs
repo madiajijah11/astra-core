@@ -7,7 +7,10 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const MAX_INTERVAL_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
 const MAX_LEASE_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
@@ -170,6 +173,25 @@ impl MemoryMaintenanceFailureCode {
     }
 }
 
+/// Supplies wall-clock time to lease-safe maintenance operations.
+pub trait MemoryMaintenanceClock: Send + Sync {
+    fn now_ms(&self) -> Result<i64>;
+}
+
+/// Production clock backed by the system UTC clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemMemoryMaintenanceClock;
+
+impl MemoryMaintenanceClock for SystemMemoryMaintenanceClock {
+    fn now_ms(&self) -> Result<i64> {
+        let duration = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?;
+        i64::try_from(duration.as_millis())
+            .context("system clock timestamp exceeds supported range")
+    }
+}
+
 #[async_trait]
 pub trait MemoryMaintenanceStore: Send + Sync {
     async fn create_schedule(
@@ -188,6 +210,12 @@ pub trait MemoryMaintenanceStore: Send + Sync {
         owner_id: String,
         now_ms: i64,
     ) -> Result<Option<MemoryMaintenanceCheckpoint>>;
+
+    async fn renew_lease(
+        &self,
+        lease: MemoryMaintenanceLease,
+        now_ms: i64,
+    ) -> Result<MemoryMaintenanceLease>;
 
     async fn advance_checkpoint(
         &self,
@@ -237,6 +265,7 @@ pub struct MemoryMaintenanceScheduler {
     scan_store: Arc<dyn MemoryScanStore>,
     candidate_source: Arc<dyn MemoryMaintenanceCandidateSource>,
     workflow: MemoryConsolidationWorkflow,
+    clock: Arc<dyn MemoryMaintenanceClock>,
 }
 
 impl MemoryMaintenanceScheduler {
@@ -246,11 +275,28 @@ impl MemoryMaintenanceScheduler {
         candidate_source: Arc<dyn MemoryMaintenanceCandidateSource>,
         workflow: MemoryConsolidationWorkflow,
     ) -> Self {
+        Self::with_clock(
+            store,
+            scan_store,
+            candidate_source,
+            workflow,
+            Arc::new(SystemMemoryMaintenanceClock),
+        )
+    }
+
+    pub fn with_clock(
+        store: Arc<dyn MemoryMaintenanceStore>,
+        scan_store: Arc<dyn MemoryScanStore>,
+        candidate_source: Arc<dyn MemoryMaintenanceCandidateSource>,
+        workflow: MemoryConsolidationWorkflow,
+        clock: Arc<dyn MemoryMaintenanceClock>,
+    ) -> Self {
         Self {
             store,
             scan_store,
             candidate_source,
             workflow,
+            clock,
         }
     }
 
@@ -285,6 +331,12 @@ impl MemoryMaintenanceScheduler {
         let run_id = checkpoint.lease.run_id.clone();
 
         loop {
+            let lease_now_ms = self.clock.now_ms()?;
+            checkpoint.lease = self
+                .store
+                .renew_lease(checkpoint.lease.clone(), lease_now_ms)
+                .await?;
+
             let page = match self
                 .scan_store
                 .scan_active_memories(MemoryScanQuery {
@@ -300,7 +352,7 @@ impl MemoryMaintenanceScheduler {
                         .store
                         .fail_run(
                             checkpoint.lease.clone(),
-                            now_ms,
+                            self.clock.now_ms()?,
                             MemoryMaintenanceFailureCode::ScanFailed,
                         )
                         .await;
@@ -313,6 +365,12 @@ impl MemoryMaintenanceScheduler {
             validate_scan_page(&page, &checkpoint, scan_as_of_ms, schedule.batch_size)?;
 
             for memory in page {
+                let lease_now_ms = self.clock.now_ms()?;
+                checkpoint.lease = self
+                    .store
+                    .renew_lease(checkpoint.lease.clone(), lease_now_ms)
+                    .await?;
+
                 let request = match self
                     .candidate_source
                     .build_request(
@@ -328,7 +386,7 @@ impl MemoryMaintenanceScheduler {
                             .store
                             .fail_run(
                                 checkpoint.lease.clone(),
-                                now_ms,
+                                self.clock.now_ms()?,
                                 MemoryMaintenanceFailureCode::CandidateSourceFailed,
                             )
                             .await;
@@ -414,16 +472,26 @@ impl MemoryMaintenanceScheduler {
                 }
 
                 checkpoint.cursor_after = Some(memory.id);
+                let checkpoint_now_ms = self.clock.now_ms()?;
+                checkpoint.lease = self
+                    .store
+                    .renew_lease(checkpoint.lease.clone(), checkpoint_now_ms)
+                    .await?;
                 checkpoint = self
                     .store
-                    .advance_checkpoint(checkpoint, now_ms)
+                    .advance_checkpoint(checkpoint, checkpoint_now_ms)
                     .await
                     .context("failed to persist memory maintenance checkpoint")?;
             }
         }
 
+        let completed_at_ms = self.clock.now_ms()?.max(scan_as_of_ms);
+        checkpoint.lease = self
+            .store
+            .renew_lease(checkpoint.lease.clone(), completed_at_ms)
+            .await?;
         self.store
-            .complete_run(checkpoint.lease.clone(), now_ms.max(scan_as_of_ms))
+            .complete_run(checkpoint.lease.clone(), completed_at_ms)
             .await
             .context("failed to complete memory maintenance run")?;
         Ok(Some(MemoryMaintenanceRunReport {
