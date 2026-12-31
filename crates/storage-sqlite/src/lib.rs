@@ -10455,7 +10455,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            second.iter().map(|memory| memory.id.as_str()).collect::<Vec<_>>(),
+            second
+                .iter()
+                .map(|memory| memory.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["scan-b"]
         );
         store.close().await;
@@ -10559,10 +10562,15 @@ mod tests {
         assert_eq!(lease_two.processed_count, 1);
         assert_eq!(lease_two.skipped_without_duplicates, 1);
         assert_eq!(lease_two.attempt_count, 2);
-        assert_eq!(lease_two.lease.fencing_token, lease_one.lease.fencing_token + 1);
-        assert!(MemoryMaintenanceStore::advance_checkpoint(&reopened, saved, 12_001)
-            .await
-            .is_err());
+        assert_eq!(
+            lease_two.lease.fencing_token,
+            lease_one.lease.fencing_token + 1
+        );
+        assert!(
+            MemoryMaintenanceStore::advance_checkpoint(&reopened, saved, 12_001)
+                .await
+                .is_err()
+        );
 
         let mut next = lease_two.clone();
         next.cursor_after = Some(MemoryId::new("memory-020").unwrap());
@@ -10629,19 +10637,21 @@ mod tests {
         .await
         .unwrap();
 
-        let run_status: String = sqlx::query_scalar(
-            "SELECT status FROM memory_maintenance_runs WHERE run_id = ?1",
-        )
-        .bind(&second.lease.run_id)
-        .fetch_one(&store.pool)
-        .await
-        .unwrap();
+        let run_status: String =
+            sqlx::query_scalar("SELECT status FROM memory_maintenance_runs WHERE run_id = ?1")
+                .bind(&second.lease.run_id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
         assert_eq!(run_status, "failed");
         let updated_schedule = MemoryMaintenanceStore::get_schedule(&store, schedule.id.clone())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(updated_schedule.next_run_at_ms, 2_002 + schedule.interval_ms);
+        assert_eq!(
+            updated_schedule.next_run_at_ms,
+            2_002 + schedule.interval_ms
+        );
         store.close().await;
     }
 
