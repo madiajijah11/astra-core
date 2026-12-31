@@ -5,26 +5,25 @@
 
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    cosine_similarity, memory_content_sha256, memory_query_terms, memory_relevance_score,
-    sort_memory_search_results, sort_memory_vector_search_results, ArchiveMemoryRequest,
-    AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest, ConsumeToolApprovalRequest,
-    ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
-    ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest, MemoryEmbedding,
-    MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord,
-    ApproveMemoryReviewRequest, MemoryRelation, MemoryRelationId, MemoryRelationKind,
-    MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
-    MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery,
-    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession,
-    MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
-    MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
-    PendingTurnQuery, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
-    SupersedeMemoryRequest, ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId,
-    ToolApprovalRecord, ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError,
-    ToolApprovalStoreErrorCode, ToolAuditEvent, ToolAuditEventKind, ToolAuditSink,
-    ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode,
-    ToolExecutionLedger, ToolExecutionLedgerRecord, ToolExecutionLedgerStatus,
-    ToolExecutionResolution, ToolId, ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus,
-    UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
+    sort_memory_search_results, sort_memory_vector_search_results, ApproveMemoryReviewRequest,
+    ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
+    ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
+    ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
+    MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
+    MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery,
+    MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery, MemorySearchResult,
+    MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
+    MemoryVectorSearchResult, MemoryVectorStore, MessageId, MessageListQuery,
+    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery, Session,
+    SessionId, SessionListQuery, SessionStatus, SessionStore, SupersedeMemoryRequest,
+    ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
+    ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
+    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
+    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
+    ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest,
+    RejectMemoryReviewRequest, SubmitMemoryReviewRequest, MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -1214,10 +1213,8 @@ async fn reserve_memory_review_writer(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     candidate_id: &MemoryReviewId,
 ) -> Result<()> {
-    sqlx::query(
-        "UPDATE memory_review_candidates SET version = version WHERE candidate_id = ?1",
-    )
-    .bind(candidate_id.as_str())
+    sqlx::query("UPDATE memory_review_candidates SET version = version WHERE candidate_id = ?1")
+        .bind(candidate_id.as_str())
     .execute(&mut **transaction)
     .await
     .context("failed to reserve memory review writer")?;
@@ -4186,6 +4183,34 @@ impl MemoryStore for SqliteSessionStore {
         let record = input.into_record()?;
         let (namespace_kind, agent_id) = memory_namespace_to_db(&record.namespace)?;
         let mut transaction = self.pool.begin().await?;
+
+        // Serialize against review submission and prevent direct creation from
+        // bypassing a pending candidate with the same memory ID.
+        sqlx::query(
+            "UPDATE memory_review_candidates SET version = version
+             WHERE memory_id = ?1 AND status = 'pending'",
+        )
+        .bind(record.id.as_str())
+        .execute(&mut *transaction)
+        .await
+        .context("failed to reserve memory ID against pending review")?;
+        let pending_review: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM memory_review_candidates
+                WHERE memory_id = ?1 AND status = 'pending'
+            )",
+        )
+        .bind(record.id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("failed to check pending memory review before direct creation")?;
+        if pending_review {
+            bail!(
+                "memory '{}' has a pending review candidate and cannot be created directly",
+                record.id
+            );
+        }
+
         sqlx::query(
             r#"
             INSERT INTO memories (
@@ -4808,7 +4833,9 @@ impl MemoryReviewStore for SqliteSessionStore {
         .context("failed to check existing memory review candidate")?;
         if let Some(row) = existing {
             let saved = memory_review_candidate_from_row(row)?;
-            if saved.memory != candidate.memory || saved.submitted_at_ms != candidate.submitted_at_ms {
+            if saved.memory != candidate.memory
+                || saved.submitted_at_ms != candidate.submitted_at_ms
+            {
                 bail!(
                     "memory review ID '{}' is already bound to different candidate data",
                     candidate.id
@@ -4818,13 +4845,12 @@ impl MemoryReviewStore for SqliteSessionStore {
             return Ok(saved);
         }
 
-        let existing_memory: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)",
-        )
-        .bind(candidate.memory.id.as_str())
-        .fetch_one(&mut *transaction)
-        .await
-        .context("failed to check existing memory before review submission")?;
+        let existing_memory: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)")
+                .bind(candidate.memory.id.as_str())
+                .fetch_one(&mut *transaction)
+                .await
+                .context("failed to check existing memory before review submission")?;
         if existing_memory {
             bail!(
                 "memory '{}' already exists; submit a distinct memory ID for review",
@@ -4871,10 +4897,7 @@ impl MemoryReviewStore for SqliteSessionStore {
         Ok(candidate)
     }
 
-    async fn get_memory_review(
-        &self,
-        id: MemoryReviewId,
-    ) -> Result<Option<MemoryReviewCandidate>> {
+    async fn get_memory_review(&self, id: MemoryReviewId) -> Result<Option<MemoryReviewCandidate>> {
         let row = sqlx::query(&format!(
             "SELECT {MEMORY_REVIEW_COLUMNS} FROM memory_review_candidates WHERE candidate_id = ?1"
         ))
@@ -4947,7 +4970,8 @@ impl MemoryReviewStore for SqliteSessionStore {
             .await
             .context("failed to read approved memory on review retry")?
             .with_context(|| "approved memory is missing")?;
-            let tags = memory_tags_for_id_tx(&mut transaction, candidate.memory.id.as_str()).await?;
+            let tags =
+                memory_tags_for_id_tx(&mut transaction, candidate.memory.id.as_str()).await?;
             let approved_memory = memory_from_row(memory_row, tags)?;
             let decision = MemoryReviewDecision {
                 candidate,
@@ -5463,6 +5487,27 @@ mod tests {
         }
     }
 
+    fn submit_memory_review(
+        candidate_id: &str,
+        memory_id: &str,
+        content: &str,
+    ) -> SubmitMemoryReviewRequest {
+        SubmitMemoryReviewRequest {
+            id: MemoryReviewId::new(candidate_id).unwrap(),
+            memory: new_memory(MemoryFixture {
+                id: memory_id,
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Review candidate",
+                content,
+                tags: &["candidate", "review"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
+            submitted_at_ms: 1_500,
+        }
+    }
+
     fn embedding_model() -> EmbeddingModel {
         EmbeddingModel {
             provider_id: "local-test".into(),
@@ -5740,6 +5785,241 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tie-a", "tie-b"]
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn pending_review_is_hidden_until_atomic_approval_and_retry_is_idempotent() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let candidate = MemoryReviewStore::submit_memory_review(
+            &store,
+            submit_memory_review(
+                "review-approved",
+                "review-memory-approved",
+                "This candidate is reviewable and should stay hidden.",
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate.status, MemoryReviewStatus::Pending);
+        assert_eq!(candidate.version, 1);
+
+        let before_approval = MemoryStore::get_memory(
+            &store,
+            MemoryId::new("review-memory-approved").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(before_approval.is_none());
+        let lexical_before = MemoryStore::search_memories(
+            &store,
+            memory_query(MemorySearchScope::Shared, Some("reviewable")),
+        )
+        .await
+        .unwrap();
+        assert!(lexical_before.is_empty());
+        let pending = MemoryReviewStore::list_memory_reviews(
+            &store,
+            MemoryReviewListQuery {
+                status: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id.as_str(), "review-approved");
+
+        let request = ApproveMemoryReviewRequest {
+            id: MemoryReviewId::new("review-approved").unwrap(),
+            expected_version: 1,
+            reviewer_id: "human-reviewer-1".into(),
+            reviewed_at_ms: 2_000,
+        };
+        let approved = MemoryReviewStore::approve_memory_review(&store, request.clone())
+            .await
+            .unwrap();
+        approved.validate().unwrap();
+        assert_eq!(approved.candidate.status, MemoryReviewStatus::Approved);
+        assert_eq!(approved.candidate.version, 2);
+        let active = approved.approved_memory.clone().unwrap();
+        assert_eq!(active.status, MemoryStatus::Active);
+        assert_eq!(active.id.as_str(), "review-memory-approved");
+
+        let saved = MemoryStore::get_memory(&store, active.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, active);
+        let pending_after = MemoryReviewStore::list_memory_reviews(
+            &store,
+            MemoryReviewListQuery {
+                status: None,
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(pending_after.is_empty());
+        let approved_list = MemoryReviewStore::list_memory_reviews(
+            &store,
+            MemoryReviewListQuery {
+                status: Some(MemoryReviewStatus::Approved),
+                limit: 20,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(approved_list.len(), 1);
+        assert_eq!(approved_list[0], approved.candidate);
+
+        let retry = MemoryReviewStore::approve_memory_review(&store, request)
+            .await
+            .unwrap();
+        assert_eq!(retry, approved);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_review_never_creates_active_memory_and_preserves_reason() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        MemoryReviewStore::submit_memory_review(
+            &store,
+            submit_memory_review(
+                "review-rejected",
+                "review-memory-rejected",
+                "This candidate should be rejected.",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let request = RejectMemoryReviewRequest {
+            id: MemoryReviewId::new("review-rejected").unwrap(),
+            expected_version: 1,
+            reviewer_id: "human-reviewer-2".into(),
+            reviewed_at_ms: 2_100,
+            reason: "Source is insufficiently reliable.".into(),
+        };
+        let rejected = MemoryReviewStore::reject_memory_review(&store, request.clone())
+            .await
+            .unwrap();
+        rejected.validate().unwrap();
+        assert_eq!(rejected.candidate.status, MemoryReviewStatus::Rejected);
+        assert_eq!(
+            rejected.candidate.rejection_reason.as_deref(),
+            Some("Source is insufficiently reliable.")
+        );
+        assert!(rejected.approved_memory.is_none());
+        assert!(
+            MemoryStore::get_memory(
+                &store,
+                MemoryId::new("review-memory-rejected").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        let retry = MemoryReviewStore::reject_memory_review(&store, request)
+            .await
+            .unwrap();
+        assert_eq!(retry, rejected);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn review_version_conflict_keeps_candidate_pending_and_direct_create_cannot_bypass_queue() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        MemoryReviewStore::submit_memory_review(
+            &store,
+            submit_memory_review(
+                "review-conflict",
+                "review-memory-conflict",
+                "Candidate with an optimistic review version.",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let stale_approval = ApproveMemoryReviewRequest {
+            id: MemoryReviewId::new("review-conflict").unwrap(),
+            expected_version: 2,
+            reviewer_id: "human-reviewer-3".into(),
+            reviewed_at_ms: 2_000,
+        };
+        assert!(
+            MemoryReviewStore::approve_memory_review(&store, stale_approval)
+                .await
+                .is_err()
+        );
+
+        let direct_create = MemoryStore::create_memory(
+            &store,
+            new_memory(MemoryFixture {
+                id: "review-memory-conflict",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Bypass attempt",
+                content: "This direct write must not bypass review.",
+                tags: &["candidate"],
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            }),
+        )
+        .await;
+        assert!(direct_create.is_err());
+
+        let saved = MemoryReviewStore::get_memory_review(
+            &store,
+            MemoryReviewId::new("review-conflict").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved.status, MemoryReviewStatus::Pending);
+        assert_eq!(saved.version, 1);
+        assert!(
+            MemoryStore::get_memory(
+                &store,
+                MemoryId::new("review-memory-conflict").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn review_submission_is_idempotent_and_only_one_pending_candidate_per_memory() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let request = submit_memory_review(
+            "review-unique-1",
+            "review-memory-unique",
+            "One pending candidate for one memory ID.",
+        );
+        let first = MemoryReviewStore::submit_memory_review(&store, request.clone())
+            .await
+            .unwrap();
+        let retry = MemoryReviewStore::submit_memory_review(&store, request)
+            .await
+            .unwrap();
+        assert_eq!(retry, first);
+
+        let duplicate = MemoryReviewStore::submit_memory_review(
+            &store,
+            submit_memory_review(
+                "review-unique-2",
+                "review-memory-unique",
+                "A second review ID cannot create a duplicate pending candidate.",
+            ),
+        )
+        .await;
+        assert!(duplicate.is_err());
         store.close().await;
     }
 
@@ -6446,6 +6726,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_v9_database_to_v10_and_preserves_memory_relations() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v9-to-v10.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        create_schema_v7(&mut transaction).await.unwrap();
+        create_schema_v8(&mut transaction).await.unwrap();
+        create_schema_v9(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        for id in ["review-migration-a", "review-migration-b"] {
+            sqlx::query(
+                r#"
+                INSERT INTO memories (
+                    memory_id, namespace_kind, agent_id, kind, title, content,
+                    provenance_origin, provenance_reference, confidence, importance,
+                    status, created_at_ms, updated_at_ms, expires_at_ms, version
+                ) VALUES (?1, 'shared', NULL, 'fact', ?1, 'Preserve this legacy relation.',
+                    'imported', 'migration:v9', 90, 4, 'active', 1000, 1000, NULL, 1)
+                "#,
+            )
+            .bind(id)
+            .execute(&legacy)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO memory_relations (
+                relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             ) VALUES ('legacy-relation', 'review-migration-a', 'review-migration-b',
+                'related_to', 1500)",
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 9);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let migrated_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated_version, 10);
+        let relations = MemoryRelationStore::list_memory_relations(
+            &store,
+            MemoryId::new("review-migration-a").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(relations.len(), 1);
+        assert_eq!(relations[0].id.as_str(), "legacy-relation");
+
+        let review_table_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'table' AND name = 'memory_review_candidates'
+            )",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(review_table_exists);
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn migrates_v8_database_to_v9_and_preserves_existing_memory_vectors() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v8-to-v9.sqlite");
@@ -6519,7 +6877,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 9);
+        assert_eq!(migrated_version, 10);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preserved-memory").unwrap())
             .await
             .unwrap()
@@ -6598,7 +6956,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 9);
+        assert_eq!(migrated_version, 10);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
             .await
             .unwrap()
@@ -6649,7 +7007,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 9);
+        assert_eq!(migrated_version, 10);
 
         let session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -7016,7 +7374,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -7616,7 +7974,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -7694,7 +8052,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -8729,7 +9087,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 9);
+        assert_eq!(version, 10);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
