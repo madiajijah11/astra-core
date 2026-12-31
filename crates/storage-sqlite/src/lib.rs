@@ -11,10 +11,12 @@ use astra_core::{
     ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
     ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest, MemoryEmbedding,
     MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord,
-    MemorySearchQuery, MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
+    MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemorySearchQuery,
+    MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession,
     MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore, MessageId,
     MessageListQuery, NewConversationMessage, NewMemory, NewSession, PendingTurnQuery, Session,
-    SessionId, SessionListQuery, SessionStatus, SessionStore, ToolApprovalDecision,
+    SessionId, SessionListQuery, SessionStatus, SessionStore, SupersedeMemoryRequest,
+    NewMemoryRelation, ToolApprovalDecision,
     ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
     ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
     ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
@@ -1054,6 +1056,84 @@ fn memory_embedding_from_row(row: SqliteRow) -> Result<MemoryEmbedding> {
     };
     embedding.validate()?;
     Ok(embedding)
+}
+
+fn memory_relation_from_row(row: SqliteRow) -> Result<MemoryRelation> {
+    let relation = MemoryRelation {
+        id: MemoryRelationId::new(row.try_get::<String, _>("relation_id")?)?,
+        source_id: MemoryId::new(row.try_get::<String, _>("source_memory_id")?)?,
+        target_id: MemoryId::new(row.try_get::<String, _>("target_memory_id")?)?,
+        kind: MemoryRelationKind::from_db_str(&row.try_get::<String, _>("relation_kind")?)?,
+        created_at_ms: row.try_get("created_at_ms")?,
+    };
+    relation.validate()?;
+    Ok(relation)
+}
+
+async fn reserve_memory_relation_writer(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: &MemoryId,
+    target_id: &MemoryId,
+) -> Result<()> {
+    // Acquire SQLite's writer reservation before reading endpoint state.
+    sqlx::query(
+        "UPDATE memories SET version = version
+         WHERE memory_id = ?1 OR memory_id = ?2",
+    )
+    .bind(source_id.as_str())
+    .bind(target_id.as_str())
+    .execute(&mut **transaction)
+    .await
+    .context("failed to reserve memory relationship writer")?;
+    Ok(())
+}
+
+async fn validate_relation_endpoints(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    source_id: &MemoryId,
+    target_id: &MemoryId,
+) -> Result<(String, Option<String>)> {
+    let row = sqlx::query(
+        r#"
+        SELECT
+            source.namespace_kind AS source_namespace_kind,
+            source.agent_id AS source_agent_id,
+            source.status AS source_status,
+            target.namespace_kind AS target_namespace_kind,
+            target.agent_id AS target_agent_id,
+            target.status AS target_status
+        FROM memories AS source
+        INNER JOIN memories AS target
+            ON target.memory_id = ?2
+        WHERE source.memory_id = ?1
+        "#,
+    )
+    .bind(source_id.as_str())
+    .bind(target_id.as_str())
+    .fetch_optional(&mut **transaction)
+    .await
+    .context("failed to load memory relationship endpoints")?
+    .with_context(|| {
+        format!(
+            "memory relationship endpoints '{}' and '{}' must both exist",
+            source_id, target_id
+        )
+    })?;
+
+    let source_namespace: String = row.try_get("source_namespace_kind")?;
+    let source_agent: Option<String> = row.try_get("source_agent_id")?;
+    let source_status: String = row.try_get("source_status")?;
+    let target_namespace: String = row.try_get("target_namespace_kind")?;
+    let target_agent: Option<String> = row.try_get("target_agent_id")?;
+    let target_status: String = row.try_get("target_status")?;
+
+    if source_namespace != target_namespace || source_agent != target_agent {
+        bail!("memory relationships cannot cross namespace boundaries");
+    }
+    if source_status != "active" || target_status != "active" {
+        bail!("memory relationships require both endpoints to be active");
+    }
+    Ok((source_namespace, source_agent))
 }
 
 fn status_to_db(status: SessionStatus) -> &'static str {
@@ -4295,6 +4375,234 @@ impl MemoryStore for SqliteSessionStore {
             .await
             .context("failed to finish memory search transaction")?;
         Ok(results)
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryRelationStore for SqliteSessionStore {
+    async fn create_memory_relation(
+        &self,
+        input: NewMemoryRelation,
+    ) -> Result<MemoryRelation> {
+        let input = input.normalized()?;
+        if input.kind == MemoryRelationKind::Supersedes {
+            bail!("use supersede_memory for atomic supersession");
+        }
+        let mut transaction = self.pool.begin().await?;
+        reserve_memory_relation_writer(&mut transaction, &input.source_id, &input.target_id)
+            .await?;
+        validate_relation_endpoints(&mut transaction, &input.source_id, &input.target_id)
+            .await?;
+
+        let relation = MemoryRelation {
+            id: input.id,
+            source_id: input.source_id,
+            target_id: input.target_id,
+            kind: input.kind,
+            created_at_ms: input.created_at_ms,
+        };
+        let existing = sqlx::query(
+            "SELECT relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             FROM memory_relations WHERE relation_id = ?1",
+        )
+        .bind(relation.id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to check existing memory relation ID")?;
+        if let Some(row) = existing {
+            let saved = memory_relation_from_row(row)?;
+            if saved != relation {
+                bail!(
+                    "memory relation ID '{}' is already bound to different relationship data",
+                    relation.id
+                );
+            }
+            transaction.commit().await?;
+            return Ok(saved);
+        }
+
+        sqlx::query(
+            "INSERT INTO memory_relations (
+                relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(relation.id.as_str())
+        .bind(relation.source_id.as_str())
+        .bind(relation.target_id.as_str())
+        .bind(relation.kind.as_db_str())
+        .bind(relation.created_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("memory relationship already exists or violates SQLite constraints")?;
+
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory relationship")?;
+        Ok(relation)
+    }
+
+    async fn list_memory_relations(
+        &self,
+        memory_id: MemoryId,
+    ) -> Result<Vec<MemoryRelation>> {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE memory_id = ?1)",
+        )
+        .bind(memory_id.as_str())
+        .fetch_one(&self.pool)
+        .await
+        .context("failed to check memory before listing relationships")?;
+        if !exists {
+            bail!("memory '{}' does not exist", memory_id);
+        }
+
+        let rows = sqlx::query(
+            "SELECT relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             FROM memory_relations
+             WHERE source_memory_id = ?1 OR target_memory_id = ?1
+             ORDER BY created_at_ms ASC, relation_id ASC",
+        )
+        .bind(memory_id.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .context("failed to list memory relationships")?;
+        rows.into_iter().map(memory_relation_from_row).collect()
+    }
+
+    async fn supersede_memory(
+        &self,
+        request: SupersedeMemoryRequest,
+    ) -> Result<MemorySupersession> {
+        request.validate()?;
+        let expected_version = i64::try_from(request.expected_target_version)
+            .context("memory expected target version exceeds SQLite integer range")?;
+        if expected_version == i64::MAX {
+            bail!("memory version cannot be incremented beyond SQLite integer range");
+        }
+
+        let mut transaction = self.pool.begin().await?;
+        reserve_memory_relation_writer(&mut transaction, &request.source_id, &request.target_id)
+            .await?;
+
+        let existing = sqlx::query(
+            "SELECT relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             FROM memory_relations WHERE relation_id = ?1",
+        )
+        .bind(request.relation_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .context("failed to check existing supersession relation")?;
+        if let Some(row) = existing {
+            let relation = memory_relation_from_row(row)?;
+            if relation.source_id != request.source_id
+                || relation.target_id != request.target_id
+                || relation.kind != MemoryRelationKind::Supersedes
+                || relation.created_at_ms != request.superseded_at_ms
+            {
+                bail!(
+                    "memory relation ID '{}' is already bound to different relationship data",
+                    request.relation_id
+                );
+            }
+
+            let row = sqlx::query(&format!(
+                "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+            ))
+            .bind(request.target_id.as_str())
+            .fetch_optional(&mut *transaction)
+            .await
+            .context("failed to read archived memory for supersession retry")?
+            .with_context(|| format!("superseded memory '{}' no longer exists", request.target_id))?;
+            let tags = memory_tags_for_id_tx(&mut transaction, request.target_id.as_str()).await?;
+            let archived_memory = memory_from_row(row, tags)?;
+            if archived_memory.status != MemoryStatus::Archived {
+                bail!("supersession relation exists but its target is not archived");
+            }
+            transaction.commit().await?;
+            return Ok(MemorySupersession {
+                relation,
+                archived_memory,
+            });
+        }
+
+        validate_relation_endpoints(&mut transaction, &request.source_id, &request.target_id)
+            .await?;
+
+        let target_row = sqlx::query(
+            "SELECT version, updated_at_ms FROM memories WHERE memory_id = ?1",
+        )
+        .bind(request.target_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("failed to load supersession target state")?;
+        let target_version: i64 = target_row.try_get("version")?;
+        let target_updated_at_ms: i64 = target_row.try_get("updated_at_ms")?;
+        if target_version != expected_version {
+            bail!(
+                "memory '{}' version conflict: expected {}, current {}",
+                request.target_id,
+                expected_version,
+                target_version
+            );
+        }
+        if request.superseded_at_ms < target_updated_at_ms {
+            bail!("memory.superseded_at_ms must not move target update time backwards");
+        }
+
+        let relation = MemoryRelation {
+            id: request.relation_id,
+            source_id: request.source_id,
+            target_id: request.target_id,
+            kind: MemoryRelationKind::Supersedes,
+            created_at_ms: request.superseded_at_ms,
+        };
+        relation.validate()?;
+        sqlx::query(
+            "INSERT INTO memory_relations (
+                relation_id, source_memory_id, target_memory_id, relation_kind, created_at_ms
+             ) VALUES (?1, ?2, ?3, 'supersedes', ?4)",
+        )
+        .bind(relation.id.as_str())
+        .bind(relation.source_id.as_str())
+        .bind(relation.target_id.as_str())
+        .bind(relation.created_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to insert supersession relationship")?;
+
+        let archived = sqlx::query(
+            "UPDATE memories SET status = 'archived', updated_at_ms = ?3, version = version + 1
+             WHERE memory_id = ?1 AND version = ?2 AND status = 'active' AND updated_at_ms <= ?3",
+        )
+        .bind(relation.target_id.as_str())
+        .bind(expected_version)
+        .bind(request.superseded_at_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to archive superseded memory")?;
+        if archived.rows_affected() != 1 {
+            bail!("supersession target changed while being archived");
+        }
+
+        let row = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories WHERE memory_id = ?1"
+        ))
+        .bind(relation.target_id.as_str())
+        .fetch_one(&mut *transaction)
+        .await
+        .context("superseded memory disappeared before commit")?;
+        let tags = memory_tags_for_id_tx(&mut transaction, relation.target_id.as_str()).await?;
+        let archived_memory = memory_from_row(row, tags)?;
+
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory supersession")?;
+        Ok(MemorySupersession {
+            relation,
+            archived_memory,
+        })
     }
 }
 
