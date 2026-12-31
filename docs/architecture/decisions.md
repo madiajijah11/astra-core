@@ -434,3 +434,23 @@ in the same namespace.
 This milestone does not automatically detect contradictions, deduplicate
 records, merge content, or decide which statement is true. Contradicts is an
 explicit annotation from a trusted caller; it is not a model inference.
+
+
+### ADR-018 implementation and validation record
+
+SQLite schema v9 implements the relation table and the transactional store
+contract. The adapter acquires a SQLite writer reservation before reading
+endpoint state, validates exact namespace equality and Active lifecycle, and
+uses one transaction for relation insertion plus target archival.
+
+Relation creation checks an existing relation ID before applying the current
+endpoint lifecycle rule, so an exact retry remains idempotent after a memory
+was archived later. A relation ID reused with different data fails. Database
+unique constraints independently prevent duplicate endpoint/kind tuples.
+
+Validated by GitHub Actions run #52878737631 on Ubuntu latest and Windows
+Server 2022 with Rust 1.100.1: formatting passed, 171 workspace tests passed
+on each platform (API 1, core 112, provider 9, SQLite 49), and Clippy with
+warnings denied passed.
+
+[Successful Ubuntu + Windows CI run](https://github.com/madiajijah11/astra-core/actions/runs/52878737631).

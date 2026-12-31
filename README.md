@@ -393,8 +393,9 @@ or required. Durable vector storage, semantic recall, and hybrid ranking remain
 separate implementation slices.
 
 
-Durable memory vectors are stored in SQLite schema v8, bound to exact
-provider/model/vector-space identity and a SHA-256 digest of the memory content.
+Durable memory vectors are stored in SQLite schema v9 (introduced in v8),
+bound to exact provider/model/vector-space identity and a SHA-256 digest of
+the memory content. Schema v9 also stores explicit memory graph relationships.
 Semantic retrieval excludes stale vectors and enforces the same namespace,
 active-status, and expiry boundaries as lexical recall. The current SQLite
 semantic search is an exact scan; a vector index is a later optimization.
@@ -413,3 +414,10 @@ Memory records can carry explicit `RelatedTo`, `Contradicts`, `DerivedFrom`, and
 `Supersedes` links. Supersession archives the older record atomically with its
 relation, preserving history rather than silently overwriting it. Private-agent
 relationships cannot cross namespace boundaries.
+
+
+SQLite schema v9 implements durable memory relations. RelatedTo and Contradicts
+are symmetric; DerivedFrom and Supersedes are directed. Relationship endpoints
+must share the exact namespace. Explicit supersession creates the relation and
+archives the target atomically with optimistic version checking. The original
+memory content remains preserved.
