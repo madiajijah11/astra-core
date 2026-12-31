@@ -457,3 +457,25 @@ relationships, archives every source, and marks the review approved atomically.
 A changed or missing source aborts the entire transaction. Rejection leaves
 all source memories active. Original source records are retained as archived
 history; consolidation never hard-deletes them.
+
+
+### Memory consolidation workflow
+
+The core exposes an invocation-driven batch runner that combines duplicate
+analysis with the existing memory review queue. Each batch is bounded to 32
+proposals and 256 total lexical/semantic candidate records. Items with fewer
+than two eligible source matches are reported but not submitted. For qualifying
+items, the runner selects up to ten sources and persists a proposal with a
+deterministic review ID derived from the stable run ID, proposed memory, and
+source snapshots.
+
+Retries of an identical run are idempotent, including after partial batch
+failure. Each proposal is persisted independently; a batch is not one large
+transaction. The runner does not mutate active memories. Approval remains
+explicit and uses the atomic source validation/lineage/archive transaction
+described above.
+
+The runner is invocation-driven, not a background scheduler. Candidate
+retrieval and embedding generation are supplied by the caller; periodic
+scheduling, cursor-based full-store scanning, and scheduler-owned checkpoints
+remain future work.

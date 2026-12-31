@@ -535,3 +535,39 @@ which candidates should be merged, authenticate reviewers, or expose review
 operations over HTTP. Candidate retrieval and embedding generation remain
 caller-owned. Human approval is required before consolidation mutates lifecycle
 state.
+
+
+## ADR-021: Consolidation workflow is bounded, invocation-driven, and retryable
+
+Status: Accepted for Milestone 2D.5.4
+
+The core provides a batch orchestration layer over MemoryDeduplicationEngine
+and MemoryReviewEngine. It accepts bounded items whose lexical candidates and
+optional semantic matches have already been retrieved by the caller. It does
+not choose a provider, generate embeddings, or issue unrestricted full-store
+scans.
+
+A batch contains 1–32 proposal items and no more than 256 total lexical plus
+semantic candidate records. Each item must have a unique proposed MemoryId.
+A qualifying report with at least two duplicate sources is converted into a
+MemoryConsolidationPlan; at most ten top-ranked sources are attached. Reports
+with no matches or fewer than two sources are returned as explicit skip
+statuses and are not submitted.
+
+The review candidate ID is deterministic from the stable run ID, proposed
+memory identity/content digest, generation/submission timestamps, and selected
+source IDs, versions, and content digests. Repeating the same batch therefore
+reuses the same review queue records. If a later item fails after earlier
+items were submitted, the caller may safely retry the identical batch. Each
+candidate is persisted independently; the full batch is not an atomic
+transaction.
+
+The workflow never mutates active memories. It submits proposals only. The
+existing explicit review/approval process remains responsible for activation,
+source revalidation, lineage creation, and archival.
+
+This is an invocation-driven runner, not a scheduler service. It creates no
+background task or timer and owns no durable scan cursor/checkpoint. A future
+scheduler can call the runner at its configured cadence using stable run IDs.
+Full-store enumeration, incremental cursors, scheduler leases, and schedule
+configuration are deferred until the native scheduler milestone.
