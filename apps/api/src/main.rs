@@ -191,12 +191,9 @@ mod tests {
     async fn disabled_memory_maintenance_does_not_open_a_database_or_spawn_a_worker() {
         let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
         runtime.start().unwrap();
-        start_memory_maintenance(
-            &runtime,
-            &astra_core::MemoryMaintenanceConfig::default(),
-        )
-        .await
-        .unwrap();
+        start_memory_maintenance(&runtime, &astra_core::MemoryMaintenanceConfig::default())
+            .await
+            .unwrap();
         runtime
             .shutdown_and_wait(Duration::from_secs(1))
             .await
