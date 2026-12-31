@@ -437,6 +437,34 @@ pub trait MemoryStore: Send + Sync {
     async fn search_memories(&self, query: MemorySearchQuery) -> Result<Vec<MemorySearchResult>>;
 }
 
+/// Bounded cursor query for deterministic active-memory maintenance scans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryScanQuery {
+    pub after_id: Option<MemoryId>,
+    pub as_of_ms: i64,
+    pub limit: u32,
+}
+
+impl MemoryScanQuery {
+    pub fn validate(&self) -> Result<()> {
+        if self.as_of_ms < 0 {
+            bail!("memory_scan.as_of_ms must not be negative");
+        }
+        if !(1..=MAX_MEMORY_SEARCH_RESULTS).contains(&self.limit) {
+            bail!("memory_scan.limit must be between 1 and {MAX_MEMORY_SEARCH_RESULTS}");
+        }
+        Ok(())
+    }
+}
+
+/// Cursor-based port for trusted maintenance scans.
+#[async_trait]
+pub trait MemoryScanStore: Send + Sync {
+    /// Return active, unexpired rows ordered by MemoryId ascending and strictly
+    /// greater than after_id. Implementations must honor the exact page limit.
+    async fn scan_active_memories(&self, query: MemoryScanQuery) -> Result<Vec<MemoryRecord>>;
+}
+
 /// Core-owned facade that validates requests before reaching the selected store.
 #[derive(Clone)]
 pub struct MemoryEngine {
@@ -495,6 +523,31 @@ impl InMemoryMemoryStore {
 }
 
 #[async_trait]
+#[async_trait]
+impl MemoryScanStore for InMemoryMemoryStore {
+    async fn scan_active_memories(&self, query: MemoryScanQuery) -> Result<Vec<MemoryRecord>> {
+        query.validate()?;
+        let memories = self.memories.read().await;
+        let mut records = memories
+            .values()
+            .filter(|memory| {
+                memory.status == MemoryStatus::Active
+                    && memory
+                        .expires_at_ms
+                        .map_or(true, |expires_at_ms| expires_at_ms > query.as_of_ms)
+                    && query
+                        .after_id
+                        .as_ref()
+                        .map_or(true, |after_id| &memory.id > after_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        records.truncate(query.limit as usize);
+        Ok(records)
+    }
+}
+
 impl MemoryStore for InMemoryMemoryStore {
     async fn create_memory(&self, input: NewMemory) -> Result<MemoryRecord> {
         let record = input.into_record()?;

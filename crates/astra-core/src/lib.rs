@@ -8,6 +8,7 @@ pub mod deduplication;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
+pub mod memory_maintenance;
 pub mod memory_relations;
 pub mod memory_review;
 pub mod recovery;
@@ -103,4 +104,11 @@ pub use consolidation_workflow::{
     MemoryConsolidationWorkflowItemStatus, MemoryConsolidationWorkflowRequest,
     MemoryConsolidationWorkflowResult, MAX_MEMORY_CONSOLIDATION_BATCH_CANDIDATES,
     MAX_MEMORY_CONSOLIDATION_BATCH_ITEMS,
+};
+
+pub use memory::{MemoryScanQuery, MemoryScanStore};
+pub use memory_maintenance::{
+    MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode,
+    MemoryMaintenanceLease, MemoryMaintenanceRunReport, MemoryMaintenanceSchedule,
+    MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler, MemoryMaintenanceStore,
 };
