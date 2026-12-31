@@ -470,7 +470,7 @@ impl MemoryMaintenanceScheduler {
                             .store
                             .fail_run(
                                 checkpoint.lease.clone(),
-                                now_ms,
+                                self.clock.now_ms()?,
                                 MemoryMaintenanceFailureCode::CandidateSourceFailed,
                             )
                             .await;
@@ -478,17 +478,18 @@ impl MemoryMaintenanceScheduler {
                             "candidate source exceeded the configured per-memory candidate budget"
                         );
                     }
-                    if request.proposed_memory.id != memory.id || request.as_of_ms != scan_as_of_ms
+                    if let Err(error) =
+                        validate_candidate_request(&memory, &request, scan_as_of_ms)
                     {
                         let _ = self
                             .store
                             .fail_run(
                                 checkpoint.lease.clone(),
-                                now_ms,
+                                self.clock.now_ms()?,
                                 MemoryMaintenanceFailureCode::CandidateSourceFailed,
                             )
                             .await;
-                        bail!("candidate source returned a proposal with mismatched memory ID or scan timestamp");
+                        return Err(error).context("memory maintenance candidate request is invalid");
                     }
                     let result = self
                         .workflow
@@ -506,7 +507,7 @@ impl MemoryMaintenanceScheduler {
                                 .store
                                 .fail_run(
                                     checkpoint.lease.clone(),
-                                    now_ms,
+                                    self.clock.now_ms()?,
                                     MemoryMaintenanceFailureCode::ProposalSubmissionFailed,
                                 )
                                 .await;
@@ -567,6 +568,38 @@ impl MemoryMaintenanceScheduler {
             resumed_from_cursor,
         }))
     }
+}
+
+fn validate_candidate_request(
+    scanned_memory: &MemoryRecord,
+    request: &MemoryDeduplicationRequest,
+    scan_as_of_ms: i64,
+) -> Result<()> {
+    request.validate()?;
+    if request.as_of_ms != scan_as_of_ms {
+        bail!("candidate source returned a proposal for a different scan timestamp");
+    }
+    if request.proposed_memory.id == scanned_memory.id {
+        bail!("maintenance proposal ID must differ from its source memory ID");
+    }
+    if request.proposed_memory.namespace != scanned_memory.namespace
+        || request.proposed_memory.kind != scanned_memory.kind
+    {
+        bail!("maintenance proposal must preserve source namespace and memory kind");
+    }
+
+    let scanned_record_is_present = request
+        .candidates
+        .iter()
+        .any(|candidate| candidate == scanned_memory)
+        || request
+            .semantic_matches
+            .iter()
+            .any(|candidate| candidate.memory == *scanned_memory);
+    if !scanned_record_is_present {
+        bail!("candidate source did not include the exact scanned memory version");
+    }
+    Ok(())
 }
 
 fn validate_scan_page(
@@ -918,6 +951,49 @@ mod tests {
         }
         .into_record()
         .unwrap()
+    }
+
+    #[test]
+    fn candidate_request_requires_new_proposal_id_and_exact_scanned_source() {
+        let scanned = test_memory("memory-source-a");
+        let other = test_memory("memory-source-b");
+        let request = MemoryDeduplicationRequest {
+            proposed_memory: NewMemory {
+                id: MemoryId::new("maintenance-proposal-a").unwrap(),
+                namespace: scanned.namespace.clone(),
+                kind: scanned.kind,
+                title: scanned.title.clone(),
+                content: scanned.content.clone(),
+                tags: scanned.tags.clone(),
+                provenance: scanned.provenance.clone(),
+                confidence: scanned.confidence,
+                importance: scanned.importance,
+                created_at_ms: scanned.created_at_ms,
+                expires_at_ms: scanned.expires_at_ms,
+            },
+            candidates: vec![scanned.clone(), other],
+            semantic_matches: Vec::new(),
+            as_of_ms: 2_000,
+            policy: Default::default(),
+        };
+        assert!(validate_candidate_request(&scanned, &request, 2_000).is_ok());
+
+        let mut same_id = request.clone();
+        same_id.proposed_memory.id = scanned.id.clone();
+        assert!(validate_candidate_request(&scanned, &same_id, 2_000).is_err());
+
+        let mut missing_source = request.clone();
+        missing_source.candidates.retain(|candidate| candidate.id != scanned.id);
+        assert!(validate_candidate_request(&scanned, &missing_source, 2_000).is_err());
+
+        let mut wrong_timestamp = request.clone();
+        wrong_timestamp.as_of_ms += 1;
+        assert!(validate_candidate_request(&scanned, &wrong_timestamp, 2_000).is_err());
+
+        let mut wrong_namespace = request;
+        wrong_namespace.proposed_memory.namespace =
+            MemoryNamespace::agent("different-agent").unwrap();
+        assert!(validate_candidate_request(&scanned, &wrong_namespace, 2_000).is_err());
     }
 
     #[test]
