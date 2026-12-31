@@ -550,18 +550,16 @@ mod tests {
     use super::*;
     use crate::{
         ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin,
-        MemoryProvenance, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
-        MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus, NewMemory,
+        MemoryProvenance, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine,
+        MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus,
+        NewMemory,
         RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
     use anyhow::bail;
     use async_trait::async_trait;
-    use std::{
-        collections::BTreeMap,
-        sync::{
-            atomic::{AtomicI64, AtomicUsize, Ordering},
-            Arc,
-        },
+    use std::sync::{
+        atomic::{AtomicI64, AtomicUsize, Ordering},
+        Arc,
     };
     use tokio::sync::Mutex;
 
@@ -929,7 +927,7 @@ mod tests {
         assert_eq!(report.proposals_persisted, 0);
         assert_eq!(report.skipped_without_duplicates, 5);
         assert_eq!(report.attempt_count, 1);
-        assert_eq!(store.renewals.load(Ordering::SeqCst), 14);
+        assert_eq!(store.renewals.load(Ordering::SeqCst), 15);
         assert!(*store.completed.lock().await);
         let checkpoint = store.checkpoint.lock().await.clone().unwrap();
         assert_eq!(checkpoint.cursor_after.unwrap().as_str(), "memory-e");
