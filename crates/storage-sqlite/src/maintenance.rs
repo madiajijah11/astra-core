@@ -36,7 +36,7 @@ impl MemoryMaintenanceCandidateSource for SqliteMemoryMaintenanceCandidateSource
         if memory.status != astra_core::MemoryStatus::Active
             || memory
                 .expires_at_ms
-                .map_or(false, |expires| expires <= as_of_ms)
+                .is_some_and(|expires| expires <= as_of_ms)
         {
             bail!("maintenance candidate source requires an active, unexpired memory");
         }
