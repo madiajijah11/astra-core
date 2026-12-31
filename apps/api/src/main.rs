@@ -236,7 +236,7 @@ mod tests {
             .await
             .unwrap();
         let schedule = MemoryMaintenanceStore::get_schedule(
-            store.as_ref(),
+            &store,
             MemoryMaintenanceScheduleId::new(schedule_id).unwrap(),
         )
         .await
