@@ -5,7 +5,7 @@
 //! has no direct reference to this write gate.
 
 use crate::{
-    AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
+    memory_query_terms, AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
     MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory,
 };
 use anyhow::{bail, Result};
@@ -105,7 +105,7 @@ impl MemoryContextEngine {
         }
 
         let query = query.chars().take(MEMORY_CONTEXT_QUERY_CHARS).collect::<String>();
-        if query.trim().is_empty() {
+        if query.trim().is_empty() || memory_query_terms(&query).is_empty() {
             return Ok(None);
         }
 
@@ -190,21 +190,11 @@ fn estimate_tokens(value: &str) -> u32 {
 }
 
 /// Origins that a trusted host is willing to persist through this write gate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MemoryWritePolicy {
     pub allow_agent_private: bool,
     pub allow_shared: bool,
     pub allowed_origins: Vec<MemoryOrigin>,
-}
-
-impl Default for MemoryWritePolicy {
-    fn default() -> Self {
-        Self {
-            allow_agent_private: false,
-            allow_shared: false,
-            allowed_origins: Vec::new(),
-        }
-    }
 }
 
 /// Explicit host-originated write request. This type is not exposed as a model
@@ -399,6 +389,20 @@ mod tests {
         assert!(context.estimated_tokens <= 512);
         assert!(context.system_message.contains("untrusted reference data"));
         assert!(context.system_message.contains("budgeted-memory"));
+    }
+
+    #[tokio::test]
+    async fn recall_skips_queries_without_searchable_terms() {
+        let context_engine = MemoryContextEngine::new(
+            memory_engine(),
+            MemoryContextConfig::default(),
+        )
+        .unwrap();
+        let context = context_engine
+            .build_for_agent("assistant", "??? !!!", 10)
+            .await
+            .unwrap();
+        assert!(context.is_none());
     }
 
     #[tokio::test]
