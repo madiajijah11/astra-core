@@ -6,6 +6,7 @@ pub mod conversation;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
+pub mod memory_relations;
 pub mod recovery;
 pub mod retrieval;
 pub mod runtime;
@@ -74,4 +75,9 @@ pub use embeddings::{
 pub use retrieval::{
     MemoryHybridSearchQuery, MemoryHybridSearchResult, MemoryRetrievalEngine,
     DEFAULT_RRF_RANK_CONSTANT, MAX_HYBRID_CANDIDATES_PER_BRANCH,
+};
+
+pub use memory_relations::{
+    MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
+    MemorySupersession, NewMemoryRelation, SupersedeMemoryRequest,
 };
