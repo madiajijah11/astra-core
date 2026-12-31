@@ -5,9 +5,9 @@
 //! retrieved from the existing MemoryStore and MemoryVectorStore contracts.
 
 use crate::{
-    memory_content_sha256, memory_query_terms, EmbeddingModel, MemoryId, MemoryKind,
-    MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryStatus,
-    MemoryVectorSearchResult, NewMemory, MAX_MEMORY_SEARCH_RESULTS,
+    memory_content_sha256, memory_query_terms, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryProvenance, MemoryRecord, MemoryStatus, MemoryVectorSearchResult, NewMemory,
+    MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -134,9 +134,7 @@ impl MemoryDeduplicationRequest {
             bail!("an already-expired proposal cannot be deduplicated");
         }
         if self.candidates.len() > MAX_DEDUPLICATION_CANDIDATES {
-            bail!(
-                "memory_deduplication.candidates must not exceed {MAX_DEDUPLICATION_CANDIDATES}"
-            );
+            bail!("memory_deduplication.candidates must not exceed {MAX_DEDUPLICATION_CANDIDATES}");
         }
         if self.semantic_matches.len() > MAX_DEDUPLICATION_CANDIDATES {
             bail!(
@@ -195,9 +193,7 @@ impl MemoryDeduplicationReport {
                 "consolidation requires {MIN_CONSOLIDATION_SOURCES} to {MAX_CONSOLIDATION_SOURCES} source memories"
             );
         }
-        if generated_at_ms < self.as_of_ms
-            || generated_at_ms < self.proposed_memory.created_at_ms
-        {
+        if generated_at_ms < self.as_of_ms || generated_at_ms < self.proposed_memory.created_at_ms {
             bail!("consolidation.generated_at_ms must not precede analysis or proposal time");
         }
 
@@ -219,7 +215,9 @@ impl MemoryDeduplicationReport {
                         source_id
                     )
                 })?;
-            sources.push(MemoryConsolidationSourceSnapshot::from_memory(&matched.memory)?);
+            sources.push(MemoryConsolidationSourceSnapshot::from_memory(
+                &matched.memory,
+            )?);
             evidence.push(matched.clone());
         }
 
@@ -307,9 +305,7 @@ impl MemoryConsolidationPlan {
                 "consolidation requires {MIN_CONSOLIDATION_SOURCES} to {MAX_CONSOLIDATION_SOURCES} source memories"
             );
         }
-        if self.generated_at_ms < self.proposed_memory.created_at_ms
-            || self.generated_at_ms < 0
-        {
+        if self.generated_at_ms < self.proposed_memory.created_at_ms || self.generated_at_ms < 0 {
             bail!("consolidation.generated_at_ms is invalid");
         }
         let mut ids = BTreeSet::new();
@@ -347,9 +343,7 @@ impl MemoryConsolidationPlan {
 pub struct MemoryDeduplicationEngine;
 
 impl MemoryDeduplicationEngine {
-    pub fn analyze(
-        request: MemoryDeduplicationRequest,
-    ) -> Result<MemoryDeduplicationReport> {
+    pub fn analyze(request: MemoryDeduplicationRequest) -> Result<MemoryDeduplicationReport> {
         request.validate()?;
 
         let mut records = BTreeMap::<MemoryId, MemoryRecord>::new();
@@ -386,7 +380,8 @@ impl MemoryDeduplicationEngine {
         }
 
         let proposed_tokens = token_set(&request.proposed_memory.content);
-        let proposed_title_tokens = token_set(request.proposed_memory.title.as_deref().unwrap_or(""));
+        let proposed_title_tokens =
+            token_set(request.proposed_memory.title.as_deref().unwrap_or(""));
         let proposed_tags: BTreeSet<_> = request
             .proposed_memory
             .tags
@@ -426,9 +421,7 @@ impl MemoryDeduplicationEngine {
             if exact_content {
                 reasons.push(MemoryDuplicateReason::ExactContent);
             }
-            if !exact_content
-                && content_similarity >= request.policy.min_content_similarity
-            {
+            if !exact_content && content_similarity >= request.policy.min_content_similarity {
                 reasons.push(MemoryDuplicateReason::LexicalNearDuplicate);
             }
             if semantic_similarity.map_or(false, |score| {
@@ -456,11 +449,7 @@ impl MemoryDeduplicationEngine {
             right
                 .reasons
                 .contains(&MemoryDuplicateReason::ExactContent)
-                .cmp(
-                    &left
-                        .reasons
-                        .contains(&MemoryDuplicateReason::ExactContent),
-                )
+                .cmp(&left.reasons.contains(&MemoryDuplicateReason::ExactContent))
                 .then_with(|| {
                     right
                         .semantic_similarity
@@ -534,14 +523,9 @@ fn canonical_content(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryProvenance, MemorySearchResult};
+    use crate::{MemoryOrigin, MemoryProvenance};
 
-    fn new_memory(
-        id: &str,
-        title: &str,
-        content: &str,
-        tags: &[&str],
-    ) -> NewMemory {
+    fn new_memory(id: &str, title: &str, content: &str, tags: &[&str]) -> NewMemory {
         NewMemory {
             id: MemoryId::new(id).unwrap(),
             namespace: MemoryNamespace::Shared,
@@ -564,10 +548,7 @@ mod tests {
         input.into_record().unwrap()
     }
 
-    fn request(
-        proposed: NewMemory,
-        candidates: Vec<MemoryRecord>,
-    ) -> MemoryDeduplicationRequest {
+    fn request(proposed: NewMemory, candidates: Vec<MemoryRecord>) -> MemoryDeduplicationRequest {
         MemoryDeduplicationRequest {
             proposed_memory: proposed,
             candidates,
@@ -617,7 +598,7 @@ mod tests {
             new_memory(
                 "proposed-lexical",
                 "Concise answer preference",
-                "The user prefers concise answers with practical examples and clear explanations in every response.",
+                "The user prefers concise answers with practical examples and clear explanations in responses.",
                 &["preference"],
             ),
             vec![source],
@@ -625,11 +606,9 @@ mod tests {
         .unwrap();
 
         assert_eq!(report.matches.len(), 1);
-        assert!(
-            report.matches[0]
-                .reasons
-                .contains(&MemoryDuplicateReason::LexicalNearDuplicate)
-        );
+        assert!(report.matches[0]
+            .reasons
+            .contains(&MemoryDuplicateReason::LexicalNearDuplicate));
         assert!(report.matches[0].content_similarity >= 0.82);
     }
 
@@ -736,10 +715,7 @@ mod tests {
         ))
         .unwrap();
         let plan = report
-            .build_consolidation_plan(
-                &[one.id.clone(), two.id.clone()],
-                2_100,
-            )
+            .build_consolidation_plan(&[one.id.clone(), two.id.clone()], 2_100)
             .unwrap();
 
         assert_eq!(plan.sources.len(), 2);
@@ -763,19 +739,32 @@ mod tests {
         let mut conflicting = source.clone();
         conflicting.content = "Different content at the same version.".into();
         let req = request(
-            new_memory("proposed-conflict", "Astra memory", "Astra memory stores facts.", &["memory"]),
+            new_memory(
+                "proposed-conflict",
+                "Astra memory",
+                "Astra memory stores facts.",
+                &["memory"],
+            ),
             vec![source.clone(), conflicting],
         );
         assert!(MemoryDeduplicationEngine::analyze(req).is_err());
 
         let report = MemoryDeduplicationEngine::analyze(request(
-            new_memory("proposed-plan", "Astra memory", "Astra memory stores facts.", &["memory"]),
+            new_memory(
+                "proposed-plan",
+                "Astra memory",
+                "Astra memory stores facts.",
+                &["memory"],
+            ),
             vec![source],
         ))
         .unwrap();
         assert!(report
             .build_consolidation_plan(
-                &[MemoryId::new("source-conflict").unwrap(), MemoryId::new("missing").unwrap()],
+                &[
+                    MemoryId::new("source-conflict").unwrap(),
+                    MemoryId::new("missing").unwrap(),
+                ],
                 2_100,
             )
             .is_err());

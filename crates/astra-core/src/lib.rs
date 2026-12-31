@@ -3,12 +3,12 @@
 pub mod agent;
 pub mod config;
 pub mod conversation;
+pub mod deduplication;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod memory_relations;
 pub mod memory_review;
-pub mod deduplication;
 pub mod recovery;
 pub mod retrieval;
 pub mod runtime;
