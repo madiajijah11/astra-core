@@ -11,6 +11,9 @@ use astra_core::{
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
     MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode, MemoryMaintenanceLease,
+    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceStore, MemoryScanQuery,
+    MemoryScanStore,
     MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
     MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision,
     MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
@@ -36,7 +39,7 @@ use std::{
     time::Duration,
 };
 
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -182,6 +185,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -194,6 +198,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -205,6 +210,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -215,6 +221,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -224,6 +231,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -232,6 +240,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -239,27 +248,35 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
         }
-        10 => create_schema_v11(&mut transaction).await?,
+        10 => {
+            create_schema_v11(&mut transaction).await?;
+            create_schema_v12(&mut transaction).await?;
+        }
+        11 => create_schema_v12(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, or {SCHEMA_VERSION}"
             );
         }
     }
@@ -962,6 +979,88 @@ async fn create_schema_v11(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .await
         .context("failed to set SQLite schema version 11")?;
 
+    Ok(())
+}
+
+async fn create_schema_v12(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_maintenance_schedules (
+            schedule_id TEXT PRIMARY KEY NOT NULL,
+            enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+            interval_ms INTEGER NOT NULL CHECK (interval_ms BETWEEN 1000 AND 2592000000),
+            batch_size INTEGER NOT NULL CHECK (batch_size BETWEEN 1 AND 100),
+            max_candidates_per_memory INTEGER NOT NULL CHECK (max_candidates_per_memory BETWEEN 1 AND 100),
+            max_sources_per_plan INTEGER NOT NULL CHECK (max_sources_per_plan BETWEEN 2 AND 10),
+            lease_ttl_ms INTEGER NOT NULL CHECK (lease_ttl_ms BETWEEN 1000 AND 86400000),
+            max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 10),
+            next_run_at_ms INTEGER NOT NULL CHECK (next_run_at_ms >= 0),
+            created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+            version INTEGER NOT NULL CHECK (version > 0)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory maintenance schedules table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_maintenance_runs (
+            run_id TEXT PRIMARY KEY NOT NULL,
+            schedule_id TEXT NOT NULL,
+            scheduled_for_ms INTEGER NOT NULL CHECK (scheduled_for_ms >= 0),
+            started_at_ms INTEGER NOT NULL CHECK (started_at_ms >= scheduled_for_ms),
+            cursor_after_memory_id TEXT,
+            processed_count INTEGER NOT NULL DEFAULT 0 CHECK (processed_count >= 0),
+            proposals_persisted INTEGER NOT NULL DEFAULT 0 CHECK (proposals_persisted >= 0),
+            skipped_without_duplicates INTEGER NOT NULL DEFAULT 0 CHECK (skipped_without_duplicates >= 0),
+            skipped_with_insufficient_sources INTEGER NOT NULL DEFAULT 0 CHECK (skipped_with_insufficient_sources >= 0),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'retry_wait', 'completed', 'failed')),
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+            fencing_token INTEGER NOT NULL DEFAULT 0 CHECK (fencing_token >= 0),
+            lease_owner_id TEXT,
+            lease_acquired_at_ms INTEGER,
+            lease_expires_at_ms INTEGER,
+            next_attempt_at_ms INTEGER,
+            last_error_code TEXT,
+            completed_at_ms INTEGER,
+            UNIQUE (schedule_id, scheduled_for_ms),
+            FOREIGN KEY (schedule_id) REFERENCES memory_maintenance_schedules(schedule_id),
+            CHECK (
+                (status = 'running' AND lease_owner_id IS NOT NULL
+                    AND lease_acquired_at_ms IS NOT NULL AND lease_expires_at_ms IS NOT NULL)
+                OR
+                (status != 'running' AND lease_owner_id IS NULL
+                    AND lease_acquired_at_ms IS NULL AND lease_expires_at_ms IS NULL)
+            ),
+            CHECK ((status = 'retry_wait' AND next_attempt_at_ms IS NOT NULL)
+                OR (status != 'retry_wait' AND next_attempt_at_ms IS NULL))
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory maintenance runs table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_maintenance_due
+         ON memory_maintenance_schedules(enabled, next_run_at_ms)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory maintenance due index")?;
+    sqlx::query(
+        "CREATE INDEX idx_memory_maintenance_run_status
+         ON memory_maintenance_runs(schedule_id, status, next_attempt_at_ms)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory maintenance run status index")?;
+    sqlx::query("PRAGMA user_version = 12")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 12")?;
     Ok(())
 }
 
@@ -4736,6 +4835,35 @@ impl MemoryStore for SqliteSessionStore {
             .await
             .context("failed to finish memory search transaction")?;
         Ok(results)
+    }
+}
+
+#[async_trait::async_trait]
+impl MemoryScanStore for SqliteSessionStore {
+    async fn scan_active_memories(&self, query: MemoryScanQuery) -> Result<Vec<MemoryRecord>> {
+        query.validate()?;
+        let mut transaction = self.pool.begin().await?;
+        let rows = sqlx::query(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories
+             WHERE status = 'active'
+               AND (expires_at_ms IS NULL OR expires_at_ms > ?1)
+               AND (?2 IS NULL OR memory_id > ?2)
+             ORDER BY memory_id ASC LIMIT ?3"
+        ))
+        .bind(query.as_of_ms)
+        .bind(query.after_id.as_ref().map(MemoryId::as_str))
+        .bind(i64::from(query.limit))
+        .fetch_all(&mut *transaction)
+        .await
+        .context("failed to scan active SQLite memories")?;
+        let mut records = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("memory_id")?;
+            let tags = memory_tags_for_id_tx(&mut transaction, &id).await?;
+            records.push(memory_from_row(row, tags)?);
+        }
+        transaction.commit().await.context("failed to finish memory scan")?;
+        Ok(records)
     }
 }
 
