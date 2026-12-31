@@ -500,3 +500,24 @@ namespace, Shared-write opt-in, and provenance allowlist. The default gate
 denies all writes; model-directed writes and automatic conversation extraction
 are not enabled. See
 `docs/specification/milestone-2d6-agent-conversation-integration.md`.
+
+
+### Memory Import/Export & Interoperability — Milestone 2D.7
+
+Astra provides a versioned JSON interchange bundle and an Obsidian Markdown
+format. Export is explicit and bounded to an Agent or Shared scope. Import
+always runs as preview then explicit apply; the host chooses the destination
+namespace, imported records receive Imported provenance, deterministic IDs,
+and conflicting external edits are never silently merged. The CLI supports
+JSON files and Obsidian Markdown directories:
+
+```powershell
+cargo run -p astra-cli -- memory export --database-path .\data\astra.sqlite --format obsidian --scope agent --agent-id assistant --output .\exports\assistant
+cargo run -p astra-cli -- memory preview-import --database-path .\data\astra.sqlite --format obsidian --input .\exports\assistant --source-key obsidian-main-vault --agent-id assistant
+cargo run -p astra-cli -- memory import --database-path .\data\astra.sqlite --format obsidian --input .\exports\assistant --source-key obsidian-main-vault --agent-id assistant --confirm
+```
+
+Archived/expired memory replay, automatic merge, bidirectional sync, watchers,
+arbitrary Markdown conventions, and runtime dependencies on external stores
+remain out of scope. See
+docs/specification/milestone-2d7-memory-interoperability.md.
