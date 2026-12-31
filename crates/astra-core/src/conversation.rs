@@ -7,9 +7,9 @@ use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
     CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
-    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, MessageId, MessageRole,
+    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, HostMemoryWriteGate,
+    HostMemoryWriteRequest, MemoryContextEngine, MemoryRecord, MessageId, MessageRole,
     ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus, ToolEngine,
-    HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContextEngine, MemoryRecord,
     ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
@@ -210,7 +210,10 @@ impl ConversationService {
     }
 
     /// Persist a memory through the configured host write policy.
-    pub async fn remember_from_host(&self, request: HostMemoryWriteRequest) -> Result<MemoryRecord> {
+    pub async fn remember_from_host(
+        &self,
+        request: HostMemoryWriteRequest,
+    ) -> Result<MemoryRecord> {
         let gate = self
             .memory_write_gate
             .as_ref()
@@ -354,31 +357,39 @@ impl ConversationService {
             Err(error) => {
                 self.fail_pending_turn(&turn, &lease, "agent_execution_failed")
                     .await
-                    .context("memory recall failed and its pending turn could not be marked failed")?;
+                    .context(
+                        "memory recall failed and its pending turn could not be marked failed",
+                    )?;
                 return Err(error).context("failed to build bounded agent memory context");
             }
         };
 
         let execution_result = if let Some(tool_use) = &self.tool_use {
             tool_use
-                .run_with_system_context(AgentToolUseRequest {
-                    agent_id: session.agent_id.clone(),
-                    execution_scope: request.turn_id.as_str().to_owned(),
-                    history,
-                    input: request.input,
-                    session_id: Some(session.id.clone()),
-                    turn_id: Some(turn.id.clone()),
-                    fencing_token: Some(lease.fencing_token),
-                }, memory_context.clone())
+                .run_with_system_context(
+                    AgentToolUseRequest {
+                        agent_id: session.agent_id.clone(),
+                        execution_scope: request.turn_id.as_str().to_owned(),
+                        history,
+                        input: request.input,
+                        session_id: Some(session.id.clone()),
+                        turn_id: Some(turn.id.clone()),
+                        fencing_token: Some(lease.fencing_token),
+                    },
+                    memory_context.clone(),
+                )
                 .await
                 .map(|result| result.execution)
         } else {
             self.engine
-                .run_with_history_and_system_context(AgentRunHistoryRequest {
-                    agent_id: session.agent_id,
-                    history,
-                    input: request.input,
-                }, memory_context)
+                .run_with_history_and_system_context(
+                    AgentRunHistoryRequest {
+                        agent_id: session.agent_id,
+                        history,
+                        input: request.input,
+                    },
+                    memory_context,
+                )
                 .await
         };
 
@@ -523,7 +534,9 @@ impl ConversationService {
             Err(error) => {
                 self.fail_pending_turn(&turn, &lease, "stream_execution_failed")
                     .await
-                    .context("memory recall failed and its streaming turn could not be marked failed")?;
+                    .context(
+                        "memory recall failed and its streaming turn could not be marked failed",
+                    )?;
                 return Err(error).context("failed to build bounded streaming memory context");
             }
         };
@@ -533,15 +546,18 @@ impl ConversationService {
         {
             let execution_scope = request.turn_id.as_str().to_owned();
             let tool_stream = match tool_use
-                .run_stream_with_system_context(AgentToolUseRequest {
-                    agent_id: session.agent_id.clone(),
-                    execution_scope,
-                    history,
-                    input: request.input.clone(),
-                    session_id: Some(session.id.clone()),
-                    turn_id: Some(turn.id.clone()),
-                    fencing_token: Some(lease.fencing_token),
-                }, memory_context.clone())
+                .run_stream_with_system_context(
+                    AgentToolUseRequest {
+                        agent_id: session.agent_id.clone(),
+                        execution_scope,
+                        history,
+                        input: request.input.clone(),
+                        session_id: Some(session.id.clone()),
+                        turn_id: Some(turn.id.clone()),
+                        fencing_token: Some(lease.fencing_token),
+                    },
+                    memory_context.clone(),
+                )
                 .await
             {
                 Ok(stream) => stream,
@@ -563,11 +579,14 @@ impl ConversationService {
         } else {
             let model_stream = match self
                 .engine
-                .run_stream_with_history_and_system_context(AgentRunHistoryRequest {
-                    agent_id: session.agent_id.clone(),
-                    history,
-                    input: request.input.clone(),
-                }, memory_context)
+                .run_stream_with_history_and_system_context(
+                    AgentRunHistoryRequest {
+                        agent_id: session.agent_id.clone(),
+                        history,
+                        input: request.input.clone(),
+                    },
+                    memory_context,
+                )
                 .await
             {
                 Ok(stream) => stream,
