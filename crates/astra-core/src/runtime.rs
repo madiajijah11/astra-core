@@ -263,6 +263,58 @@ mod tests {
         assert!(runtime.start().is_err());
     }
 
+    #[tokio::test]
+    async fn managed_tasks_receive_shutdown_and_are_joined() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
+        runtime.start().unwrap();
+        let mut shutdown = runtime.shutdown_receiver();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let task_stopped = Arc::clone(&stopped);
+
+        runtime
+            .spawn_managed_task("test-worker", async move {
+                loop {
+                    if shutdown.changed().await.is_err() || *shutdown.borrow_and_update() {
+                        break;
+                    }
+                }
+                task_stopped.store(true, Ordering::Release);
+                Ok(())
+            })
+            .unwrap();
+
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert!(stopped.load(Ordering::Acquire));
+        assert_eq!(runtime.state(), RuntimeState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn managed_task_shutdown_timeout_aborts_remaining_tasks() {
+        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
+        runtime.start().unwrap();
+
+        runtime
+            .spawn_managed_task("uncooperative-worker", async move {
+                std::future::pending::<()>().await;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(
+            runtime
+                .shutdown_and_wait(Duration::from_millis(10))
+                .await
+                .is_err()
+        );
+        assert_eq!(runtime.state(), RuntimeState::Stopped);
+    }
+
     #[test]
     fn runtime_cannot_be_shutdown_before_start() {
         let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
