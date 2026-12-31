@@ -5269,7 +5269,12 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         .bind(schedule_id.as_str())
         .fetch_optional(&mut *transaction)
         .await?
-        .with_context(|| format!("memory maintenance schedule '{schedule_id}' does not exist"))?;
+        .with_context(|| {
+            format!(
+                "memory maintenance schedule '{}' does not exist",
+                schedule_id.as_str()
+            )
+        })?;
         let schedule = maintenance_schedule_from_row(schedule_row)?;
         if !schedule.enabled || schedule.next_run_at_ms > now_ms {
             transaction.commit().await?;
