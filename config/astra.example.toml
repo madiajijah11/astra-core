@@ -8,3 +8,18 @@ bind_addr = "127.0.0.1:8787"
 
 [observability]
 log_filter = "info,astra_core=debug"
+
+
+[memory_maintenance]
+# Maintenance is opt-in. Enable only after setting the intended SQLite path.
+enabled = false
+database_path = "data/astra.sqlite"
+schedule_id = "memory-maintenance-default"
+worker_id = "astra-api"
+poll_interval_ms = 15000
+interval_ms = 86400000
+batch_size = 25
+max_candidates_per_memory = 20
+max_sources_per_plan = 5
+lease_ttl_ms = 60000
+max_attempts = 3

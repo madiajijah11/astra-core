@@ -1,7 +1,20 @@
-use astra_core::{AstraConfig, AstraRuntime};
+use anyhow::{Context, Result};
+use astra_core::{
+    AstraConfig, AstraRuntime, MemoryConsolidationWorkflow, MemoryMaintenanceCandidateSource,
+    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler,
+    MemoryMaintenanceStore, MemoryReviewEngine, MemoryReviewStore, MemoryScanStore,
+};
+use astra_storage_sqlite::{
+    SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions,
+};
 use axum::{extract::State, routing::get, Json, Router};
 use serde_status::HealthResponse;
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -43,8 +56,12 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = TcpListener::bind(addr).await?;
     let shutdown_timeout = Duration::from_secs(config.runtime.shutdown_timeout_seconds);
-    let runtime = AstraRuntime::new(config)?;
+    let runtime = AstraRuntime::new(config.clone())?;
     runtime.start()?;
+    if let Err(error) = start_memory_maintenance(&runtime, &config.memory_maintenance).await {
+        let _ = runtime.shutdown_and_wait(shutdown_timeout).await;
+        return Err(error);
+    }
 
     info!(%addr, "Astra Core API listening");
     let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
@@ -63,17 +80,95 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::pin!(server);
 
-    tokio::select! {
-        result = &mut server => result?,
+    let server_result = tokio::select! {
+        result = &mut server => result,
         _ = shutdown_started_rx => {
             match tokio::time::timeout(shutdown_timeout, &mut server).await {
-                Ok(result) => result?,
-                Err(_) => warn!(?shutdown_timeout, "graceful shutdown timed out; stopping API server"),
+                Ok(result) => result,
+                Err(_) => {
+                    warn!(?shutdown_timeout, "graceful shutdown timed out; stopping API server");
+                    Ok(())
+                }
             }
         }
+    };
+
+    runtime.shutdown_and_wait(shutdown_timeout).await?;
+    server_result?;
+    Ok(())
+}
+
+async fn start_memory_maintenance(
+    runtime: &AstraRuntime,
+    config: &astra_core::MemoryMaintenanceConfig,
+) -> Result<()> {
+    if !config.enabled {
+        info!("native memory maintenance is disabled");
+        return Ok(());
     }
 
-    runtime.shutdown()?;
+    let database_path = Path::new(&config.database_path);
+    let store = Arc::new(
+        SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to open memory maintenance database '{}'",
+                    database_path.display()
+                )
+            })?,
+    );
+    let schedule = MemoryMaintenanceSchedule {
+        id: MemoryMaintenanceScheduleId::new(config.schedule_id.clone())?,
+        enabled: true,
+        interval_ms: i64::try_from(config.interval_ms)
+            .context("memory maintenance interval exceeds the supported range")?,
+        batch_size: config.batch_size,
+        max_candidates_per_memory: config.max_candidates_per_memory,
+        max_sources_per_plan: config.max_sources_per_plan,
+        lease_ttl_ms: i64::try_from(config.lease_ttl_ms)
+            .context("memory maintenance lease TTL exceeds the supported range")?,
+        max_attempts: config.max_attempts,
+        // Initial schedules are due immediately; an existing schedule keeps its
+        // persisted next_run_at_ms when this idempotent create call is repeated.
+        next_run_at_ms: 0,
+        created_at_ms: 0,
+        version: 1,
+    };
+    let schedule = MemoryMaintenanceStore::create_schedule(store.as_ref(), schedule)
+        .await
+        .context("failed to create or load native memory maintenance schedule")?;
+
+    let maintenance_store: Arc<dyn MemoryMaintenanceStore> = store.clone();
+    let scan_store: Arc<dyn MemoryScanStore> = store.clone();
+    let review_store: Arc<dyn MemoryReviewStore> = store.clone();
+    let candidate_source: Arc<dyn MemoryMaintenanceCandidateSource> =
+        Arc::new(SqliteMemoryMaintenanceCandidateSource::new(store.clone()));
+    let workflow = MemoryConsolidationWorkflow::new(MemoryReviewEngine::new(review_store));
+    let scheduler = Arc::new(MemoryMaintenanceScheduler::new(
+        maintenance_store,
+        scan_store,
+        candidate_source,
+        workflow,
+    ));
+
+    let schedule_id = schedule.id;
+    let owner_id = format!("{}-{}", config.worker_id, std::process::id());
+    let poll_interval = Duration::from_millis(config.poll_interval_ms);
+    let shutdown = runtime.shutdown_receiver();
+    runtime.spawn_managed_task("memory-maintenance", async move {
+        let result = scheduler
+            .run_until_shutdown(schedule_id, owner_id, poll_interval, shutdown)
+            .await;
+        store.close().await;
+        result
+    })?;
+
+    info!(
+        schedule_id = config.schedule_id.as_str(),
+        database_path = %database_path.display(),
+        "native memory maintenance scheduler started"
+    );
     Ok(())
 }
 
@@ -91,6 +186,23 @@ mod tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn disabled_memory_maintenance_does_not_open_a_database_or_spawn_a_worker() {
+        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
+        runtime.start().unwrap();
+        start_memory_maintenance(
+            &runtime,
+            &astra_core::MemoryMaintenanceConfig::default(),
+        )
+        .await
+        .unwrap();
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(runtime.state(), astra_core::RuntimeState::Stopped);
+    }
 
     #[tokio::test]
     async fn health_endpoint_reports_runtime_status() {
