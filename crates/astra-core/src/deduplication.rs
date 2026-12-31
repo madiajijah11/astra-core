@@ -424,9 +424,9 @@ impl MemoryDeduplicationEngine {
             if !exact_content && content_similarity >= request.policy.min_content_similarity {
                 reasons.push(MemoryDuplicateReason::LexicalNearDuplicate);
             }
-            if semantic_similarity.is_some_and(|score| {
-                score >= request.policy.min_semantic_similarity
-            }) {
+            if semantic_similarity
+                .is_some_and(|score| score >= request.policy.min_semantic_similarity)
+            {
                 reasons.push(MemoryDuplicateReason::SemanticNearDuplicate);
             }
 
