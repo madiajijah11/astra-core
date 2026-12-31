@@ -1329,7 +1329,7 @@ async fn validate_consolidation_sources_tx(
                 source.memory_id
             );
         }
-        if version >= i64::MAX {
+        if version == i64::MAX {
             bail!("consolidation source version cannot be incremented");
         }
     }
