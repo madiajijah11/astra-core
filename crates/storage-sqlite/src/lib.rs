@@ -5841,15 +5841,11 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(reopened_candidate, candidate);
-        assert!(
-            MemoryStore::get_memory(
-                &store,
-                MemoryId::new("review-memory-approved").unwrap(),
-            )
-            .await
-            .unwrap()
-            .is_none()
-        );
+        let before_approval_memory =
+            MemoryStore::get_memory(&store, MemoryId::new("review-memory-approved").unwrap())
+                .await
+                .unwrap();
+        assert!(before_approval_memory.is_none());
 
         let request = ApproveMemoryReviewRequest {
             id: MemoryReviewId::new("review-approved").unwrap(),
