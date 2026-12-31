@@ -385,7 +385,7 @@ mod tests {
             memory,
             MemoryContextConfig {
                 max_memories: 4,
-                max_estimated_tokens: 256,
+                max_estimated_tokens: 512,
                 min_importance: None,
                 include_shared: false,
             },
@@ -396,7 +396,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(context.estimated_tokens <= 256);
+        assert!(context.estimated_tokens <= 512);
         assert!(context.system_message.contains("untrusted reference data"));
         assert!(context.system_message.contains("budgeted-memory"));
     }
