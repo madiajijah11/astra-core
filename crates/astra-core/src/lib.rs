@@ -110,7 +110,6 @@ pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,
     MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceRunReport,
-    MemoryMaintenanceSchedule,
-    MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler, MemoryMaintenanceStore,
-    SystemMemoryMaintenanceClock,
+    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler,
+    MemoryMaintenanceStore, SystemMemoryMaintenanceClock,
 };
