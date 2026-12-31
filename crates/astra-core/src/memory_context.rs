@@ -5,8 +5,8 @@
 //! has no direct reference to this write gate.
 
 use crate::{
-    memory_query_terms, AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
-    MemoryProvenance, MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory,
+    AgentId, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+    MemoryRecord, MemorySearchQuery, MemorySearchScope, NewMemory, memory_query_terms,
 };
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -104,7 +104,10 @@ impl MemoryContextEngine {
             return Ok(None);
         }
 
-        let query = query.chars().take(MEMORY_CONTEXT_QUERY_CHARS).collect::<String>();
+        let query = query
+            .chars()
+            .take(MEMORY_CONTEXT_QUERY_CHARS)
+            .collect::<String>();
         if query.trim().is_empty() || memory_query_terms(&query).is_empty() {
             return Ok(None);
         }
@@ -356,7 +359,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(shared_context.memory_ids.len(), 2);
-        assert!(!shared_context.memory_ids.iter().any(|id| id.as_str() == "agent-b-memory"));
+        assert!(!shared_context
+            .memory_ids
+            .iter()
+            .any(|id| id.as_str() == "agent-b-memory"));
     }
 
     #[tokio::test]
@@ -429,7 +435,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(private.namespace, MemoryNamespace::agent("agent-a").unwrap());
+        assert_eq!(
+            private.namespace,
+            MemoryNamespace::agent("agent-a").unwrap()
+        );
 
         let shared = gate
             .remember_from_host(HostMemoryWriteRequest {
