@@ -7,6 +7,7 @@ pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod memory_relations;
+pub mod memory_review;
 pub mod recovery;
 pub mod retrieval;
 pub mod runtime;
@@ -80,4 +81,10 @@ pub use retrieval::{
 pub use memory_relations::{
     MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemorySupersession,
     NewMemoryRelation, SupersedeMemoryRequest,
+};
+
+pub use memory_review::{
+    ApproveMemoryReviewRequest, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
+    MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, RejectMemoryReviewRequest,
+    SubmitMemoryReviewRequest, MAX_MEMORY_REVIEW_RESULTS,
 };
