@@ -3,13 +3,9 @@
 use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    memory_content_sha256, memory_query_terms, MemoryConsolidationWorkflow,
-    MemoryDeduplicationEngine, MemoryDeduplicationRequest, MemoryId,
-    MemoryMaintenanceCandidateSource, MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId,
-    MemoryMaintenanceScheduler, MemoryMaintenanceStore, MemoryNamespace, MemoryRecord,
-    MemoryReviewEngine, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore,
-    MemoryScanStore, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
-    SystemMemoryMaintenanceClock,
+    memory_content_sha256, memory_query_terms, MemoryDeduplicationEngine,
+    MemoryDeduplicationRequest, MemoryId, MemoryMaintenanceCandidateSource, MemoryNamespace,
+    MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
 };
 use async_trait::async_trait;
 use std::sync::Arc;
@@ -160,7 +156,12 @@ impl MemoryMaintenanceCandidateSource for SqliteMemoryMaintenanceCandidateSource
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{MemoryKind, MemoryOrigin, MemoryProvenance};
+    use astra_core::{
+        MemoryConsolidationWorkflow, MemoryKind, MemoryMaintenanceClock, MemoryMaintenanceSchedule,
+        MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler, MemoryMaintenanceStore,
+        MemoryOrigin, MemoryProvenance, MemoryReviewEngine, MemoryReviewListQuery,
+        MemoryReviewStatus, MemoryReviewStore, MemoryScanStore, SystemMemoryMaintenanceClock,
+    };
     use tempfile::TempDir;
 
     async fn open_store(directory: &TempDir) -> Arc<SqliteSessionStore> {
