@@ -708,7 +708,7 @@ mod tests {
             new_memory(
                 "proposed-merged",
                 "Astra memory",
-                "Astra memory persists useful facts and preferences.",
+                "Astra memory persists useful facts clearly.",
                 &["memory"],
             ),
             vec![one.clone(), two.clone()],
