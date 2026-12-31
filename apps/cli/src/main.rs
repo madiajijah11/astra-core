@@ -484,7 +484,7 @@ fn import_target(
 async fn write_export(
     format: MemoryFormatArg,
     output: &Path,
-    bundle: &InterchangeBundle,
+    bundle: &MemoryInterchangeBundle,
 ) -> Result<()> {
     match format {
         MemoryFormatArg::Json => {
