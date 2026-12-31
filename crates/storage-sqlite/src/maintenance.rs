@@ -251,11 +251,9 @@ mod tests {
         let maintenance_store: Arc<dyn MemoryMaintenanceStore> = store.clone();
         let scan_store: Arc<dyn MemoryScanStore> = store.clone();
         let review_store: Arc<dyn MemoryReviewStore> = store.clone();
-        let candidate_source: Arc<dyn MemoryMaintenanceCandidateSource> = Arc::new(
-            SqliteMemoryMaintenanceCandidateSource::new(store.clone()),
-        );
-        let workflow =
-            MemoryConsolidationWorkflow::new(MemoryReviewEngine::new(review_store));
+        let candidate_source: Arc<dyn MemoryMaintenanceCandidateSource> =
+            Arc::new(SqliteMemoryMaintenanceCandidateSource::new(store.clone()));
+        let workflow = MemoryConsolidationWorkflow::new(MemoryReviewEngine::new(review_store));
         let scheduler = MemoryMaintenanceScheduler::new(
             maintenance_store,
             scan_store,
