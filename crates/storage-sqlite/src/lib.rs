@@ -10,11 +10,9 @@ use astra_core::{
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
-    MemoryConsolidationPlan, MemoryConsolidationSourceSnapshot, MemoryDeduplicationEngine,
-    MemoryDeduplicationPolicy, MemoryDeduplicationRequest, MemoryEmbedding, MemoryId, MemoryKind,
-    MemoryNamespace,
-    MemoryOrigin, MemoryProvenance,
-    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
+    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
+    MemoryRelationKind, MemoryRelationStore,
     MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery,
     MemoryReviewStatus, MemoryReviewStore, MemorySearchQuery, MemorySearchResult,
     MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
@@ -254,7 +252,11 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
         }
-        9 => create_schema_v10(&mut transaction).await?,
+        9 => {
+            create_schema_v10(&mut transaction).await?;
+            create_schema_v11(&mut transaction).await?;
+        }
+        10 => create_schema_v11(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1277,7 +1279,10 @@ async fn validate_consolidation_sources_tx(
         .await
         .context("failed to load consolidation source memory")?
         .with_context(|| {
-            format!("consolidation source '{}' no longer exists", source.memory_id)
+            format!(
+                "consolidation source '{}' no longer exists",
+                source.memory_id
+            )
         })?;
 
         let namespace_kind: String = row.try_get("namespace_kind")?;
@@ -4982,9 +4987,8 @@ impl MemoryReviewStore for SqliteSessionStore {
         let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
         let tags_json = serde_json::to_string(&candidate.memory.tags)
             .context("failed to serialize memory review tags")?;
-        let consolidation_sources_json =
-            serde_json::to_string(&candidate.consolidation_sources)
-                .context("failed to serialize consolidation source snapshots")?;
+        let consolidation_sources_json = serde_json::to_string(&candidate.consolidation_sources)
+            .context("failed to serialize consolidation source snapshots")?;
 
         let mut transaction = self.pool.begin().await?;
         // Serialize submission against other submissions and direct memory writes.
@@ -5167,12 +5171,8 @@ impl MemoryReviewStore for SqliteSessionStore {
         if request.reviewed_at_ms < candidate.submitted_at_ms {
             bail!("memory review decision timestamp precedes candidate submission");
         }
-        validate_consolidation_sources_tx(
-            &mut transaction,
-            &candidate,
-            request.reviewed_at_ms,
-        )
-        .await?;
+        validate_consolidation_sources_tx(&mut transaction, &candidate, request.reviewed_at_ms)
+            .await?;
 
         let (namespace_kind, agent_id) = memory_namespace_to_db(&candidate.memory.namespace)?;
         sqlx::query(
@@ -5205,12 +5205,8 @@ impl MemoryReviewStore for SqliteSessionStore {
             &candidate.memory.tags,
         )
         .await?;
-        apply_consolidation_sources_tx(
-            &mut transaction,
-            &candidate,
-            request.reviewed_at_ms,
-        )
-        .await?;
+        apply_consolidation_sources_tx(&mut transaction, &candidate, request.reviewed_at_ms)
+            .await?;
 
         let updated = sqlx::query(
             "UPDATE memory_review_candidates
@@ -5585,7 +5581,11 @@ impl MemoryVectorStore for SqliteSessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{FinishReason, ModelToolCall, ModelToolResult, TokenUsage, MAX_PAGE_SIZE};
+    use astra_core::{
+        FinishReason, MemoryConsolidationPlan, MemoryDeduplicationEngine,
+        MemoryDeduplicationPolicy, MemoryDeduplicationRequest, ModelToolCall, ModelToolResult,
+        TokenUsage, MAX_PAGE_SIZE,
+    };
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -5688,8 +5688,31 @@ mod tests {
                 created_at_ms: 1_000,
                 expires_at_ms: None,
             }),
+            consolidation_sources: Vec::new(),
             submitted_at_ms: 1_500,
         }
+    }
+
+    fn consolidation_plan(
+        proposed_memory: NewMemory,
+        sources: Vec<MemoryRecord>,
+        generated_at_ms: i64,
+    ) -> MemoryConsolidationPlan {
+        let source_ids = sources
+            .iter()
+            .map(|memory| memory.id.clone())
+            .collect::<Vec<_>>();
+        let report = MemoryDeduplicationEngine::analyze(MemoryDeduplicationRequest {
+            proposed_memory,
+            candidates: sources,
+            semantic_matches: Vec::new(),
+            as_of_ms: generated_at_ms,
+            policy: MemoryDeduplicationPolicy::default(),
+        })
+        .unwrap();
+        report
+            .build_consolidation_plan(&source_ids, generated_at_ms)
+            .unwrap()
     }
 
     fn embedding_model() -> EmbeddingModel {
@@ -6234,6 +6257,318 @@ mod tests {
         )
         .await;
         assert!(duplicate.is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn consolidation_approval_archives_sources_and_creates_lineage_atomically() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let source_content = "Astra preserves important user preferences and conversation facts.";
+        let mut sources = Vec::new();
+        for id in ["consolidation-source-a", "consolidation-source-b"] {
+            sources.push(
+                MemoryStore::create_memory(
+                    &store,
+                    new_memory(MemoryFixture {
+                        id,
+                        namespace: MemoryNamespace::Shared,
+                        kind: MemoryKind::Fact,
+                        title: "User preferences",
+                        content: source_content,
+                        tags: &["preference", "conversation"],
+                        created_at_ms: 1_000,
+                        expires_at_ms: None,
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+
+        let plan = consolidation_plan(
+            new_memory(MemoryFixture {
+                id: "consolidated-memory",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Consolidated user preferences",
+                content: source_content,
+                tags: &["preference", "conversation"],
+                created_at_ms: 1_100,
+                expires_at_ms: None,
+            }),
+            sources.clone(),
+            2_000,
+        );
+        let candidate = MemoryReviewStore::submit_memory_review(
+            &store,
+            SubmitMemoryReviewRequest {
+                id: MemoryReviewId::new("review-consolidation-approve").unwrap(),
+                memory: plan.proposed_memory,
+                consolidation_sources: plan.sources,
+                submitted_at_ms: 2_100,
+            },
+        )
+        .await
+        .unwrap();
+
+        for source in &sources {
+            let unchanged = MemoryStore::get_memory(&store, source.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(unchanged.status, MemoryStatus::Active);
+            assert_eq!(unchanged.version, source.version);
+        }
+        assert!(
+            MemoryStore::get_memory(&store, MemoryId::new("consolidated-memory").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let approval = ApproveMemoryReviewRequest {
+            id: candidate.id.clone(),
+            expected_version: 1,
+            reviewer_id: "reviewer-consolidation".into(),
+            reviewed_at_ms: 2_500,
+        };
+        let decision = MemoryReviewStore::approve_memory_review(&store, approval.clone())
+            .await
+            .unwrap();
+        let consolidated = decision.approved_memory.clone().unwrap();
+        assert_eq!(decision.candidate.status, MemoryReviewStatus::Approved);
+        assert_eq!(consolidated.status, MemoryStatus::Active);
+
+        for source in &sources {
+            let archived = MemoryStore::get_memory(&store, source.id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(archived.status, MemoryStatus::Archived);
+            assert_eq!(archived.version, source.version + 1);
+            assert_eq!(archived.provenance, source.provenance);
+        }
+
+        let lineage =
+            MemoryRelationStore::list_memory_relations(&store, consolidated.id.clone())
+                .await
+                .unwrap();
+        assert_eq!(lineage.len(), 4);
+        assert_eq!(
+            lineage
+                .iter()
+                .filter(|relation| relation.kind == MemoryRelationKind::DerivedFrom)
+                .count(),
+            2
+        );
+        assert_eq!(
+            lineage
+                .iter()
+                .filter(|relation| relation.kind == MemoryRelationKind::Supersedes)
+                .count(),
+            2
+        );
+
+        let retry = MemoryReviewStore::approve_memory_review(&store, approval)
+            .await
+            .unwrap();
+        assert_eq!(retry.approved_memory, Some(consolidated));
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn consolidation_source_version_conflict_rolls_back_every_approval_write() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let source_content = "Both records contain the same consolidation source facts.";
+        let mut sources = Vec::new();
+        for id in ["consolidation-stable", "consolidation-changed"] {
+            sources.push(
+                MemoryStore::create_memory(
+                    &store,
+                    new_memory(MemoryFixture {
+                        id,
+                        namespace: MemoryNamespace::Shared,
+                        kind: MemoryKind::Fact,
+                        title: "Consolidation source",
+                        content: source_content,
+                        tags: &["consolidation"],
+                        created_at_ms: 1_000,
+                        expires_at_ms: None,
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let plan = consolidation_plan(
+            new_memory(MemoryFixture {
+                id: "consolidation-rollback",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Replacement",
+                content: source_content,
+                tags: &["consolidation"],
+                created_at_ms: 1_100,
+                expires_at_ms: None,
+            }),
+            sources.clone(),
+            2_000,
+        );
+        let candidate = MemoryReviewStore::submit_memory_review(
+            &store,
+            SubmitMemoryReviewRequest {
+                id: MemoryReviewId::new("review-consolidation-rollback").unwrap(),
+                memory: plan.proposed_memory,
+                consolidation_sources: plan.sources,
+                submitted_at_ms: 2_100,
+            },
+        )
+        .await
+        .unwrap();
+
+        MemoryStore::update_memory(
+            &store,
+            UpdateMemoryRequest {
+                id: sources[1].id.clone(),
+                expected_version: sources[1].version,
+                title: Some("Changed after proposal".into()),
+                content: "This source changed after proposal generation.".into(),
+                tags: vec!["consolidation".into()],
+                confidence: 90,
+                importance: 4,
+                expires_at_ms: None,
+                updated_at_ms: 2_200,
+            },
+        )
+        .await
+        .unwrap();
+
+        let result = MemoryReviewStore::approve_memory_review(
+            &store,
+            ApproveMemoryReviewRequest {
+                id: candidate.id.clone(),
+                expected_version: 1,
+                reviewer_id: "reviewer-consolidation".into(),
+                reviewed_at_ms: 2_500,
+            },
+        )
+        .await;
+        assert!(result.is_err());
+
+        let saved_candidate = MemoryReviewStore::get_memory_review(&store, candidate.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved_candidate.status, MemoryReviewStatus::Pending);
+        assert!(
+            MemoryStore::get_memory(&store, MemoryId::new("consolidation-rollback").unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let stable = MemoryStore::get_memory(&store, sources[0].id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let changed = MemoryStore::get_memory(&store, sources[1].id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stable.status, MemoryStatus::Active);
+        assert_eq!(changed.status, MemoryStatus::Active);
+        assert_eq!(stable.version, sources[0].version);
+        assert_eq!(changed.version, sources[1].version + 1);
+        let relations =
+            MemoryRelationStore::list_memory_relations(&store, sources[0].id.clone())
+                .await
+                .unwrap();
+        assert!(relations.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn rejecting_consolidation_keeps_all_source_memories_active() {
+        let directory = TempDir::new().unwrap();
+        let store = open_store(&directory).await;
+        let source_content = "Two source records are being considered for consolidation.";
+        let mut sources = Vec::new();
+        for id in ["consolidation-reject-a", "consolidation-reject-b"] {
+            sources.push(
+                MemoryStore::create_memory(
+                    &store,
+                    new_memory(MemoryFixture {
+                        id,
+                        namespace: MemoryNamespace::Shared,
+                        kind: MemoryKind::Fact,
+                        title: "Candidate source",
+                        content: source_content,
+                        tags: &["review"],
+                        created_at_ms: 1_000,
+                        expires_at_ms: None,
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let plan = consolidation_plan(
+            new_memory(MemoryFixture {
+                id: "consolidation-rejected-memory",
+                namespace: MemoryNamespace::Shared,
+                kind: MemoryKind::Fact,
+                title: "Proposed merged memory",
+                content: source_content,
+                tags: &["review"],
+                created_at_ms: 1_100,
+                expires_at_ms: None,
+            }),
+            sources.clone(),
+            2_000,
+        );
+        let candidate = MemoryReviewStore::submit_memory_review(
+            &store,
+            SubmitMemoryReviewRequest {
+                id: MemoryReviewId::new("review-consolidation-rejected").unwrap(),
+                memory: plan.proposed_memory,
+                consolidation_sources: plan.sources,
+                submitted_at_ms: 2_100,
+            },
+        )
+        .await
+        .unwrap();
+
+        MemoryReviewStore::reject_memory_review(
+            &store,
+            RejectMemoryReviewRequest {
+                id: candidate.id,
+                expected_version: 1,
+                reviewer_id: "reviewer-consolidation".into(),
+                reviewed_at_ms: 2_500,
+                reason: "The proposed merge loses important distinctions.".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            MemoryStore::get_memory(
+                &store,
+                MemoryId::new("consolidation-rejected-memory").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        for source in sources {
+            let saved = MemoryStore::get_memory(&store, source.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.status, MemoryStatus::Active);
+            assert_eq!(saved.version, 1);
+        }
         store.close().await;
     }
 
@@ -6940,9 +7275,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn migrates_v10_database_to_v11_and_preserves_existing_review_candidates() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v10-to-v11.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        create_schema_v7(&mut transaction).await.unwrap();
+        create_schema_v8(&mut transaction).await.unwrap();
+        create_schema_v9(&mut transaction).await.unwrap();
+        create_schema_v10(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO memory_review_candidates (
+                candidate_id, memory_id, namespace_kind, agent_id, kind, title, content,
+                tags_json, provenance_origin, provenance_reference, confidence, importance,
+                created_at_ms, expires_at_ms, status, submitted_at_ms, reviewed_at_ms,
+                reviewer_id, rejection_reason, version
+            ) VALUES (
+                'legacy-review-v10', 'legacy-review-memory', 'shared', NULL, 'fact',
+                'Legacy review', 'Review proposal from schema v10.', '[]', 'imported',
+                NULL, 80, 3, 1000, NULL, 'pending', 1500, NULL, NULL, NULL, 1
+            )
+            "#,
+        )
+        .execute(&legacy)
+        .await
+        .unwrap();
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 10);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let migrated_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated_version, 11);
+        let candidate = MemoryReviewStore::get_memory_review(
+            &store,
+            MemoryReviewId::new("legacy-review-v10").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(candidate.status, MemoryReviewStatus::Pending);
+        assert!(candidate.consolidation_sources.is_empty());
+        store.close().await;
+    }
+
+    #[tokio::test]
     async fn migrates_v9_database_to_v11_and_preserves_memory_relations() {
         let directory = TempDir::new().unwrap();
-        let path = directory.path().join("v9-to-v10.sqlite");
+        let path = directory.path().join("v9-to-v11.sqlite");
         let legacy = create_v1_database(&path, false).await;
         let mut transaction = legacy.begin().await.unwrap();
         create_schema_v2(&mut transaction).await.unwrap();

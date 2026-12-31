@@ -231,7 +231,7 @@ impl MemoryDeduplicationReport {
 
 /// Immutable source snapshot carried forward for optimistic consolidation
 /// approval. The source record itself remains stored and unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryConsolidationSourceSnapshot {
     pub memory_id: MemoryId,
     pub expected_version: u64,
