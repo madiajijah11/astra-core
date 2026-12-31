@@ -549,10 +549,9 @@ fn validate_identifier(value: &str, field: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin,
-        MemoryProvenance, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine,
-        MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus,
-        NewMemory,
+        ApproveMemoryReviewRequest, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+        MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewEngine, MemoryReviewId,
+        MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryStatus, NewMemory,
         RejectMemoryReviewRequest, SubmitMemoryReviewRequest,
     };
     use anyhow::bail;
