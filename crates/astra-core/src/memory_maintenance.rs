@@ -478,9 +478,7 @@ impl MemoryMaintenanceScheduler {
                             "candidate source exceeded the configured per-memory candidate budget"
                         );
                     }
-                    if let Err(error) =
-                        validate_candidate_request(&memory, &request, scan_as_of_ms)
-                    {
+                    if let Err(error) = validate_candidate_request(&memory, &request, scan_as_of_ms) {
                         let _ = self
                             .store
                             .fail_run(
@@ -489,7 +487,8 @@ impl MemoryMaintenanceScheduler {
                                 MemoryMaintenanceFailureCode::CandidateSourceFailed,
                             )
                             .await;
-                        return Err(error).context("memory maintenance candidate request is invalid");
+                        return Err(error)
+                            .context("memory maintenance candidate request is invalid");
                     }
                     let result = self
                         .workflow
@@ -983,7 +982,9 @@ mod tests {
         assert!(validate_candidate_request(&scanned, &same_id, 2_000).is_err());
 
         let mut missing_source = request.clone();
-        missing_source.candidates.retain(|candidate| candidate.id != scanned.id);
+        missing_source
+            .candidates
+            .retain(|candidate| candidate.id != scanned.id);
         assert!(validate_candidate_request(&scanned, &missing_source, 2_000).is_err());
 
         let mut wrong_timestamp = request.clone();
