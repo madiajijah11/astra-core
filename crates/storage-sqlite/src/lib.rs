@@ -5392,6 +5392,82 @@ impl MemoryMaintenanceStore for SqliteSessionStore {
         Ok(Some(checkpoint))
     }
 
+    async fn renew_lease(
+        &self,
+        lease: MemoryMaintenanceLease,
+        now_ms: i64,
+    ) -> Result<MemoryMaintenanceLease> {
+        lease.validate()?;
+        if !lease.is_active_at(now_ms) {
+            bail!("memory maintenance lease expired before renewal");
+        }
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE memory_maintenance_runs SET fencing_token = fencing_token WHERE run_id = ?1",
+        )
+        .bind(&lease.run_id)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to reserve maintenance lease renewal writer")?;
+
+        let row = sqlx::query(
+            "SELECT runs.status, runs.fencing_token, runs.lease_owner_id,
+                    runs.lease_expires_at_ms, schedules.lease_ttl_ms
+             FROM memory_maintenance_runs AS runs
+             JOIN memory_maintenance_schedules AS schedules
+               ON schedules.schedule_id = runs.schedule_id
+             WHERE runs.run_id = ?1 AND runs.schedule_id = ?2",
+        )
+        .bind(&lease.run_id)
+        .bind(lease.schedule_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await?
+        .context("memory maintenance run does not exist")?;
+
+        let status: String = row.try_get("status")?;
+        let fencing_token: i64 = row.try_get("fencing_token")?;
+        let owner: Option<String> = row.try_get("lease_owner_id")?;
+        let current_expiry: Option<i64> = row.try_get("lease_expires_at_ms")?;
+        let lease_ttl_ms: i64 = row.try_get("lease_ttl_ms")?;
+        if status != "running"
+            || fencing_token != i64::try_from(lease.fencing_token)?
+            || owner.as_deref() != Some(lease.owner_id.as_str())
+            || current_expiry.is_none_or(|expires_at_ms| expires_at_ms <= now_ms)
+        {
+            bail!("memory maintenance worker lost its lease before renewal");
+        }
+        let expires_at_ms = now_ms
+            .checked_add(lease_ttl_ms)
+            .context("memory maintenance lease expiry overflow")?;
+        let updated = sqlx::query(
+            "UPDATE memory_maintenance_runs
+             SET lease_expires_at_ms = ?2
+             WHERE run_id = ?1 AND status = 'running'
+               AND fencing_token = ?3 AND lease_owner_id = ?4
+               AND lease_expires_at_ms > ?5",
+        )
+        .bind(&lease.run_id)
+        .bind(expires_at_ms)
+        .bind(i64::try_from(lease.fencing_token)?)
+        .bind(&lease.owner_id)
+        .bind(now_ms)
+        .execute(&mut *transaction)
+        .await
+        .context("failed to renew memory maintenance lease")?;
+        if updated.rows_affected() != 1 {
+            bail!("memory maintenance lease was lost during renewal");
+        }
+        transaction
+            .commit()
+            .await
+            .context("failed to commit memory maintenance lease renewal")?;
+
+        let mut renewed = lease;
+        renewed.expires_at_ms = expires_at_ms;
+        renewed.validate()?;
+        Ok(renewed)
+    }
+
     async fn advance_checkpoint(
         &self,
         checkpoint: MemoryMaintenanceCheckpoint,
