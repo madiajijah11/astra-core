@@ -271,11 +271,11 @@ impl MemoryReviewDecision {
                 memory.validate()?;
                 if memory.id != self.candidate.memory.id
                     || memory.namespace != self.candidate.memory.namespace
-                    || memory.content != self.candidate.memory.content
-                    || memory.tags != self.candidate.memory.tags
-                    || memory.status != crate::MemoryStatus::Active
+                    || memory.kind != self.candidate.memory.kind
+                    || memory.provenance != self.candidate.memory.provenance
+                    || memory.created_at_ms != self.candidate.memory.created_at_ms
                 {
-                    bail!("approved memory does not match the reviewed candidate");
+                    bail!("approved memory identity does not match the reviewed candidate");
                 }
             }
             (MemoryReviewStatus::Rejected, None) => {}

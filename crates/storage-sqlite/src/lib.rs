@@ -5831,6 +5831,26 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id.as_str(), "review-approved");
 
+        store.close().await;
+        let store = open_store(&directory).await;
+        let reopened_candidate = MemoryReviewStore::get_memory_review(
+            &store,
+            MemoryReviewId::new("review-approved").unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(reopened_candidate, candidate);
+        assert!(
+            MemoryStore::get_memory(
+                &store,
+                MemoryId::new("review-memory-approved").unwrap(),
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
         let request = ApproveMemoryReviewRequest {
             id: MemoryReviewId::new("review-approved").unwrap(),
             expected_version: 1,
@@ -5874,10 +5894,33 @@ mod tests {
         assert_eq!(approved_list.len(), 1);
         assert_eq!(approved_list[0], approved.candidate);
 
-        let retry = MemoryReviewStore::approve_memory_review(&store, request)
+        let retry = MemoryReviewStore::approve_memory_review(&store, request.clone())
             .await
             .unwrap();
         assert_eq!(retry, approved);
+
+        let archived = MemoryStore::archive_memory(
+            &store,
+            ArchiveMemoryRequest {
+                id: active.id.clone(),
+                expected_version: active.version,
+                archived_at_ms: 2_500,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(archived.status, MemoryStatus::Archived);
+        let retry_after_archive = MemoryReviewStore::approve_memory_review(&store, request)
+            .await
+            .unwrap();
+        assert_eq!(
+            retry_after_archive.candidate.status,
+            MemoryReviewStatus::Approved
+        );
+        assert_eq!(
+            retry_after_archive.approved_memory.unwrap().status,
+            MemoryStatus::Archived
+        );
         store.close().await;
     }
 
@@ -6797,7 +6840,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v8_database_to_v9_and_preserves_existing_memory_vectors() {
+    async fn migrates_v8_database_to_v10_and_preserves_existing_memory_vectors() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v8-to-v9.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6900,7 +6943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v7_database_to_v9_and_preserves_existing_memories() {
+    async fn migrates_v7_database_to_v10_and_preserves_existing_memories() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v7-to-v8.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -6974,7 +7017,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v9_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v10_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -7936,7 +7979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v9_without_losing_turns() {
+    async fn migrates_v2_database_to_v10_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8008,7 +8051,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v9_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v10_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9050,7 +9093,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v9_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v10_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
