@@ -3,8 +3,7 @@ use astra_core::{
     AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
     MemoryInterchangeBundle, MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin,
-    MemoryRelationStore, MemoryScanStore, MemoryStore, MemoryWritePolicy,
-    ObsidianMemoryNote,
+    MemoryRelationStore, MemoryScanStore, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote,
     PendingTurnQuery, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
     MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
@@ -489,7 +488,10 @@ async fn write_export(
     match format {
         MemoryFormatArg::Json => {
             if tokio::fs::try_exists(output).await? {
-                bail!("refusing to overwrite existing export file '{}'", output.display());
+                bail!(
+                    "refusing to overwrite existing export file '{}'",
+                    output.display()
+                );
             }
             if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
                 tokio::fs::create_dir_all(parent).await?;
@@ -509,10 +511,7 @@ async fn write_export(
     Ok(())
 }
 
-async fn read_import(
-    format: MemoryFormatArg,
-    input: &Path,
-) -> Result<MemoryInterchangeBundle> {
+async fn read_import(format: MemoryFormatArg, input: &Path) -> Result<MemoryInterchangeBundle> {
     match format {
         MemoryFormatArg::Json => {
             let metadata = tokio::fs::metadata(input).await?;
@@ -556,7 +555,9 @@ async fn collect_markdown_notes(
                 continue;
             }
             if notes.len() >= MAX_MEMORY_INTERCHANGE_RECORDS {
-                bail!("Obsidian import exceeds the maximum of {MAX_MEMORY_INTERCHANGE_RECORDS} notes");
+                bail!(
+                    "Obsidian import exceeds the maximum of {MAX_MEMORY_INTERCHANGE_RECORDS} notes"
+                );
             }
             let metadata = entry.metadata().await?;
             let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
