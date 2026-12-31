@@ -1,15 +1,21 @@
-use anyhow::{bail, Context};
+use anyhow::{bail, Context, Result};
 use astra_core::{
-    AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, PendingTurnQuery,
-    ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
+    AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
+    MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
+    MemoryInterchangeBundle, MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin,
+    MemoryRelationStore, MemoryScanStore, MemoryStore, MemoryWritePolicy,
+    MemoryInterchangeBundle as InterchangeBundle, ObsidianMemoryNote,
+    PendingTurnQuery, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
+    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::io::AsyncWriteExt;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -36,6 +42,11 @@ enum Commands {
     Recovery {
         #[command(subcommand)]
         command: RecoveryCommands,
+    },
+    /// Inspect, export, preview, and explicitly import native memories.
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommands,
     },
 }
 
@@ -80,6 +91,74 @@ enum RecoveryCommands {
     },
 }
 
+#[derive(Subcommand)]
+enum MemoryCommands {
+    /// Export an explicitly selected active-memory scope.
+    Export {
+        #[arg(long)]
+        database_path: PathBuf,
+        /// Output format: canonical JSON bundle or Obsidian Markdown directory.
+        #[arg(long, value_enum)]
+        format: MemoryFormatArg,
+        /// Output file for JSON, or a new directory for Obsidian notes.
+        #[arg(long)]
+        output: PathBuf,
+        /// Agent scope by default; Shared must be selected explicitly.
+        #[arg(long, value_enum, default_value_t = MemoryScopeArg::Agent)]
+        scope: MemoryScopeArg,
+        /// Required when --scope agent.
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Include Shared records alongside this agent's private records.
+        #[arg(long, default_value_t = false)]
+        include_shared: bool,
+        /// Refuse partial export if the selected scope exceeds this limit.
+        #[arg(long, default_value_t = 500)]
+        max_records: u32,
+    },
+    /// Produce a no-write import plan and display creates, duplicates, and conflicts.
+    PreviewImport {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long, value_enum)]
+        format: MemoryFormatArg,
+        /// JSON bundle file or Obsidian Markdown directory.
+        #[arg(long)]
+        input: PathBuf,
+        /// Stable host-defined source identity, e.g. obsidian-main-vault.
+        #[arg(long)]
+        source_key: String,
+        /// Trusted agent identity performing the import.
+        #[arg(long)]
+        agent_id: String,
+        /// Import to Shared rather than this agent's private namespace.
+        #[arg(long, default_value_t = false)]
+        target_shared: bool,
+    },
+    /// Apply an import plan after explicit confirmation. Insert-only and retry-safe.
+    Import {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long, value_enum)]
+        format: MemoryFormatArg,
+        /// JSON bundle file or Obsidian Markdown directory.
+        #[arg(long)]
+        input: PathBuf,
+        /// Stable host-defined source identity, e.g. obsidian-main-vault.
+        #[arg(long)]
+        source_key: String,
+        /// Trusted agent identity performing the import.
+        #[arg(long)]
+        agent_id: String,
+        /// Import to Shared rather than this agent's private namespace.
+        #[arg(long, default_value_t = false)]
+        target_shared: bool,
+        /// Required before any memory or relationship is written.
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        confirm: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum RecoveryResolutionArg {
     Completed,
@@ -97,8 +176,20 @@ impl From<RecoveryResolutionArg> for ToolExecutionResolution {
     }
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MemoryFormatArg {
+    Json,
+    Obsidian,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum MemoryScopeArg {
+    Agent,
+    Shared,
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -122,132 +213,406 @@ async fn main() -> anyhow::Result<()> {
             println!("Configuration OK: {runtime_name}");
             println!("API bind address: {bind_addr}");
         }
-        Commands::Recovery { command } => {
-            match command {
-                RecoveryCommands::List {
-                    database_path,
-                    limit,
-                } => {
-                    let now_ms = unix_now_ms()?;
-                    let store = open_store(&database_path).await?;
-                    let coordinator = recovery_coordinator(store.clone());
-                    let candidates = coordinator
-                        .list_recoverable(
-                            PendingTurnQuery {
-                                after_created_at_ms: None,
-                                after_turn_id: None,
-                                limit,
-                            },
-                            now_ms,
-                        )
-                        .await?;
-
-                    if candidates.is_empty() {
-                        println!("No recoverable pending conversation turns.");
-                    }
-                    for candidate in candidates {
-                        println!(
-                            "turn={} session={} agent={} status={:?} created_at_ms={}",
-                            candidate.turn.id,
-                            candidate.turn.session_id,
-                            candidate.turn.agent_id,
-                            candidate.turn.status,
-                            candidate.turn.created_at_ms
-                        );
-                        match candidate.previous_lease {
-                            Some(lease) => println!(
-                                "  previous_lease owner={} fencing_token={} expires_at_ms={}",
-                                lease.owner_id, lease.fencing_token, lease.expires_at_ms
-                            ),
-                            None => println!("  previous_lease none"),
-                        }
-                        for record in candidate.execution_records {
-                            println!(
-                                "  execution call_id={} tool_id={} status={:?}",
-                                record.call_id, record.tool_id, record.status
-                            );
-                        }
-                    }
-                    store.close().await;
-                }
-                RecoveryCommands::Prepare {
-                    database_path,
-                    turn_id,
-                    owner_id,
-                    lease_ttl_ms,
-                } => {
-                    let now_ms = unix_now_ms()?;
-                    let turn_id = TurnId::new(turn_id)?;
-                    let owner_id = owner_id.unwrap_or_else(|| {
-                        let invocation_nonce = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|elapsed| elapsed.as_nanos())
-                            .unwrap_or_default();
-                        format!("cli-{}-{invocation_nonce}", std::process::id())
-                    });
-                    let store = open_store(&database_path).await?;
-                    let coordinator = recovery_coordinator(store.clone());
-                    let report = coordinator
-                        .prepare_turn(turn_id, owner_id.clone(), now_ms, lease_ttl_ms)
-                        .await?;
-
-                    println!("Recovery prepared.");
-                    println!("Turn: {}", report.turn.id);
-                    println!("Recovery owner: {}", report.recovery_owner_id);
-                    println!("Fencing token: {}", report.fencing_token);
-                    println!(
-                        "Interrupted Started calls: {}",
-                        report.interrupted_call_ids.len()
-                    );
-                    for call_id in &report.interrupted_call_ids {
-                        println!("  Unknown: {call_id}");
-                    }
-                    println!(
-                        "Operator attention required: {}",
-                        report.operator_attention_required
-                    );
-                    for record in report.execution_records {
-                        println!(
-                            "  call_id={} status={:?} resolution={:?}",
-                            record.call_id, record.status, record.resolution
-                        );
-                    }
-                    store.close().await;
-                }
-                RecoveryCommands::Reconcile {
-                    database_path,
-                    call_id,
-                    resolution,
-                    confirm,
-                } => {
-                    if !confirm {
-                        bail!("reconciliation requires explicit --confirm");
-                    }
-                    let store = open_store(&database_path).await?;
-                    let call_id = ToolCallId::new(call_id)?;
-                    let record = ToolExecutionLedger::reconcile_unknown(
-                        store.as_ref(),
-                        call_id,
-                        resolution.into(),
-                        unix_now_ms()? as u64,
-                    )
-                    .await
-                    .context("execution reconciliation was rejected")?;
-                    println!(
-                        "Execution reconciled: call_id={} status={:?} resolution={:?}",
-                        record.call_id, record.status, record.resolution
-                    );
-                    println!("The execution identity remains consumed; no automatic replay was performed.");
-                    store.close().await;
-                }
-            }
-        }
+        Commands::Recovery { command } => run_recovery(command).await?,
+        Commands::Memory { command } => run_memory(command).await?,
     }
 
     Ok(())
 }
 
-async fn open_store(database_path: &std::path::Path) -> anyhow::Result<Arc<SqliteSessionStore>> {
+async fn run_recovery(command: RecoveryCommands) -> Result<()> {
+    match command {
+        RecoveryCommands::List {
+            database_path,
+            limit,
+        } => {
+            let now_ms = unix_now_ms()?;
+            let store = open_store(&database_path).await?;
+            let coordinator = recovery_coordinator(store.clone());
+            let candidates = coordinator
+                .list_recoverable(
+                    PendingTurnQuery {
+                        after_created_at_ms: None,
+                        after_turn_id: None,
+                        limit,
+                    },
+                    now_ms,
+                )
+                .await?;
+
+            if candidates.is_empty() {
+                println!("No recoverable pending conversation turns.");
+            }
+            for candidate in candidates {
+                println!(
+                    "turn={} session={} agent={} status={:?} created_at_ms={}",
+                    candidate.turn.id,
+                    candidate.turn.session_id,
+                    candidate.turn.agent_id,
+                    candidate.turn.status,
+                    candidate.turn.created_at_ms
+                );
+                match candidate.previous_lease {
+                    Some(lease) => println!(
+                        "  previous_lease owner={} fencing_token={} expires_at_ms={}",
+                        lease.owner_id, lease.fencing_token, lease.expires_at_ms
+                    ),
+                    None => println!("  previous_lease none"),
+                }
+                for record in candidate.execution_records {
+                    println!(
+                        "  execution call_id={} tool_id={} status={:?}",
+                        record.call_id, record.tool_id, record.status
+                    );
+                }
+            }
+            store.close().await;
+        }
+        RecoveryCommands::Prepare {
+            database_path,
+            turn_id,
+            owner_id,
+            lease_ttl_ms,
+        } => {
+            let now_ms = unix_now_ms()?;
+            let turn_id = TurnId::new(turn_id)?;
+            let owner_id = owner_id.unwrap_or_else(|| {
+                let invocation_nonce = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or_default();
+                format!("cli-{}-{invocation_nonce}", std::process::id())
+            });
+            let store = open_store(&database_path).await?;
+            let coordinator = recovery_coordinator(store.clone());
+            let report = coordinator
+                .prepare_turn(turn_id, owner_id.clone(), now_ms, lease_ttl_ms)
+                .await?;
+
+            println!("Recovery prepared.");
+            println!("Turn: {}", report.turn.id);
+            println!("Recovery owner: {}", report.recovery_owner_id);
+            println!("Fencing token: {}", report.fencing_token);
+            println!(
+                "Interrupted Started calls: {}",
+                report.interrupted_call_ids.len()
+            );
+            for call_id in &report.interrupted_call_ids {
+                println!("  Unknown: {call_id}");
+            }
+            println!(
+                "Operator attention required: {}",
+                report.operator_attention_required
+            );
+            for record in report.execution_records {
+                println!(
+                    "  call_id={} status={:?} resolution={:?}",
+                    record.call_id, record.status, record.resolution
+                );
+            }
+            store.close().await;
+        }
+        RecoveryCommands::Reconcile {
+            database_path,
+            call_id,
+            resolution,
+            confirm,
+        } => {
+            if !confirm {
+                bail!("reconciliation requires explicit --confirm");
+            }
+            let store = open_store(&database_path).await?;
+            let call_id = ToolCallId::new(call_id)?;
+            let record = ToolExecutionLedger::reconcile_unknown(
+                store.as_ref(),
+                call_id,
+                resolution.into(),
+                unix_now_ms()? as u64,
+            )
+            .await
+            .context("execution reconciliation was rejected")?;
+            println!(
+                "Execution reconciled: call_id={} status={:?} resolution={:?}",
+                record.call_id, record.status, record.resolution
+            );
+            println!("The execution identity remains consumed; no automatic replay was performed.");
+            store.close().await;
+        }
+    }
+    Ok(())
+}
+
+async fn run_memory(command: MemoryCommands) -> Result<()> {
+    match command {
+        MemoryCommands::Export {
+            database_path,
+            format,
+            output,
+            scope,
+            agent_id,
+            include_shared,
+            max_records,
+        } => {
+            let scope = match scope {
+                MemoryScopeArg::Agent => {
+                    let agent_id = agent_id.context("--agent-id is required for --scope agent")?;
+                    MemoryExportScope::Agent {
+                        agent_id,
+                        include_shared,
+                    }
+                }
+                MemoryScopeArg::Shared => {
+                    if include_shared {
+                        bail!("--include-shared applies only to --scope agent");
+                    }
+                    MemoryExportScope::Shared
+                }
+            };
+            let store = open_store(&database_path).await?;
+            let interop = build_interoperability_engine(store.clone(), false);
+            let bundle = interop
+                .export_bundle(
+                    MemoryExportRequest {
+                        scope,
+                        as_of_ms: unix_now_ms()?,
+                        max_records,
+                    },
+                    unix_now_ms()?,
+                )
+                .await?;
+            write_export(format, &output, &bundle).await?;
+            println!(
+                "Export complete: {} records, {} relationships, format={:?}, output={}",
+                bundle.records.len(),
+                bundle.relationships.len(),
+                format,
+                output.display()
+            );
+            store.close().await;
+        }
+        MemoryCommands::PreviewImport {
+            database_path,
+            format,
+            input,
+            source_key,
+            agent_id,
+            target_shared,
+        } => {
+            let bundle = read_import(format, &input).await?;
+            let store = open_store(&database_path).await?;
+            let interop = build_interoperability_engine(store.clone(), target_shared);
+            let target = import_target(source_key, agent_id, target_shared);
+            let plan = interop.plan_import(&bundle, target).await?;
+            print_import_plan(&plan);
+            println!("Preview only: no database writes were performed.");
+            store.close().await;
+        }
+        MemoryCommands::Import {
+            database_path,
+            format,
+            input,
+            source_key,
+            agent_id,
+            target_shared,
+            confirm,
+        } => {
+            if !confirm {
+                bail!("memory import requires explicit --confirm");
+            }
+            let bundle = read_import(format, &input).await?;
+            let store = open_store(&database_path).await?;
+            let interop = build_interoperability_engine(store.clone(), target_shared);
+            let target = import_target(source_key, agent_id, target_shared);
+            let plan = interop.plan_import(&bundle, target).await?;
+            print_import_plan(&plan);
+            if plan.conflict_count() > 0 {
+                bail!(
+                    "import has {} conflicts; resolve them and preview again before applying",
+                    plan.conflict_count()
+                );
+            }
+            let report = interop.apply_import_plan(plan).await?;
+            println!(
+                "Import complete: created={}, already_present={}, relationships_applied={}, relationships_skipped={}",
+                report.memories_created,
+                report.memories_already_present,
+                report.relationships_applied,
+                report.relationships_skipped
+            );
+            store.close().await;
+        }
+    }
+    Ok(())
+}
+
+fn build_interoperability_engine(
+    store: Arc<SqliteSessionStore>,
+    allow_shared_import: bool,
+) -> MemoryInteroperabilityEngine {
+    let memory_store: Arc<dyn MemoryStore> = store.clone();
+    let scan_store: Arc<dyn MemoryScanStore> = store.clone();
+    let relation_store: Arc<dyn MemoryRelationStore> = store.clone();
+    let memory = MemoryEngine::new(memory_store);
+    let write_gate = HostMemoryWriteGate::new(
+        memory.clone(),
+        MemoryWritePolicy {
+            allow_agent_private: !allow_shared_import,
+            allow_shared: allow_shared_import,
+            allowed_origins: vec![MemoryOrigin::Imported],
+        },
+    );
+    MemoryInteroperabilityEngine::new(memory, scan_store, Some(relation_store), write_gate)
+}
+
+fn import_target(
+    source_key: String,
+    agent_id: String,
+    target_shared: bool,
+) -> MemoryImportTarget {
+    MemoryImportTarget {
+        source_key,
+        agent_id,
+        namespace: if target_shared {
+            MemoryNamespace::Shared
+        } else {
+            MemoryNamespace::agent(agent_id).expect("CLI agent ID must be validated by planner")
+        },
+    }
+}
+
+async fn write_export(
+    format: MemoryFormatArg,
+    output: &Path,
+    bundle: &InterchangeBundle,
+) -> Result<()> {
+    match format {
+        MemoryFormatArg::Json => {
+            if tokio::fs::try_exists(output).await? {
+                bail!("refusing to overwrite existing export file '{}'", output.display());
+            }
+            if let Some(parent) = output.parent().filter(|path| !path.as_os_str().is_empty()) {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            let content = bundle.to_json()?;
+            write_new_file(output, content.as_bytes()).await?;
+        }
+        MemoryFormatArg::Obsidian => {
+            tokio::fs::create_dir_all(output).await?;
+            let notes = MemoryInteroperabilityEngine::to_obsidian_notes(bundle)?;
+            for note in notes {
+                let path = output.join(note.filename);
+                write_new_file(&path, note.markdown.as_bytes()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_import(
+    format: MemoryFormatArg,
+    input: &Path,
+) -> Result<MemoryInterchangeBundle> {
+    match format {
+        MemoryFormatArg::Json => {
+            let metadata = tokio::fs::metadata(input).await?;
+            if metadata.len() > MAX_MEMORY_INTERCHANGE_BYTES as u64 {
+                bail!("JSON import file exceeds the configured byte limit");
+            }
+            let content = tokio::fs::read_to_string(input).await?;
+            MemoryInterchangeBundle::from_json(&content)
+        }
+        MemoryFormatArg::Obsidian => {
+            let mut notes = Vec::new();
+            let mut total_bytes = 0_usize;
+            collect_markdown_notes(input, input, &mut notes, &mut total_bytes).await?;
+            MemoryInteroperabilityEngine::from_obsidian_notes(&notes, unix_now_ms()?)
+        }
+    }
+}
+
+async fn collect_markdown_notes(
+    root: &Path,
+    directory: &Path,
+    notes: &mut Vec<ObsidianMemoryNote>,
+    total_bytes: &mut usize,
+) -> Result<()> {
+    let mut pending = vec![directory.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let mut entries = tokio::fs::read_dir(&current).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file()
+                || path.extension().and_then(|value| value.to_str()) != Some("md")
+            {
+                continue;
+            }
+            if notes.len() >= MAX_MEMORY_INTERCHANGE_RECORDS {
+                bail!("Obsidian import exceeds the maximum of {MAX_MEMORY_INTERCHANGE_RECORDS} notes");
+            }
+            let metadata = entry.metadata().await?;
+            let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+            *total_bytes = total_bytes.saturating_add(size);
+            if *total_bytes > MAX_MEMORY_INTERCHANGE_BYTES {
+                bail!("Obsidian import directory exceeds the configured byte limit");
+            }
+            let markdown = tokio::fs::read_to_string(&path).await?;
+            let filename = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            notes.push(ObsidianMemoryNote { filename, markdown });
+        }
+    }
+    notes.sort_by(|left, right| left.filename.cmp(&right.filename));
+    Ok(())
+}
+
+async fn write_new_file(path: &Path, content: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .with_context(|| format!("refusing to overwrite or create '{}'", path.display()))?;
+    file.write_all(content).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+fn print_import_plan(plan: &astra_core::MemoryImportPlan) {
+    println!("Import source: {}", plan.source_key);
+    println!("Target namespace: {:?}", plan.namespace);
+    println!("Records to create: {}", plan.create_count());
+    println!("Already present: {}", plan.already_present_count());
+    println!("Conflicts: {}", plan.conflict_count());
+    println!(
+        "Relationships to apply: {}, skipped: {}",
+        plan.relationships.len(),
+        plan.skipped_relationships
+    );
+    for item in &plan.items {
+        if let Some(reason) = &item.conflict_reason {
+            println!(
+                "  CONFLICT source_id={} target_id={} reason={}",
+                item.source_id, item.target_id, reason
+            );
+        }
+    }
+}
+
+async fn open_store(database_path: &Path) -> Result<Arc<SqliteSessionStore>> {
     let store = SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
         .await
         .with_context(|| {
@@ -265,14 +630,14 @@ fn recovery_coordinator(store: Arc<SqliteSessionStore>) -> ConversationRecoveryC
     ConversationRecoveryCoordinator::new(conversation_store, execution_ledger)
 }
 
-fn unix_now_ms() -> anyhow::Result<i64> {
+fn unix_now_ms() -> Result<i64> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock is before Unix epoch")?;
     i64::try_from(elapsed.as_millis()).context("system timestamp exceeds signed 64-bit range")
 }
 
-fn load_config(path: Option<&std::path::Path>) -> anyhow::Result<AstraConfig> {
+fn load_config(path: Option<&Path>) -> Result<AstraConfig> {
     match path {
         Some(path) => AstraConfig::load(path),
         None => {
