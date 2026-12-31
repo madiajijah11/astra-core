@@ -189,7 +189,10 @@ impl AstraRuntime {
                 }
                 Err(_) => {
                     timed_out = true;
-                    warn!(?timeout, "managed tasks exceeded graceful shutdown deadline; aborting");
+                    warn!(
+                        ?timeout,
+                        "managed tasks exceeded graceful shutdown deadline; aborting"
+                    );
                     task.abort();
                     for remaining in tasks.iter().flatten() {
                         remaining.abort();
