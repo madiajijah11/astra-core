@@ -331,7 +331,7 @@ fn validate_review_text(value: &str, field: &str, max_bytes: usize) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance};
+    use crate::{MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance};
 
     fn new_memory() -> NewMemory {
         NewMemory {
