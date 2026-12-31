@@ -2,13 +2,12 @@
 
 use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
-use async_trait::async_trait;
 use astra_core::{
-    memory_content_sha256, memory_query_terms, MemoryConsolidationWorkflowItemStatus,
-    MemoryDeduplicationEngine, MemoryDeduplicationRequest, MemoryKind, MemoryMaintenanceCandidateSource,
-    MemoryNamespace, MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, MemoryId,
-    NewMemory,
+    memory_content_sha256, memory_query_terms, MemoryDeduplicationEngine,
+    MemoryDeduplicationRequest, MemoryId, MemoryKind, MemoryMaintenanceCandidateSource,
+    MemoryNamespace, MemoryRecord, MemorySearchQuery, MemorySearchScope, MemoryStore, NewMemory,
 };
+use async_trait::async_trait;
 use std::sync::Arc;
 
 /// Uses the native SQLite memory store to build bounded lexical candidates.
@@ -35,7 +34,9 @@ impl MemoryMaintenanceCandidateSource for SqliteMemoryMaintenanceCandidateSource
     ) -> Result<Option<MemoryDeduplicationRequest>> {
         memory.validate()?;
         if memory.status != astra_core::MemoryStatus::Active
-            || memory.expires_at_ms.map_or(false, |expires| expires <= as_of_ms)
+            || memory
+                .expires_at_ms
+                .map_or(false, |expires| expires <= as_of_ms)
         {
             bail!("maintenance candidate source requires an active, unexpired memory");
         }
@@ -155,9 +156,7 @@ impl MemoryMaintenanceCandidateSource for SqliteMemoryMaintenanceCandidateSource
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{
-        MemoryMaintenanceCandidateSource, MemoryOrigin, MemoryProvenance,
-    };
+    use astra_core::{MemoryOrigin, MemoryProvenance};
     use tempfile::TempDir;
 
     async fn open_store(directory: &TempDir) -> Arc<SqliteSessionStore> {
@@ -176,7 +175,9 @@ mod tests {
             namespace: MemoryNamespace::Shared,
             kind: MemoryKind::Fact,
             title: Some("Astra memory maintenance".into()),
-            content: "Astra stores durable user preferences and conversation facts for later retrieval.".into(),
+            content:
+                "Astra stores durable user preferences and conversation facts for later retrieval."
+                    .into(),
             tags: vec!["astra".into(), "memory".into(), "preference".into()],
             provenance: MemoryProvenance {
                 origin: MemoryOrigin::Imported,
@@ -209,10 +210,7 @@ mod tests {
         assert_eq!(first_request.candidates.len(), 2);
         assert_ne!(first_request.proposed_memory.id, first.id);
 
-        let second_request = source
-            .build_request(second, 2_000, 20)
-            .await
-            .unwrap();
+        let second_request = source.build_request(second, 2_000, 20).await.unwrap();
         assert!(second_request.is_none());
         store.close().await;
     }
@@ -235,13 +233,11 @@ mod tests {
         MemoryStore::create_memory(store.as_ref(), first.proposed_memory)
             .await
             .unwrap();
-        assert!(
-            source
-                .build_request(record, 2_000, 20)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(source
+            .build_request(record, 2_000, 20)
+            .await
+            .unwrap()
+            .is_none());
         store.close().await;
     }
 }
