@@ -1127,7 +1127,7 @@ async fn create_schema_v13(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
                 (status IN ('completed', 'blocked') AND completed_at_ms IS NOT NULL
                     AND completed_at_ms >= started_at_ms)
             ),
-            CHECK(status != 'blocked' OR conflict_count > 0),
+            CHECK(status != 'blocked' OR (conflict_count > 0 OR last_error_code IS NOT NULL)),
             CHECK(status != 'completed' OR (
                 conflict_count = 0
                 AND created_count + already_present_count = expected_memory_count
