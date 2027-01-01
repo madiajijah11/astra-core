@@ -497,3 +497,23 @@ Import capability is fail-closed when source governance is absent. A host may
 still construct an interoperability engine for export and preview, but apply
 requires an attached host-owned trust registry and an explicitly Trusted source.
 There is no implicit trust bypass in the normal engine API.
+
+
+## Memory source lineage — Milestone 2D.10
+
+The lineage ledger links each registered external source item to one typed
+Astra memory or relationship target. The source key is host-defined and the
+external item identity is stored only as a SHA-256 fingerprint. No raw file
+path, note ID, memory text, or credential enters the ledger.
+
+Mappings are immutable and source-item-to-target uniqueness is enforced by the
+store. The first observed outcome and optional import batch reference are
+retained on replay. Import orchestration records lineage only after its
+corresponding memory/import receipt succeeds. On retry, an existing receipt is
+revalidated against the target and a missing lineage mapping is repaired
+before the import batch can complete.
+
+A source becoming Blocked prevents future imports but never triggers automatic
+archive or deletion of its prior targets. Operators inspect the bounded
+source/target/batch lineage query and then make any lifecycle decision through
+the separate explicit memory review or lifecycle APIs.
