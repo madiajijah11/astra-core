@@ -170,11 +170,14 @@ impl AstraConfig {
                 bail!("memory_maintenance.max_attempts must be between 1 and 10");
             }
             if maintenance.lifecycle_automation_enabled {
-                if !(60_000..=31_536_000_000).contains(&maintenance.lifecycle_reminder_interval_ms) {
+                if !(60_000..=31_536_000_000).contains(&maintenance.lifecycle_reminder_interval_ms)
+                {
                     bail!("memory_maintenance.lifecycle_reminder_interval_ms is outside the supported range");
                 }
                 if !(1..=99).contains(&maintenance.lifecycle_max_sources_per_run) {
-                    bail!("memory_maintenance.lifecycle_max_sources_per_run must be between 1 and 99");
+                    bail!(
+                        "memory_maintenance.lifecycle_max_sources_per_run must be between 1 and 99"
+                    );
                 }
             }
         } else if self.memory_maintenance.lifecycle_automation_enabled {

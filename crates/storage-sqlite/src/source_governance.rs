@@ -419,21 +419,37 @@ mod tests {
         .unwrap();
 
         sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP INDEX idx_memory_lifecycle_reminders_pending")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_review_reminder_acks")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_review_reminders")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_automation_checkpoints")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
 
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
             .execute(&store.pool)

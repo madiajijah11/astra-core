@@ -132,8 +132,16 @@ pub struct MemoryLifecycleReminderAcknowledgement {
 impl MemoryLifecycleReminderAcknowledgement {
     pub fn validate(&self) -> Result<()> {
         MemoryLifecycleReminderId::new(self.reminder_id.as_str())?;
-        validate_text(&self.actor_id, "memory_lifecycle_reminder.actor_id", MAX_ACTOR_CHARS)?;
-        validate_text(&self.reason, "memory_lifecycle_reminder.reason", MAX_REASON_CHARS)?;
+        validate_text(
+            &self.actor_id,
+            "memory_lifecycle_reminder.actor_id",
+            MAX_ACTOR_CHARS,
+        )?;
+        validate_text(
+            &self.reason,
+            "memory_lifecycle_reminder.reason",
+            MAX_REASON_CHARS,
+        )?;
         if self.acknowledged_at_ms < 0 {
             bail!("memory_lifecycle_reminder.acknowledged_at_ms must not be negative");
         }
@@ -308,11 +316,7 @@ impl MemoryLifecycleAutomationScheduler {
             .context("failed to renew maintenance lease before lifecycle automation")?;
         let mut checkpoint = self
             .store
-            .claim_lifecycle_automation_checkpoint(
-                active_lease.clone(),
-                scheduled_for_ms,
-                now_ms,
-            )
+            .claim_lifecycle_automation_checkpoint(active_lease.clone(), scheduled_for_ms, now_ms)
             .await?;
         checkpoint.validate()?;
         if checkpoint.completed {
@@ -473,12 +477,7 @@ impl MemoryLifecycleAutomationScheduler {
             .await?;
         if let Some(case) = self
             .lifecycle
-            .open_review_excluding(
-                &source.source_key,
-                trigger,
-                scheduled_for_ms,
-                &excluded,
-            )
+            .open_review_excluding(&source.source_key, trigger, scheduled_for_ms, &excluded)
             .await?
         {
             checkpoint.cases_opened = checkpoint
@@ -548,9 +547,11 @@ fn derive_reminder_id(
     case_id: &crate::MemoryLifecycleCaseId,
     window_start_ms: i64,
 ) -> Result<MemoryLifecycleReminderId> {
-    let digest = Sha256::digest(
-        serde_json::to_vec(&("astra-memory-lifecycle-reminder-v1", case_id.as_str(), window_start_ms))?,
-    );
+    let digest = Sha256::digest(serde_json::to_vec(&(
+        "astra-memory-lifecycle-reminder-v1",
+        case_id.as_str(),
+        window_start_ms,
+    ))?);
     let mut hex = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write as _;
@@ -564,7 +565,9 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > 96
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| matches!(character, '/' | '\\' | ':'))
+        || value
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | ':'))
     {
         bail!("memory_lifecycle_automation.source_key is invalid");
     }

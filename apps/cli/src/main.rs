@@ -1,21 +1,20 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
-    MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportBatchId,
-    MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
-    MemoryInteroperabilityEngine, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
-    MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleTrigger,
-    AcknowledgeMemoryLifecycleReminderRequest, MemoryLifecycleAutomationStore,
-    MemoryLifecycleReminderId, MemoryLifecycleReminderQuery, MemoryNamespace, MemoryOrigin,
-    MemoryRelationStore, MemoryScanStore, MemorySourceEventListQuery,
-    MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleEngine,
-    MemorySourceLifecycleStore, MemorySourceLineageEngine, MemorySourceLineageQuery,
-    MemorySourceLineageStore, MemorySourceLineageTarget, MemorySourceListQuery,
-    MemorySourceRetentionPolicy, MemorySourceTrust, MemoryStore,
-    MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
-    SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest, ToolCallId,
-    ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
-    MAX_MEMORY_INTERCHANGE_RECORDS,
+    AcknowledgeMemoryLifecycleReminderRequest, AstraConfig, ConversationRecoveryCoordinator,
+    ConversationTurnStore, HostMemoryWriteGate, MemoryEngine, MemoryExportRequest,
+    MemoryExportScope, MemoryImportBatchId, MemoryImportJournalStore, MemoryImportListQuery,
+    MemoryImportTarget, MemoryInterchangeBundle, MemoryInteroperabilityEngine,
+    MemoryLifecycleAutomationStore, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
+    MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleReminderId,
+    MemoryLifecycleReminderQuery, MemoryLifecycleTrigger, MemoryNamespace, MemoryOrigin,
+    MemoryRelationStore, MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
+    MemorySourceGovernanceStore, MemorySourceLifecycleEngine, MemorySourceLifecycleStore,
+    MemorySourceLineageEngine, MemorySourceLineageQuery, MemorySourceLineageStore,
+    MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceRetentionPolicy,
+    MemorySourceTrust, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
+    RegisterMemorySourceRequest, SetMemorySourceRetentionPolicyRequest,
+    SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
+    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use cap_primitives::fs::open_dir_nofollow;
@@ -1131,7 +1130,9 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
                 acknowledgement.actor_id,
                 acknowledgement.acknowledged_at_ms
             );
-            println!("The review case remains pending until each item receives an explicit decision.");
+            println!(
+                "The review case remains pending until each item receives an explicit decision."
+            );
             store.close().await;
         }
     }

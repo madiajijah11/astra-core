@@ -4,9 +4,9 @@ use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
     AcknowledgeMemoryLifecycleReminderRequest, MemoryLifecycleAutomationCheckpoint,
-    MemoryLifecycleAutomationStore, MemoryLifecycleReminder, MemoryLifecycleReminderAcknowledgement,
-    MemoryLifecycleReminderId, MemoryLifecycleReminderQuery, MemoryLifecycleReminderRecord,
-    MemoryMaintenanceLease,
+    MemoryLifecycleAutomationStore, MemoryLifecycleReminder,
+    MemoryLifecycleReminderAcknowledgement, MemoryLifecycleReminderId,
+    MemoryLifecycleReminderQuery, MemoryLifecycleReminderRecord, MemoryMaintenanceLease,
 };
 use sqlx::{sqlite::SqliteRow, Row};
 
@@ -30,9 +30,12 @@ async fn ensure_active_maintenance_lease(
     if row.try_get::<String, _>("schedule_id")? != lease.schedule_id.as_str()
         || row.try_get::<String, _>("status")? != "running"
         || row.try_get::<i64, _>("fencing_token")? != i64::try_from(lease.fencing_token)?
-        || row.try_get::<Option<String>, _>("lease_owner_id")?.as_deref()
+        || row
+            .try_get::<Option<String>, _>("lease_owner_id")?
+            .as_deref()
             != Some(lease.owner_id.as_str())
-        || row.try_get::<Option<i64>, _>("lease_expires_at_ms")?
+        || row
+            .try_get::<Option<i64>, _>("lease_expires_at_ms")?
             .is_none_or(|expires_at| expires_at <= now_ms)
     {
         bail!("memory lifecycle automation lost the parent maintenance fencing token");
@@ -61,9 +64,7 @@ fn checkpoint_from_row(
 fn reminder_from_row(row: &SqliteRow) -> Result<MemoryLifecycleReminder> {
     let reminder = MemoryLifecycleReminder {
         id: MemoryLifecycleReminderId::new(row.try_get::<String, _>("reminder_id")?)?,
-        case_id: astra_core::MemoryLifecycleCaseId::new(
-            row.try_get::<String, _>("case_id")?,
-        )?,
+        case_id: astra_core::MemoryLifecycleCaseId::new(row.try_get::<String, _>("case_id")?)?,
         source_key: row.try_get("source_key")?,
         pending_items: u32::try_from(row.try_get::<i64, _>("pending_items")?)?,
         window_start_ms: row.try_get("window_start_ms")?,
@@ -73,13 +74,9 @@ fn reminder_from_row(row: &SqliteRow) -> Result<MemoryLifecycleReminder> {
     Ok(reminder)
 }
 
-fn acknowledgement_from_row(
-    row: &SqliteRow,
-) -> Result<MemoryLifecycleReminderAcknowledgement> {
+fn acknowledgement_from_row(row: &SqliteRow) -> Result<MemoryLifecycleReminderAcknowledgement> {
     let value = MemoryLifecycleReminderAcknowledgement {
-        reminder_id: MemoryLifecycleReminderId::new(
-            row.try_get::<String, _>("reminder_id")?,
-        )?,
+        reminder_id: MemoryLifecycleReminderId::new(row.try_get::<String, _>("reminder_id")?)?,
         actor_id: row.try_get("actor_id")?,
         reason: row.try_get("reason")?,
         acknowledged_at_ms: row.try_get("acknowledged_at_ms")?,
@@ -416,8 +413,8 @@ mod tests {
         MemoryMaintenanceStore, MemoryNamespace, MemoryOrigin, MemoryProvenance,
         MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleEngine,
         MemorySourceLifecycleStore, MemorySourceLineageEngine, MemorySourceLineageStore,
-        MemoryStore, NewMemory, RegisterMemorySourceRequest, SetMemorySourceRetentionPolicyRequest,
-        SetMemorySourceTrustRequest, MemorySourceTrust,
+        MemorySourceTrust, MemoryStore, NewMemory, RegisterMemorySourceRequest,
+        SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest,
     };
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -538,9 +535,7 @@ mod tests {
         .unwrap();
     }
 
-    fn lifecycle_scheduler(
-        store: Arc<SqliteSessionStore>,
-    ) -> MemoryLifecycleAutomationScheduler {
+    fn lifecycle_scheduler(store: Arc<SqliteSessionStore>) -> MemoryLifecycleAutomationScheduler {
         let maintenance_store: Arc<dyn MemoryMaintenanceStore> = store.clone();
         let automation_store: Arc<dyn MemoryLifecycleAutomationStore> = store.clone();
         let governance_store: Arc<dyn MemorySourceGovernanceStore> = store.clone();
@@ -604,7 +599,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(advanced.source_cursor_after.as_deref(), Some("obsidian-main"));
+        assert_eq!(
+            advanced.source_cursor_after.as_deref(),
+            Some("obsidian-main")
+        );
 
         store
             .complete_lifecycle_automation_checkpoint(parent.lease.clone(), 2_200)
@@ -616,7 +614,10 @@ mod tests {
             .unwrap();
         assert!(resumed.completed);
         assert_eq!(resumed.sources_scanned, 1);
-        assert_eq!(resumed.source_cursor_after.as_deref(), Some("obsidian-main"));
+        assert_eq!(
+            resumed.source_cursor_after.as_deref(),
+            Some("obsidian-main")
+        );
         store.close().await;
     }
 
@@ -722,16 +723,18 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].acknowledgement, Some(acknowledgement));
 
-        assert!(sqlx::query(
-            "UPDATE memory_lifecycle_review_reminders SET pending_items = 2"
-        )
-        .execute(&store.pool)
-        .await
-        .is_err());
-        assert!(sqlx::query("DELETE FROM memory_lifecycle_review_reminder_acks")
-            .execute(&store.pool)
-            .await
-            .is_err());
+        assert!(
+            sqlx::query("UPDATE memory_lifecycle_review_reminders SET pending_items = 2")
+                .execute(&store.pool)
+                .await
+                .is_err()
+        );
+        assert!(
+            sqlx::query("DELETE FROM memory_lifecycle_review_reminder_acks")
+                .execute(&store.pool)
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 }
