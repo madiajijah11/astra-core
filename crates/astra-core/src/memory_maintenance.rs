@@ -3,8 +3,7 @@
 use crate::{
     MemoryConsolidationWorkflow, MemoryConsolidationWorkflowRequest, MemoryDeduplicationRequest,
     MemoryId, MemoryLifecycleAutomationScheduler, MemoryRecord, MemoryScanQuery, MemoryScanStore,
-    MAX_CONSOLIDATION_SOURCES,
-    MAX_MEMORY_SEARCH_RESULTS,
+    MAX_CONSOLIDATION_SOURCES, MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -565,10 +564,7 @@ impl MemoryMaintenanceScheduler {
 
         if let Some(automation) = &self.lifecycle_automation {
             let lifecycle_lease = checkpoint.lease.clone();
-            match automation
-                .tick(lifecycle_lease, scan_as_of_ms)
-                .await
-            {
+            match automation.tick(lifecycle_lease, scan_as_of_ms).await {
                 Ok(report) => {
                     checkpoint.lease = report.lease;
                     info!(
