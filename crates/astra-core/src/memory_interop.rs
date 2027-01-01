@@ -7,7 +7,7 @@
 
 use crate::{
     AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId,
-    MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
+    MemoryImportBatchStatus, MemoryImportConflictCode,
     MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
     MemoryImportJournalStore, MemoryImportManifest, MemoryImportRelationshipOutcome,
     MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
@@ -942,16 +942,16 @@ impl MemoryInteroperabilityEngine {
             bail!("memory relationship import requires a configured relation store");
         }
 
-        let manifest = MemoryImportManifest::new(
-            plan.source_key.clone(),
-            plan.agent_id.clone(),
-            plan.namespace.clone(),
-            plan.format_version,
-            plan.bundle_sha256.clone(),
-            u32::try_from(plan.items.len())?,
-            u32::try_from(plan.relationships.len())?,
-            memory_import_now_ms()?,
-        )?;
+        let manifest = MemoryImportManifest::new(MemoryImportManifestInput {
+            source_key: plan.source_key.clone(),
+            agent_id: plan.agent_id.clone(),
+            namespace: plan.namespace.clone(),
+            format_version: plan.format_version,
+            bundle_sha256: plan.bundle_sha256.clone(),
+            expected_memory_count: u32::try_from(plan.items.len())?,
+            expected_relationship_count: u32::try_from(plan.relationships.len())?,
+            started_at_ms: memory_import_now_ms()?,
+        })?;
         let batch = journal.begin_memory_import(manifest).await?;
         if batch.status == MemoryImportBatchStatus::Completed {
             return Ok(MemoryImportReport {
