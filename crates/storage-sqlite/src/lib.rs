@@ -45,7 +45,6 @@ mod source_governance;
 
 mod source_lifecycle;
 mod source_lifecycle_automation;
-mod source_lifecycle_automation;
 mod source_lineage;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
