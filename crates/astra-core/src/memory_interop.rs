@@ -983,6 +983,20 @@ impl MemoryInteroperabilityEngine {
             relationship_receipts.insert(receipt.source_id.clone(), receipt);
         }
 
+        if memory_receipts
+            .values()
+            .any(|receipt| receipt.outcome == MemoryImportItemOutcome::Conflict)
+        {
+            journal
+                .mark_memory_import_blocked(
+                    batch_id,
+                    memory_import_now_ms()?,
+                    MemoryImportJournalErrorCode::TargetMismatch,
+                )
+                .await?;
+            bail!("memory import already has a conflict receipt; batch is blocked");
+        }
+
         if plan.conflict_count() > 0 {
             for item in &plan.items {
                 if item.status != MemoryImportItemStatus::Conflict {
