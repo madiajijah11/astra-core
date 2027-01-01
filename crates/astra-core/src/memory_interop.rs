@@ -1217,7 +1217,6 @@ impl MemoryInteroperabilityEngine {
         })
     }
 }
-}
 
 fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
     // Export timestamps, exporter labels, and source array order do not change
