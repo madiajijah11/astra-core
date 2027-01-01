@@ -66,7 +66,12 @@ traversal and avoids leaking external folder names.
 
 The core accepts note strings and returns safe suggested filenames. Filesystem
 walking, symlink rejection, size limits, and file creation belong to the CLI
-or another trusted host.
+or another trusted host. For Obsidian export, the CLI opens the selected parent
+directory, creates the destination relative to that directory handle, and opens
+the final destination component with no-follow semantics. Notes are then
+created relative to the pinned destination handle with create-new semantics, so
+replacing the output path after it is opened cannot redirect writes to another
+directory.
 
 ## CLI workflow
 
