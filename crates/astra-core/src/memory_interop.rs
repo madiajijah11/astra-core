@@ -1329,7 +1329,7 @@ fn memory_import_receipt_fingerprint(
 ) -> Result<String> {
     validate_interchange_key(source_key, "memory_import.source_key", MAX_SOURCE_KEY_CHARS)?;
     validate_interchange_key(source_id, "memory_import.source_id", 128)?;
-    let identity = serde_json::to_vec((
+    let identity = serde_json::to_vec(&(
         "astra-memory-import-receipt-v1",
         prefix,
         source_key,
