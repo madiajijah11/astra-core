@@ -61,10 +61,11 @@ import-journal rows are preserved.
 
 ## Import enforcement
 
-The interoperability engine can be configured with the source governance
-engine. When configured, it authorizes the source before creating or updating
-an import journal batch and before attempting any memory or relationship
-writes. The CLI always configures this gate.
+The interoperability engine requires the source governance engine before any
+import can be applied. If the adapter is missing, apply fails closed before
+creating or updating an import journal batch or attempting any memory or
+relationship write. The CLI always configures this gate. There is no implicit
+trust bypass in the default engine configuration.
 
 Preview remains read-only and can inspect a bundle from an Untrusted or
 unregistered source; it displays the current trust state and explains that
@@ -111,8 +112,9 @@ the source to Blocked using its current expected version.
 7. Source and history queries are validated and bounded.
 8. SQLite schema v14 migrates from every supported prior version.
 9. CLI preview remains read-only and displays source trust.
-10. CLI import always uses source governance and cannot write from an untrusted source.
-11. Formatting, workspace tests, and Clippy pass on Ubuntu and Windows.
+10. Imports fail closed when source governance is not configured.
+11. CLI import always uses source governance and cannot write from an untrusted source.
+12. Formatting, workspace tests, and Clippy pass on Ubuntu and Windows.
 
 ## Explicitly deferred
 
@@ -120,6 +122,7 @@ the source to Blocked using its current expected version.
   adjudication beyond the existing fail-closed import conflict plan.
 - Per-record trust attestations, signatures, and cryptographic source identity.
 - Multi-user authentication/authorization for operator IDs.
+- An explicit trust-bypass mode; none is provided by the default engine.
 - Automatic source scoring, auto-promotion, or source reputation learning.
 - Automatic merge/update of existing memories, bidirectional sync, or watchers.
 - Remote source connectivity and source-specific credentials.

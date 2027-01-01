@@ -561,8 +561,9 @@ cargo run -p astra-cli -- memory sources --database-path .\\data\\astra.sqlite -
 cargo run -p astra-cli -- memory source-history --database-path .\\data\\astra.sqlite --source-key obsidian-main-vault --limit 50
 ```
 
-The CLI import path always enforces source trust before creating an import
-journal batch or writing memories. Preview remains read-only and reports
-untrusted sources. SQLite schema version 14 stores current source policy and
+Every import path requires a source governance adapter and fails closed if
+one is missing. The CLI always supplies it, enforcing source trust before
+creating an import journal batch or writing memories. Preview remains read-only
+and reports untrusted sources. SQLite schema version 14 stores current source policy and
 immutable trust-decision history. See
 docs/specification/milestone-2d9-memory-source-governance.md.

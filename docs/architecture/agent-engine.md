@@ -491,3 +491,9 @@ creation and before any memory or relationship write. Preview remains
 read-only so operators can inspect an untrusted source before approving it.
 Existing write gates, host-selected namespaces, explicit confirmation,
 insert-only conflict behavior, and import recovery remain in force.
+
+
+Import capability is fail-closed when source governance is absent. A host may
+still construct an interoperability engine for export and preview, but apply
+requires an attached host-owned trust registry and an explicitly Trusted source.
+There is no implicit trust bypass in the normal engine API.
