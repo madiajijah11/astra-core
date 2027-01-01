@@ -829,10 +829,11 @@ mod tests {
                 id: MemoryId::new("lifecycle-memory").unwrap(),
                 expected_version: 1,
                 title: Some("Changed after preview".into()),
-                content: Some("Changed after preview.".into()),
-                tags: None,
-                confidence: None,
-                importance: None,
+                content: "Changed after preview.".into(),
+                tags: vec!["imported".into()],
+                confidence: 85,
+                importance: 3,
+                expires_at_ms: None,
                 updated_at_ms: 1_500,
             })
             .await
@@ -868,7 +869,7 @@ mod tests {
         create_imported_memory(&store, "blocked-source-memory").await;
         record_lineage(&store, "blocked-source-memory").await;
 
-        let governance_store: Arc<dyn MemorySourceGovernanceStore> = store.clone();
+        let governance_store: Arc<dyn MemorySourceGovernanceStore> = Arc::new(store.clone());
         let governance = MemorySourceGovernanceEngine::new(governance_store);
         governance
             .set_trust(SetMemorySourceTrustRequest {
@@ -882,9 +883,9 @@ mod tests {
             .await
             .unwrap();
 
-        let lineage_store: Arc<dyn MemorySourceLineageStore> = store.clone();
-        let memory_store: Arc<dyn MemoryStore> = store.clone();
-        let lifecycle_store: Arc<dyn MemorySourceLifecycleStore> = store.clone();
+        let lineage_store: Arc<dyn MemorySourceLineageStore> = Arc::new(store.clone());
+        let memory_store: Arc<dyn MemoryStore> = Arc::new(store.clone());
+        let lifecycle_store: Arc<dyn MemorySourceLifecycleStore> = Arc::new(store.clone());
         let lifecycle = MemorySourceLifecycleEngine::new(
             lifecycle_store,
             governance,
