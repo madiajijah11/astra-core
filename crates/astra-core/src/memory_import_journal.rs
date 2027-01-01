@@ -519,7 +519,9 @@ fn validate_agent_id(value: &str) -> Result<()> {
         || value != value.trim()
         || value.len() > 128
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| character == '/' || character == char::from(92) || character == ':')
+        || value
+            .chars()
+            .any(|character| character == '/' || character == char::from(92) || character == ':')
     {
         bail!("memory_import.agent_id must be 1..=128 safe identifier characters");
     }
