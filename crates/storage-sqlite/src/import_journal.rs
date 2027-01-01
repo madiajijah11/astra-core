@@ -348,8 +348,8 @@ impl MemoryImportJournalStore for SqliteSessionStore {
             transaction.commit().await?;
             return Ok(current);
         }
-        if current.status != MemoryImportBatchStatus::InProgress || current.conflict_count == 0 {
-            bail!("only an in-progress memory import with conflict receipts can be blocked");
+        if current.status != MemoryImportBatchStatus::InProgress {
+            bail!("only an in-progress memory import can be blocked");
         }
         if completed_at_ms < current.manifest.started_at_ms {
             bail!("memory import completion cannot precede its start");
@@ -357,7 +357,7 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         sqlx::query(
             "UPDATE memory_import_batches SET status = 'blocked',
                 completed_at_ms = ?2, last_error_code = ?3
-             WHERE batch_id = ?1 AND status = 'in_progress' AND conflict_count > 0",
+             WHERE batch_id = ?1 AND status = 'in_progress'",
         )
         .bind(id.as_str())
         .bind(completed_at_ms)
