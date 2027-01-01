@@ -526,7 +526,8 @@ docs/specification/milestone-2d7-memory-interoperability.md.
 
 Explicit CLI imports are journaled in the same SQLite database as native
 memories. The journal stores source/scope metadata and immutable per-record and
-per-relationship receipts, never memory content. Repeating the same import
+per-relationship receipts, never memory content or raw external source IDs.
+Receipt identifiers are SHA-256 fingerprints. Repeating the same import
 resumes its existing batch; an exact completed batch returns its prior result,
 while changed target data blocks further writes rather than overwriting it.
 
