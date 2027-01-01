@@ -10993,4 +10993,67 @@ mod tests {
         .unwrap();
         assert!(lease_table_exists);
     }
+    #[tokio::test]
+    async fn migrates_v12_database_to_v13_without_losing_existing_sessions() {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join("v12-to-v13.sqlite");
+        let legacy = create_v1_database(&path, false).await;
+        let mut transaction = legacy.begin().await.unwrap();
+        create_schema_v2(&mut transaction).await.unwrap();
+        create_schema_v3(&mut transaction).await.unwrap();
+        create_schema_v4(&mut transaction).await.unwrap();
+        create_schema_v5(&mut transaction).await.unwrap();
+        create_schema_v6(&mut transaction).await.unwrap();
+        create_schema_v7(&mut transaction).await.unwrap();
+        create_schema_v8(&mut transaction).await.unwrap();
+        create_schema_v9(&mut transaction).await.unwrap();
+        create_schema_v10(&mut transaction).await.unwrap();
+        create_schema_v11(&mut transaction).await.unwrap();
+        create_schema_v12(&mut transaction).await.unwrap();
+        transaction.commit().await.unwrap();
+
+        let legacy_version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&legacy)
+            .await
+            .unwrap();
+        assert_eq!(legacy_version, 12);
+        legacy.close().await;
+
+        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 13);
+
+        let import_tables_exist: bool = sqlx::query_scalar(
+            "SELECT
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_import_batches')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_import_items')
+                AND EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_import_relationships')",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(import_tables_exist);
+
+        let preserved_session: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = 'legacy-session')",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        let preserved_message: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE id = 'legacy-message')",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert!(preserved_session);
+        assert!(preserved_message);
+        store.close().await;
+    }
+
 }
