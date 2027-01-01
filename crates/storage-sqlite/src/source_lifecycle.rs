@@ -275,11 +275,12 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         }
 
         let mut transaction = self.pool.begin().await?;
-        let source = sqlx::query("SELECT trust_status, version FROM memory_sources WHERE source_key = ?1")
-            .bind(&manifest.source_key)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .context("memory lifecycle source is not registered")?;
+        let source =
+            sqlx::query("SELECT trust_status, version FROM memory_sources WHERE source_key = ?1")
+                .bind(&manifest.source_key)
+                .fetch_optional(&mut *transaction)
+                .await?
+                .context("memory lifecycle source is not registered")?;
         let trust = source.try_get::<String, _>("trust_status")?;
         let source_version = source.try_get::<i64, _>("version")?;
         if source_version != i64::try_from(manifest.source_trust_version)?
