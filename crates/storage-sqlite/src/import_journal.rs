@@ -73,6 +73,20 @@ fn batch_from_row(row: &SqliteRow) -> Result<MemoryImportBatch> {
     Ok(batch)
 }
 
+fn same_manifest_identity(
+    existing: &MemoryImportManifest,
+    requested: &MemoryImportManifest,
+) -> bool {
+    existing.id == requested.id
+        && existing.source_key == requested.source_key
+        && existing.agent_id == requested.agent_id
+        && existing.namespace == requested.namespace
+        && existing.format_version == requested.format_version
+        && existing.bundle_sha256 == requested.bundle_sha256
+        && existing.expected_memory_count == requested.expected_memory_count
+        && existing.expected_relationship_count == requested.expected_relationship_count
+}
+
 async fn get_batch(
     pool: &sqlx::SqlitePool,
     id: &MemoryImportBatchId,
@@ -188,7 +202,7 @@ impl MemoryImportJournalStore for SqliteSessionStore {
             .await
             .context("failed to read created memory import batch")?;
         let batch = batch_from_row(&row)?;
-        if batch.manifest != manifest {
+        if !same_manifest_identity(&batch.manifest, &manifest) {
             bail!("memory import batch ID is already bound to a different manifest");
         }
         transaction.commit().await?;
