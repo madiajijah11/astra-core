@@ -1145,7 +1145,7 @@ async fn create_schema_v13(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         r#"
         CREATE TABLE memory_import_items (
             batch_id TEXT NOT NULL REFERENCES memory_import_batches(batch_id) ON DELETE CASCADE,
-            source_id TEXT NOT NULL CHECK(length(trim(source_id)) BETWEEN 1 AND 128),
+            source_id TEXT NOT NULL CHECK(length(source_id) = 69 AND substr(source_id, 1, 5) = 'srcm-' AND substr(source_id, 6) NOT GLOB '*[^0-9a-f]*'),
             target_memory_id TEXT NOT NULL CHECK(length(trim(target_memory_id)) BETWEEN 1 AND 128),
             outcome TEXT NOT NULL CHECK(outcome IN ('created', 'already_present', 'conflict')),
             conflict_code TEXT CHECK(conflict_code IS NULL OR conflict_code IN (
@@ -1167,7 +1167,7 @@ async fn create_schema_v13(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         r#"
         CREATE TABLE memory_import_relationships (
             batch_id TEXT NOT NULL REFERENCES memory_import_batches(batch_id) ON DELETE CASCADE,
-            source_id TEXT NOT NULL CHECK(length(trim(source_id)) BETWEEN 1 AND 128),
+            source_id TEXT NOT NULL CHECK(length(source_id) = 69 AND substr(source_id, 1, 5) = 'srcr-' AND substr(source_id, 6) NOT GLOB '*[^0-9a-f]*'),
             target_relation_id TEXT NOT NULL CHECK(length(trim(target_relation_id)) BETWEEN 1 AND 128),
             outcome TEXT NOT NULL CHECK(outcome IN ('created', 'already_present')),
             recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0),
