@@ -685,7 +685,10 @@ mod tests {
     async fn receipts_cannot_precede_their_batch_start() {
         let directory = TempDir::new().unwrap();
         let store = open_test_store(&directory).await;
-        let begun = store.begin_memory_import(manifest(1, 1, 5_000)).await.unwrap();
+        let begun = store
+            .begin_memory_import(manifest(1, 1, 5_000))
+            .await
+            .unwrap();
 
         let memory = memory_receipt(
             begun.manifest.id.clone(),
@@ -704,12 +707,10 @@ mod tests {
             outcome: MemoryImportRelationshipOutcome::Created,
             recorded_at_ms: 4_999,
         };
-        assert!(
-            store
-                .record_memory_import_relationship(relationship)
-                .await
-                .is_err()
-        );
+        assert!(store
+            .record_memory_import_relationship(relationship)
+            .await
+            .is_err());
         store.close().await;
     }
 
