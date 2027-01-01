@@ -538,6 +538,31 @@ cargo run -p astra-cli -- memory import-batches --database-path .\data\astra.sql
 cargo run -p astra-cli -- memory import-batch --database-path .\data\astra.sqlite --batch-id imp-<64-hex-digest>
 ```
 
-The journal uses SQLite schema version 13 and can be disabled by hosts that
-construct the interoperability engine without a journal adapter. See
+The import journal was introduced in schema version 13. The current schema is
+version 14 after adding source trust governance. Embedded hosts may omit either
+adapter explicitly; the CLI configures both journal and governance. See
 docs/specification/milestone-2d8-memory-import-journal.md.
+
+### Memory Source Governance & Trust Controls — Milestone 2D.9
+
+External source keys must be registered before they can import. Registration
+always starts as `Untrusted`; only an explicit, version-checked transition to
+`Trusted` authorizes import. `Blocked` revokes import permission. Every trust
+decision records the actor, reason, timestamp, and version in an append-only
+history. Trust authorizes a source integration; it does not make that source's
+memory claims true.
+
+Manage sources and trust history:
+
+```powershell
+cargo run -p astra-cli -- memory register-source --database-path .\\data\\astra.sqlite --source-key obsidian-main-vault --label "Primary Obsidian vault" --actor-id operator --reason "Registered for explicit review"
+cargo run -p astra-cli -- memory set-source-trust --database-path .\\data\\astra.sqlite --source-key obsidian-main-vault --trust trusted --expected-version 1 --actor-id operator --reason "Reviewed ownership and import boundary"
+cargo run -p astra-cli -- memory sources --database-path .\\data\\astra.sqlite --limit 50
+cargo run -p astra-cli -- memory source-history --database-path .\\data\\astra.sqlite --source-key obsidian-main-vault --limit 50
+```
+
+The CLI import path always enforces source trust before creating an import
+journal batch or writing memories. Preview remains read-only and reports
+untrusted sources. SQLite schema version 14 stores current source policy and
+immutable trust-decision history. See
+docs/specification/milestone-2d9-memory-source-governance.md.

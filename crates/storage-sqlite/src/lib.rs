@@ -41,9 +41,10 @@ use std::{
 
 mod import_journal;
 mod maintenance;
+mod source_governance;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -191,6 +192,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -205,6 +207,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -218,6 +221,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -230,6 +234,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -241,6 +246,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -251,6 +257,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -260,6 +267,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
@@ -268,6 +276,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
@@ -275,23 +284,31 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         10 => {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
         11 => {
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
         }
-        12 => create_schema_v13(&mut transaction).await?,
+        12 => {
+            create_schema_v13(&mut transaction).await?;
+            create_schema_v14(&mut transaction).await?;
+        }
+        13 => create_schema_v14(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1208,6 +1225,98 @@ async fn create_schema_v13(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 13")?;
+    Ok(())
+}
+
+async fn create_schema_v14(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_sources (
+            source_key TEXT PRIMARY KEY NOT NULL
+                CHECK(length(trim(source_key)) BETWEEN 1 AND 96
+                    AND instr(source_key, '/') = 0
+                    AND instr(source_key, char(92)) = 0
+                    AND instr(source_key, ':') = 0),
+            label TEXT NOT NULL CHECK(length(trim(label)) BETWEEN 1 AND 128),
+            trust_status TEXT NOT NULL CHECK(trust_status IN ('untrusted', 'trusted', 'blocked')),
+            registered_at_ms INTEGER NOT NULL CHECK(registered_at_ms >= 0),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= registered_at_ms),
+            updated_by TEXT NOT NULL CHECK(length(trim(updated_by)) BETWEEN 1 AND 128),
+            decision_reason TEXT NOT NULL CHECK(length(trim(decision_reason)) BETWEEN 1 AND 1000),
+            version INTEGER NOT NULL CHECK(version > 0)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory sources table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_source_trust_events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_key TEXT NOT NULL REFERENCES memory_sources(source_key) ON DELETE RESTRICT,
+            version INTEGER NOT NULL CHECK(version > 0),
+            previous_trust_status TEXT CHECK(
+                previous_trust_status IS NULL
+                OR previous_trust_status IN ('untrusted', 'trusted', 'blocked')
+            ),
+            trust_status TEXT NOT NULL CHECK(trust_status IN ('untrusted', 'trusted', 'blocked')),
+            actor_id TEXT NOT NULL CHECK(length(trim(actor_id)) BETWEEN 1 AND 128),
+            reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+            changed_at_ms INTEGER NOT NULL CHECK(changed_at_ms >= 0),
+            UNIQUE(source_key, version),
+            CHECK(
+                (version = 1 AND previous_trust_status IS NULL AND trust_status = 'untrusted')
+                OR
+                (version > 1 AND previous_trust_status IS NOT NULL
+                    AND previous_trust_status != trust_status)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory source trust events table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_source_events_source_version
+         ON memory_source_trust_events(source_key, version DESC)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory source trust event index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TRIGGER memory_source_trust_events_no_update
+        BEFORE UPDATE ON memory_source_trust_events
+        BEGIN
+            SELECT RAISE(ABORT, 'memory source trust events are immutable');
+        END
+        "#
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to protect memory source trust events from updates")?;
+
+    sqlx::query(
+        r#"
+        CREATE TRIGGER memory_source_trust_events_no_delete
+        BEFORE DELETE ON memory_source_trust_events
+        BEGIN
+            SELECT RAISE(ABORT, 'memory source trust events are immutable');
+        END
+        "#
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to protect memory source trust events from deletion")?;
+
+    sqlx::query("PRAGMA user_version = 14")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 14")?;
     Ok(())
 }
 

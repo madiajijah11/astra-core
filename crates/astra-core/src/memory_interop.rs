@@ -12,8 +12,8 @@ use crate::{
     MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
     MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
     MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
-    MAX_MEMORY_CONTENT_BYTES,
+    MemoryScanQuery, MemoryScanStore, MemorySourceGovernanceEngine, MemoryStatus, NewMemory,
+    NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -553,6 +553,7 @@ pub struct MemoryInteroperabilityEngine {
     relation_store: Option<std::sync::Arc<dyn MemoryRelationStore>>,
     write_gate: HostMemoryWriteGate,
     import_journal: Option<std::sync::Arc<dyn MemoryImportJournalStore>>,
+    source_governance: Option<MemorySourceGovernanceEngine>,
 }
 
 impl MemoryInteroperabilityEngine {
@@ -568,6 +569,7 @@ impl MemoryInteroperabilityEngine {
             relation_store,
             write_gate,
             import_journal: None,
+            source_governance: None,
         }
     }
 
@@ -577,6 +579,17 @@ impl MemoryInteroperabilityEngine {
         journal: std::sync::Arc<dyn MemoryImportJournalStore>,
     ) -> Self {
         self.import_journal = Some(journal);
+        self
+    }
+
+    /// Require an explicitly trusted source before any import write. The
+    /// constructor remains source-compatible for embedded callers; production
+    /// entry points should always attach the host-owned governance registry.
+    pub fn with_source_governance(
+        mut self,
+        governance: MemorySourceGovernanceEngine,
+    ) -> Self {
+        self.source_governance = Some(governance);
         self
     }
 
@@ -850,6 +863,9 @@ impl MemoryInteroperabilityEngine {
     /// relationship IDs are deterministic and exact creates are idempotent.
     pub async fn apply_import_plan(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
         plan.validate()?;
+        if let Some(governance) = &self.source_governance {
+            governance.authorize_import(&plan.source_key).await?;
+        }
         if let Some(journal) = &self.import_journal {
             return self
                 .apply_import_plan_journaled(plan, journal.as_ref())

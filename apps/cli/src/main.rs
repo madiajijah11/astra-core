@@ -4,7 +4,10 @@ use astra_core::{
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportBatchId,
     MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
     MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin, MemoryRelationStore,
-    MemoryScanStore, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
+    MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
+    MemorySourceGovernanceStore, MemorySourceListQuery, MemorySourceTrust, MemoryStore,
+    MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
+    SetMemorySourceTrustRequest,
     ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
     MAX_MEMORY_INTERCHANGE_RECORDS,
 };
@@ -176,6 +179,50 @@ enum MemoryCommands {
         #[arg(long)]
         batch_id: String,
     },
+    /// List registered memory sources and their current trust status.
+    Sources {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Register a source. New sources always begin as Untrusted.
+    RegisterSource {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Change source trust with an optimistic version and an auditable reason.
+    SetSourceTrust {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, value_enum)]
+        trust: SourceTrustArg,
+        #[arg(long)]
+        expected_version: u64,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Show the immutable trust-decision history for one source.
+    SourceHistory {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -205,6 +252,23 @@ enum MemoryFormatArg {
 enum MemoryScopeArg {
     Agent,
     Shared,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SourceTrustArg {
+    Untrusted,
+    Trusted,
+    Blocked,
+}
+
+impl From<SourceTrustArg> for MemorySourceTrust {
+    fn from(value: SourceTrustArg) -> Self {
+        match value {
+            SourceTrustArg::Untrusted => Self::Untrusted,
+            SourceTrustArg::Trusted => Self::Trusted,
+            SourceTrustArg::Blocked => Self::Blocked,
+        }
+    }
 }
 
 #[tokio::main]
@@ -420,9 +484,14 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             let bundle = read_import(format, &input).await?;
             let store = open_store(&database_path).await?;
             let interop = build_interoperability_engine(store.clone(), target_shared);
-            let target = import_target(source_key, agent_id, target_shared)?;
+            let target = import_target(source_key.clone(), agent_id, target_shared)?;
             let plan = interop.plan_import(&bundle, target).await?;
             print_import_plan(&plan);
+            let governance = memory_source_governance(store.clone());
+            match governance.get(&source_key).await? {
+                Some(source) => println!("Source trust: {:?} (version={})", source.trust, source.version),
+                None => println!("Source trust: Unregistered (import apply will be denied)"),
+            }
             println!("Preview only: no database writes were performed.");
             store.close().await;
         }
@@ -554,8 +623,113 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             );
             store.close().await;
         }
+        MemoryCommands::Sources { database_path, limit } => {
+            let store = open_store(&database_path).await?;
+            let governance = memory_source_governance(store.clone());
+            let sources = governance.list(MemorySourceListQuery { limit }).await?;
+            if sources.is_empty() {
+                println!("No memory sources are registered.");
+            }
+            for source in sources {
+                println!(
+                    "source={} label={:?} trust={:?} version={} updated_at_ms={} updated_by={:?} reason={:?}",
+                    source.source_key,
+                    source.label,
+                    source.trust,
+                    source.version,
+                    source.updated_at_ms,
+                    source.updated_by,
+                    source.decision_reason
+                );
+            }
+            store.close().await;
+        }
+        MemoryCommands::RegisterSource {
+            database_path,
+            source_key,
+            label,
+            actor_id,
+            reason,
+        } => {
+            let store = open_store(&database_path).await?;
+            let governance = memory_source_governance(store.clone());
+            let source = governance
+                .register(RegisterMemorySourceRequest {
+                    source_key,
+                    label,
+                    actor_id,
+                    reason,
+                    registered_at_ms: unix_now_ms()?,
+                })
+                .await?;
+            println!(
+                "Source registered: {} trust={:?} version={}. It cannot import until explicitly trusted.",
+                source.source_key, source.trust, source.version
+            );
+            store.close().await;
+        }
+        MemoryCommands::SetSourceTrust {
+            database_path,
+            source_key,
+            trust,
+            expected_version,
+            actor_id,
+            reason,
+        } => {
+            let store = open_store(&database_path).await?;
+            let governance = memory_source_governance(store.clone());
+            let source = governance
+                .set_trust(SetMemorySourceTrustRequest {
+                    source_key,
+                    expected_version,
+                    trust: trust.into(),
+                    actor_id,
+                    reason,
+                    changed_at_ms: unix_now_ms()?,
+                })
+                .await?;
+            println!(
+                "Source trust updated: {} trust={:?} version={}.",
+                source.source_key, source.trust, source.version
+            );
+            store.close().await;
+        }
+        MemoryCommands::SourceHistory {
+            database_path,
+            source_key,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let governance = memory_source_governance(store.clone());
+            let events = governance
+                .events(MemorySourceEventListQuery { source_key, limit })
+                .await?;
+            if events.is_empty() {
+                println!("No trust events found for this source.");
+            }
+            for event in events {
+                println!(
+                    "source={} version={} previous={:?} trust={:?} at={} actor={:?} reason={:?}",
+                    event.source_key,
+                    event.version,
+                    event.previous_trust,
+                    event.trust,
+                    event.changed_at_ms,
+                    event.actor_id,
+                    event.reason
+                );
+            }
+            store.close().await;
+        }
     }
     Ok(())
+}
+
+fn memory_source_governance(
+    store: Arc<SqliteSessionStore>,
+) -> MemorySourceGovernanceEngine {
+    let governance_store: Arc<dyn MemorySourceGovernanceStore> = store;
+    MemorySourceGovernanceEngine::new(governance_store)
 }
 
 fn build_interoperability_engine(
@@ -574,9 +748,11 @@ fn build_interoperability_engine(
             allowed_origins: vec![MemoryOrigin::Imported],
         },
     );
-    let journal: Arc<dyn MemoryImportJournalStore> = store;
+    let journal: Arc<dyn MemoryImportJournalStore> = store.clone();
+    let governance = memory_source_governance(store);
     MemoryInteroperabilityEngine::new(memory, scan_store, Some(relation_store), write_gate)
         .with_import_journal(journal)
+        .with_source_governance(governance)
 }
 
 fn import_target(
