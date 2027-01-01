@@ -358,16 +358,42 @@ pub struct MemoryImportPlan {
     pub items: Vec<MemoryImportPlanItem>,
     pub relationships: Vec<MemoryImportPlanRelation>,
     pub skipped_relationships: u32,
+    // Seal the public preview fields to the exact source bundle and trusted
+    // target selected by the engine. Callers may review a plan but cannot
+    // retarget or substitute its payload before apply.
+    authorized_target: MemoryImportTarget,
+    source_bundle: MemoryInterchangeBundle,
 }
 
 impl MemoryImportPlan {
     pub fn validate(&self) -> Result<()> {
-        MemoryImportTarget {
-            source_key: self.source_key.clone(),
-            agent_id: self.agent_id.clone(),
-            namespace: self.namespace.clone(),
+        self.authorized_target.validate()?;
+        if self.source_key != self.authorized_target.source_key
+            || self.agent_id != self.authorized_target.agent_id
+            || self.namespace != self.authorized_target.namespace
+        {
+            bail!("memory import plan target was modified after preview");
         }
-        .validate()?;
+        self.source_bundle.validate()?;
+        if self.format_version != self.source_bundle.format_version
+            || canonical_bundle_sha256(&self.source_bundle)? != self.bundle_sha256
+        {
+            bail!("memory import plan no longer matches its canonical source bundle");
+        }
+        if self.source_bundle.records.len() != self.items.len() {
+            bail!("memory import plan record set differs from its source bundle");
+        }
+        let mut source_records = BTreeMap::new();
+        let mut mapped_source_ids = BTreeMap::new();
+        for record in &self.source_bundle.records {
+            if source_records.insert(record.id.as_str(), record).is_some() {
+                bail!("source bundle contains duplicate memory IDs");
+            }
+            mapped_source_ids.insert(
+                record.id.clone(),
+                imported_memory_id(&self.source_key, &record.id)?,
+            );
+        }
         if self.format_version != MEMORY_INTERCHANGE_FORMAT_VERSION {
             bail!("memory import plan uses an unsupported format version");
         }
@@ -399,12 +425,17 @@ impl MemoryImportPlan {
             if !target_ids.insert(item.target_id.as_str().to_owned()) {
                 bail!("memory import plan maps multiple source records to one target ID");
             }
+            let source_record = source_records
+                .get(item.source_id.as_str())
+                .context("memory import plan contains a record outside its source bundle")?;
+            let expected_memory =
+                imported_memory_from_record(source_record, &self.source_key, &self.namespace)?;
             let memory = item
                 .memory
                 .as_ref()
                 .context("memory import plan is missing a record payload")?;
-            if memory.id != item.target_id || memory.namespace != self.namespace {
-                bail!("memory import plan payload does not match its target ID or namespace");
+            if memory != &expected_memory {
+                bail!("memory import plan payload differs from its source bundle");
             }
             let expected_reference = format!("astra-import:{}:{}", self.source_key, item.source_id);
             if memory.provenance.origin != MemoryOrigin::Imported
@@ -428,6 +459,29 @@ impl MemoryImportPlan {
             }
         }
 
+        let mut expected_relationships = BTreeMap::new();
+        let mut expected_skipped_relationships = 0_u32;
+        for relation in &self.source_bundle.relationships {
+            match imported_relation_from_bundle(
+                relation,
+                &self.source_key,
+                &mapped_source_ids,
+            )? {
+                Some(expected) => {
+                    expected_relationships.insert(expected.source_id.clone(), expected.relation);
+                }
+                None => {
+                    expected_skipped_relationships =
+                        expected_skipped_relationships.saturating_add(1);
+                }
+            }
+        }
+        if self.skipped_relationships != expected_skipped_relationships
+            || self.relationships.len() != expected_relationships.len()
+        {
+            bail!("memory import plan relationship set differs from its source bundle");
+        }
+
         let mut relationship_sources = BTreeSet::new();
         let mut relationship_targets = BTreeSet::new();
         for item in &self.relationships {
@@ -438,6 +492,12 @@ impl MemoryImportPlan {
             let expected_id = imported_relation_id(&self.source_key, &item.source_id)?;
             if item.relation.id.as_str() != expected_id.as_str() {
                 bail!("memory import plan contains a non-deterministic target relationship ID");
+            }
+            let expected_relation = expected_relationships
+                .get(&item.source_id)
+                .context("memory import plan contains a relationship outside its source bundle")?;
+            if &item.relation != expected_relation {
+                bail!("memory import plan relationship differs from its source bundle");
             }
             if !relationship_targets.insert(item.relation.id.as_str().to_owned()) {
                 bail!("memory import plan maps multiple source relationships to one target ID");
@@ -740,24 +800,9 @@ impl MemoryInteroperabilityEngine {
             {
                 bail!("duplicate source memory ID '{}'", record.id);
             }
-            let reference = format!("astra-import:{}:{}", target.source_key, record.id);
-            let memory = NewMemory {
-                id: target_id.clone(),
-                namespace: target.namespace.clone(),
-                kind: record.kind,
-                title: record.title.clone(),
-                content: record.content.clone(),
-                tags: record.tags.clone(),
-                provenance: MemoryProvenance {
-                    origin: MemoryOrigin::Imported,
-                    reference: Some(reference),
-                },
-                confidence: record.confidence,
-                importance: record.importance,
-                created_at_ms: record.created_at_ms,
-                expires_at_ms: record.expires_at_ms,
-            }
-            .normalized()?;
+            let memory =
+                imported_memory_from_record(record, &target.source_key, &target.namespace)?;
+
 
             let (status, conflict_reason) = match self.memory.get(target_id.clone()).await? {
                 None => (MemoryImportItemStatus::Create, None),
@@ -784,42 +829,24 @@ impl MemoryInteroperabilityEngine {
         let mut relationships = Vec::new();
         let mut skipped_relationships = 0_u32;
         for relation in &bundle.relationships {
-            let (Some(source_id), Some(target_id)) = (
-                mapped_ids.get(&relation.source_id),
-                mapped_ids.get(&relation.target_id),
-            ) else {
-                skipped_relationships = skipped_relationships.saturating_add(1);
-                continue;
-            };
-            let kind = MemoryRelationKind::from_db_str(&relation.kind)?;
-            if kind == MemoryRelationKind::Supersedes {
-                bail!("Supersedes relationships require an explicit lifecycle operation");
+            match imported_relation_from_bundle(relation, &target.source_key, &mapped_ids)? {
+                Some(mapped) => relationships.push(mapped),
+                None => skipped_relationships = skipped_relationships.saturating_add(1),
             }
-            let relation_id = imported_relation_id(&target.source_key, &relation.id)?;
-            let relation_request = NewMemoryRelation {
-                id: MemoryRelationId::new(relation_id)?,
-                source_id: source_id.clone(),
-                target_id: target_id.clone(),
-                kind,
-                created_at_ms: relation.created_at_ms,
-            }
-            .normalized()?;
-            relationships.push(MemoryImportPlanRelation {
-                source_id: relation.id.clone(),
-                relation: relation_request,
-            });
         }
 
         let bundle_sha256 = canonical_bundle_sha256(bundle)?;
         Ok(MemoryImportPlan {
-            source_key: target.source_key,
-            agent_id: target.agent_id,
-            namespace: target.namespace,
+            source_key: target.source_key.clone(),
+            agent_id: target.agent_id.clone(),
+            namespace: target.namespace.clone(),
             format_version: bundle.format_version,
             bundle_sha256,
             items,
             relationships,
             skipped_relationships,
+            authorized_target: target,
+            source_bundle: bundle.clone(),
         })
     }
 
@@ -1320,6 +1347,62 @@ impl MemoryInteroperabilityEngine {
             relationships_skipped: plan.skipped_relationships,
         })
     }
+}
+
+fn imported_memory_from_record(
+    record: &MemoryInterchangeRecord,
+    source_key: &str,
+    namespace: &MemoryNamespace,
+) -> Result<NewMemory> {
+    let target_id = imported_memory_id(source_key, &record.id)?;
+    let reference = format!("astra-import:{source_key}:{}", record.id);
+    NewMemory {
+        id: target_id,
+        namespace: namespace.clone(),
+        kind: record.kind,
+        title: record.title.clone(),
+        content: record.content.clone(),
+        tags: record.tags.clone(),
+        provenance: MemoryProvenance {
+            origin: MemoryOrigin::Imported,
+            reference: Some(reference),
+        },
+        confidence: record.confidence,
+        importance: record.importance,
+        created_at_ms: record.created_at_ms,
+        expires_at_ms: record.expires_at_ms,
+    }
+    .normalized()
+}
+
+fn imported_relation_from_bundle(
+    relation: &MemoryInterchangeRelation,
+    source_key: &str,
+    mapped_ids: &BTreeMap<String, MemoryId>,
+) -> Result<Option<MemoryImportPlanRelation>> {
+    let (Some(source_id), Some(target_id)) = (
+        mapped_ids.get(&relation.source_id),
+        mapped_ids.get(&relation.target_id),
+    ) else {
+        return Ok(None);
+    };
+    let kind = MemoryRelationKind::from_db_str(&relation.kind)?;
+    if kind == MemoryRelationKind::Supersedes {
+        bail!("Supersedes relationships require an explicit lifecycle operation");
+    }
+    let relation_id = imported_relation_id(source_key, &relation.id)?;
+    let mapped = NewMemoryRelation {
+        id: MemoryRelationId::new(relation_id)?,
+        source_id: source_id.clone(),
+        target_id: target_id.clone(),
+        kind,
+        created_at_ms: relation.created_at_ms,
+    }
+    .normalized()?;
+    Ok(Some(MemoryImportPlanRelation {
+        source_id: relation.id.clone(),
+        relation: mapped,
+    }))
 }
 
 fn memory_import_receipt_fingerprint(
