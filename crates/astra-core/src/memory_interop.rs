@@ -350,6 +350,107 @@ pub struct MemoryImportPlan {
 }
 
 impl MemoryImportPlan {
+    pub fn validate(&self) -> Result<()> {
+        MemoryImportTarget {
+            source_key: self.source_key.clone(),
+            agent_id: self.agent_id.clone(),
+            namespace: self.namespace.clone(),
+        }
+        .validate()?;
+        if self.format_version != MEMORY_INTERCHANGE_FORMAT_VERSION {
+            bail!("memory import plan uses an unsupported format version");
+        }
+        if self.bundle_sha256.len() != 64
+            || !self
+                .bundle_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            bail!("memory import plan has an invalid bundle SHA-256 digest");
+        }
+        if self.items.len() > MAX_MEMORY_INTERCHANGE_RECORDS
+            || self.relationships.len() > MAX_MEMORY_INTERCHANGE_RELATIONS
+        {
+            bail!("memory import plan exceeds the supported batch limits");
+        }
+
+        let mut source_ids = BTreeSet::new();
+        let mut target_ids = BTreeSet::new();
+        for item in &self.items {
+            validate_interchange_key(&item.source_id, "memory_import.source_id", 128)?;
+            if !source_ids.insert(item.source_id.clone()) {
+                bail!("memory import plan contains duplicate source memory IDs");
+            }
+            let expected_id = imported_memory_id(&self.source_key, &item.source_id)?;
+            if item.target_id != expected_id {
+                bail!("memory import plan contains a non-deterministic target memory ID");
+            }
+            if !target_ids.insert(item.target_id.as_str().to_owned()) {
+                bail!("memory import plan maps multiple source records to one target ID");
+            }
+            let memory = item
+                .memory
+                .as_ref()
+                .context("memory import plan is missing a record payload")?;
+            if memory.id != item.target_id || memory.namespace != self.namespace {
+                bail!("memory import plan payload does not match its target ID or namespace");
+            }
+            let expected_reference =
+                format!("astra-import:{}:{}", self.source_key, item.source_id);
+            if memory.provenance.origin != MemoryOrigin::Imported
+                || memory.provenance.reference.as_deref() != Some(expected_reference.as_str())
+            {
+                bail!("memory import plan payload has invalid imported provenance");
+            }
+            if memory.clone().normalized()? != *memory {
+                bail!("memory import plan payload must be normalized before apply");
+            }
+            match item.status {
+                MemoryImportItemStatus::Conflict if item.conflict_reason.is_none() => {
+                    bail!("conflicting memory import plan item requires a conflict reason")
+                }
+                MemoryImportItemStatus::Create | MemoryImportItemStatus::AlreadyPresent
+                    if item.conflict_reason.is_some() =>
+                {
+                    bail!("non-conflicting memory import plan item cannot have a conflict reason")
+                }
+                _ => {}
+            }
+        }
+
+        let mut relation_sources = BTreeSet::new();
+        let mut relation_targets = BTreeSet::new();
+        for item in &self.relationships {
+            validate_interchange_key(
+                &item.source_id,
+                "memory_import.relationship.source_id",
+                128,
+            )?;
+            if !relation_sources.insert(item.source_id.clone()) {
+                bail!("memory import plan contains duplicate source relationship IDs");
+            }
+            let expected_id = imported_relation_id(&self.source_key, &item.source_id)?;
+            if item.relation.id.as_str() != expected_id {
+                bail!("memory import plan contains a non-deterministic target relationship ID");
+            }
+            if !relation_targets.insert(item.relation.id.as_str().to_owned()) {
+                bail!("memory import plan maps multiple source relationships to one target ID");
+            }
+            if !target_ids.contains(item.relation.source_id.as_str())
+                || !target_ids.contains(item.relation.target_id.as_str())
+            {
+                bail!("memory import plan relationship endpoint is outside its target memory set");
+            }
+            if item.relation.kind == MemoryRelationKind::Supersedes {
+                bail!("Supersedes relationships require an explicit lifecycle operation");
+            }
+            if item.relation.clone().normalized()? != item.relation {
+                bail!("memory import plan relationship must be normalized before apply");
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_count(&self) -> usize {
         self.items
             .iter()
@@ -720,6 +821,7 @@ impl MemoryInteroperabilityEngine {
     /// If interrupted midway, retrying the same plan is safe: record IDs and
     /// relationship IDs are deterministic and exact creates are idempotent.
     pub async fn apply_import_plan(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
+        plan.validate()?;
         if let Some(journal) = &self.import_journal {
             return self.apply_import_plan_journaled(plan, journal.as_ref()).await;
         }
