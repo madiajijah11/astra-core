@@ -308,7 +308,7 @@ impl MemoryImportTarget {
                 bail!("private import namespace must match the host-authorized agent_id");
             }
         }
-        if self.source_key.contains('/') || self.source_key.contains('\\\\') || self.source_key.contains(':') {
+        if self.source_key.chars().any(|character| matches!(character, '/' | '\\\\' | ':')) {
             bail!("memory_import.source_key must be a logical label, not a filesystem path");
         }
         Ok(())
