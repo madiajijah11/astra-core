@@ -8728,7 +8728,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v10_database_to_v16_and_preserves_existing_review_candidates() {
+    async fn migrates_v10_database_to_v17_and_preserves_existing_review_candidates() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v10-to-v11.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8775,7 +8775,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
         let candidate = MemoryReviewStore::get_memory_review(
             &store,
             MemoryReviewId::new("legacy-review-v10").unwrap(),
@@ -8789,7 +8789,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v11_database_to_v16_and_creates_maintenance_tables() {
+    async fn migrates_v11_database_to_v17_and_creates_maintenance_tables() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v11-to-v12.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8820,7 +8820,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
 
         let schedules_exist: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
@@ -8842,7 +8842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v9_database_to_v16_and_preserves_memory_relations() {
+    async fn migrates_v9_database_to_v17_and_preserves_memory_relations() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v9-to-v11.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8896,7 +8896,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
         let relations = MemoryRelationStore::list_memory_relations(
             &store,
             MemoryId::new("review-migration-a").unwrap(),
@@ -8920,7 +8920,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v8_database_to_v16_and_preserves_existing_memory_vectors() {
+    async fn migrates_v8_database_to_v17_and_preserves_existing_memory_vectors() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v8-to-v9.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8993,7 +8993,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preserved-memory").unwrap())
             .await
             .unwrap()
@@ -9023,7 +9023,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v7_database_to_v16_and_preserves_existing_memories() {
+    async fn migrates_v7_database_to_v17_and_preserves_existing_memories() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v7-to-v8.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9072,7 +9072,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
             .await
             .unwrap()
@@ -9097,7 +9097,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v16_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v17_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9123,7 +9123,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 16);
+        assert_eq!(migrated_version, 17);
 
         let session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -9490,7 +9490,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -10059,7 +10059,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v16_without_losing_turns() {
+    async fn migrates_v2_database_to_v17_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -10090,7 +10090,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -10131,7 +10131,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v16_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v17_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -10168,7 +10168,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -11472,7 +11472,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v16_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v17_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -11502,7 +11502,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
@@ -11543,7 +11543,7 @@ mod tests {
         assert!(lease_table_exists);
     }
     #[tokio::test]
-    async fn migrates_v12_database_to_v16_without_losing_existing_sessions() {
+    async fn migrates_v12_database_to_v17_without_losing_existing_sessions() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v12-to-v13.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -11575,7 +11575,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
 
         let import_tables_exist: bool = sqlx::query_scalar(
             "SELECT
