@@ -228,6 +228,9 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         receipt.validate()?;
         let mut transaction = self.pool.begin().await?;
         let batch = get_batch_tx(&mut transaction, &receipt.batch_id).await?;
+        if receipt.recorded_at_ms < batch.manifest.started_at_ms {
+            bail!("memory import receipt timestamp precedes its batch start");
+        }
 
         let existing =
             sqlx::query("SELECT * FROM memory_import_items WHERE batch_id = ?1 AND source_id = ?2")
@@ -298,6 +301,9 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         receipt.validate()?;
         let mut transaction = self.pool.begin().await?;
         let batch = get_batch_tx(&mut transaction, &receipt.batch_id).await?;
+        if receipt.recorded_at_ms < batch.manifest.started_at_ms {
+            bail!("memory import relationship receipt timestamp precedes its batch start");
+        }
 
         let existing = sqlx::query(
             "SELECT * FROM memory_import_relationships WHERE batch_id = ?1 AND source_id = ?2",
@@ -673,6 +679,38 @@ mod tests {
         assert_eq!(detail.memory_items.len(), 2);
         assert_eq!(detail.relationships.len(), 1);
         reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn receipts_cannot_precede_their_batch_start() {
+        let directory = TempDir::new().unwrap();
+        let store = open_test_store(&directory).await;
+        let begun = store.begin_memory_import(manifest(1, 1, 5_000)).await.unwrap();
+
+        let memory = memory_receipt(
+            begun.manifest.id.clone(),
+            &source_fingerprint("srcm-", 'e'),
+            "target-memory-early",
+            MemoryImportItemOutcome::Created,
+            None,
+            4_999,
+        );
+        assert!(store.record_memory_import_item(memory).await.is_err());
+
+        let relationship = MemoryImportRelationshipReceipt {
+            batch_id: begun.manifest.id,
+            source_id: source_fingerprint("srcr-", 'f'),
+            target_id: MemoryRelationId::new("target-relation-early").unwrap(),
+            outcome: MemoryImportRelationshipOutcome::Created,
+            recorded_at_ms: 4_999,
+        };
+        assert!(
+            store
+                .record_memory_import_relationship(relationship)
+                .await
+                .is_err()
+        );
+        store.close().await;
     }
 
     #[tokio::test]
