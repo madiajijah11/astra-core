@@ -1086,11 +1086,8 @@ impl MemoryInteroperabilityEngine {
             }
         }
 
-        let relation_store = self
-            .relation_store
-            .as_ref()
-            .context("memory relation store is not configured")?;
-        for item in &plan.relationships {
+        if let Some(relation_store) = &self.relation_store {
+            for item in &plan.relationships {
             let expected = item.relation.clone().normalized()?;
             let prior_receipt = relationship_receipts.get(&item.source_id).cloned();
             let existing_relations = relation_store
@@ -1140,13 +1137,14 @@ impl MemoryInteroperabilityEngine {
                 }
 
                 journal
-                    .mark_memory_import_interrupted(
+                    .mark_memory_import_blocked(
                         batch_id.clone(),
+                        memory_import_now_ms()?,
                         MemoryImportJournalErrorCode::RelationshipConflict,
                     )
                     .await?;
                 bail!(
-                    "relationship '{}' has a conflicting existing target ID; batch remains blocked from further writes",
+                    "relationship '{}' has a conflicting existing target ID; batch is blocked",
                     item.source_id
                 );
             }
@@ -1179,11 +1177,22 @@ impl MemoryInteroperabilityEngine {
                         };
                         let saved = journal.record_memory_import_relationship(receipt).await?;
                         relationship_receipts.insert(saved.source_id.clone(), saved);
+                    } else if retry_relations.iter().any(|relation| relation.id == expected.id) {
+                        journal
+                            .mark_memory_import_blocked(
+                                batch_id.clone(),
+                                memory_import_now_ms()?,
+                                MemoryImportJournalErrorCode::RelationshipConflict,
+                            )
+                            .await?;
+                        return Err(error).context(
+                            "relationship target ID is bound to different data; batch is blocked",
+                        );
                     } else {
                         let _ = journal
                             .mark_memory_import_interrupted(
                                 batch_id.clone(),
-                                MemoryImportJournalErrorCode::RelationshipConflict,
+                                MemoryImportJournalErrorCode::Interrupted,
                             )
                             .await;
                         return Err(error).context(
@@ -1192,6 +1201,7 @@ impl MemoryInteroperabilityEngine {
                     }
                 }
             }
+        }
         }
 
         batch = journal
