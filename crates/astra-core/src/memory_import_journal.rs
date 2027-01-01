@@ -339,8 +339,8 @@ impl MemoryImportBatch {
                 }
             }
             MemoryImportBatchStatus::Blocked => {
-                if self.completed_at_ms.is_none() || self.conflict_count == 0 {
-                    bail!("blocked memory import batch requires a conflict and completion timestamp");
+                if self.completed_at_ms.is_none() || self.last_error_code.is_none() {
+                    bail!("blocked memory import batch requires a safe error code and completion timestamp");
                 }
             }
             MemoryImportBatchStatus::InProgress => {
