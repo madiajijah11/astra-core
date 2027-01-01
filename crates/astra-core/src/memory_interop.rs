@@ -1596,7 +1596,7 @@ mod tests {
     use crate::{
         InMemoryMemoryStore, MemorySourceEventListQuery, MemorySourceGovernanceStore,
         MemorySourceListQuery, MemorySourceRecord, MemorySourceTrust, MemorySourceTrustEvent,
-        RegisterMemorySourceRequest, MemoryStore, MemoryWritePolicy, SetMemorySourceTrustRequest,
+        MemoryStore, MemoryWritePolicy, RegisterMemorySourceRequest, SetMemorySourceTrustRequest,
     };
     use anyhow::{bail, Result};
     use std::sync::Arc;
