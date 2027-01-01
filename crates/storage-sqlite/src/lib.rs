@@ -10,10 +10,14 @@ use astra_core::{
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
     ConversationTurnLease, ConversationTurnStore, EmbeddingModel, EmbeddingVector, FailTurnRequest,
-    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryKind,
-    MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode, MemoryMaintenanceLease,
-    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceStore,
-    MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
+    MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId, MemoryImportBatch,
+    MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode, MemoryImportDetails,
+    MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
+    MemoryImportJournalStore, MemoryImportListQuery, MemoryImportManifest,
+    MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt, MemoryMaintenanceCheckpoint,
+    MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceSchedule,
+    MemoryMaintenanceScheduleId, MemoryMaintenanceStore, MemoryNamespace, MemoryOrigin,
+    MemoryProvenance, MemoryRecord, MemoryRelation,
     MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate,
     MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus,
     MemoryReviewStore, MemoryScanQuery, MemoryScanStore, MemorySearchQuery, MemorySearchResult,
@@ -42,7 +46,7 @@ use std::{
 mod maintenance;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -189,6 +193,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -202,6 +207,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -214,6 +220,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -225,6 +232,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -235,6 +243,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -244,6 +253,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -252,6 +262,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
@@ -259,23 +270,32 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
         10 => {
             create_schema_v11(&mut transaction).await?;
             create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
         }
-        11 => create_schema_v12(&mut transaction).await?,
+        11 => {
+            create_schema_v12(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
+            create_schema_v13(&mut transaction).await?;
+        }
+        12 => create_schema_v13(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1064,6 +1084,134 @@ async fn create_schema_v12(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 12")?;
+    Ok(())
+}
+
+async fn create_schema_v13(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_import_batches (
+            batch_id TEXT PRIMARY KEY NOT NULL
+                CHECK(length(batch_id) = 68 AND substr(batch_id, 1, 4) = 'imp-'),
+            source_key TEXT NOT NULL CHECK(length(trim(source_key)) BETWEEN 1 AND 96),
+            agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) BETWEEN 1 AND 128),
+            namespace_kind TEXT NOT NULL CHECK(namespace_kind IN ('shared', 'agent')),
+            namespace_agent_id TEXT NOT NULL,
+            format_version INTEGER NOT NULL CHECK(format_version > 0),
+            bundle_sha256 TEXT NOT NULL CHECK(
+                length(bundle_sha256) = 64 AND bundle_sha256 NOT GLOB '*[^0-9a-f]*'
+            ),
+            expected_memory_count INTEGER NOT NULL CHECK(expected_memory_count BETWEEN 0 AND 1000),
+            expected_relationship_count INTEGER NOT NULL CHECK(expected_relationship_count BETWEEN 0 AND 5000),
+            started_at_ms INTEGER NOT NULL CHECK(started_at_ms >= 0),
+            status TEXT NOT NULL CHECK(status IN ('in_progress', 'completed', 'blocked')),
+            completed_at_ms INTEGER,
+            created_count INTEGER NOT NULL DEFAULT 0 CHECK(created_count >= 0),
+            already_present_count INTEGER NOT NULL DEFAULT 0 CHECK(already_present_count >= 0),
+            conflict_count INTEGER NOT NULL DEFAULT 0 CHECK(conflict_count >= 0),
+            relationships_created_count INTEGER NOT NULL DEFAULT 0 CHECK(relationships_created_count >= 0),
+            relationships_already_present_count INTEGER NOT NULL DEFAULT 0
+                CHECK(relationships_already_present_count >= 0),
+            last_error_code TEXT CHECK(last_error_code IS NULL OR last_error_code IN (
+                'storage_unavailable', 'target_mismatch', 'relationship_conflict', 'interrupted'
+            )),
+            UNIQUE(source_key, agent_id, namespace_kind, namespace_agent_id, format_version, bundle_sha256),
+            CHECK(
+                (namespace_kind = 'shared' AND namespace_agent_id = '')
+                OR
+                (namespace_kind = 'agent' AND length(trim(namespace_agent_id)) BETWEEN 1 AND 128)
+            ),
+            CHECK(
+                (status = 'in_progress' AND completed_at_ms IS NULL)
+                OR
+                (status IN ('completed', 'blocked') AND completed_at_ms IS NOT NULL
+                    AND completed_at_ms >= started_at_ms)
+            ),
+            CHECK(status != 'blocked' OR conflict_count > 0),
+            CHECK(status != 'completed' OR (
+                conflict_count = 0
+                AND created_count + already_present_count = expected_memory_count
+                AND relationships_created_count + relationships_already_present_count
+                    = expected_relationship_count
+            ))
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import batches table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_import_items (
+            batch_id TEXT NOT NULL REFERENCES memory_import_batches(batch_id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL CHECK(length(trim(source_id)) BETWEEN 1 AND 128),
+            target_memory_id TEXT NOT NULL CHECK(length(trim(target_memory_id)) BETWEEN 1 AND 128),
+            outcome TEXT NOT NULL CHECK(outcome IN ('created', 'already_present', 'conflict')),
+            conflict_code TEXT CHECK(conflict_code IS NULL OR conflict_code IN (
+                'target_id_collision', 'target_changed_since_preview', 'target_archived_or_expired'
+            )),
+            recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0),
+            PRIMARY KEY(batch_id, source_id),
+            UNIQUE(batch_id, target_memory_id),
+            CHECK((outcome = 'conflict' AND conflict_code IS NOT NULL)
+                OR (outcome != 'conflict' AND conflict_code IS NULL))
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import item receipts table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_import_relationships (
+            batch_id TEXT NOT NULL REFERENCES memory_import_batches(batch_id) ON DELETE CASCADE,
+            source_id TEXT NOT NULL CHECK(length(trim(source_id)) BETWEEN 1 AND 128),
+            target_relation_id TEXT NOT NULL CHECK(length(trim(target_relation_id)) BETWEEN 1 AND 128),
+            outcome TEXT NOT NULL CHECK(outcome IN ('created', 'already_present')),
+            recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms >= 0),
+            PRIMARY KEY(batch_id, source_id),
+            UNIQUE(batch_id, target_relation_id)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import relationship receipts table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_import_batches_source_time
+         ON memory_import_batches(source_key, started_at_ms DESC, batch_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import source index")?;
+    sqlx::query(
+        "CREATE INDEX idx_memory_import_batches_status
+         ON memory_import_batches(status, started_at_ms DESC)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import status index")?;
+    sqlx::query(
+        "CREATE INDEX idx_memory_import_items_batch
+         ON memory_import_items(batch_id, source_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import item index")?;
+    sqlx::query(
+        "CREATE INDEX idx_memory_import_relationships_batch
+         ON memory_import_relationships(batch_id, source_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory import relationship index")?;
+    sqlx::query("PRAGMA user_version = 13")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 13")?;
     Ok(())
 }
 
