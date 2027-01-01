@@ -550,6 +550,15 @@ fn open_export_directory(output: &Path) -> Result<CapDir> {
     Ok(CapDir::from_std_file(directory_handle))
 }
 
+fn write_new_file_in_dir(directory: &CapDir, path: &Path, content: &[u8]) -> Result<()> {
+    let mut options = CapOpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = directory.open_with(path, &options)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn write_obsidian_notes(output: &Path, notes: Vec<ObsidianMemoryNote>) -> Result<()> {
     let directory = open_export_directory(output)?;
 
@@ -561,15 +570,8 @@ fn write_obsidian_notes(output: &Path, notes: Vec<ObsidianMemoryNote>) -> Result
             bail!("Obsidian export note filename must be a single path component");
         }
 
-        let mut options = CapOpenOptions::new();
-        options.write(true).create_new(true);
-        let mut file = directory
-            .open_with(path, &options)
-            .with_context(|| format!("refusing to overwrite or create Obsidian note '{}'", note.filename))?;
-        file.write_all(note.markdown.as_bytes())
-            .with_context(|| format!("failed to write Obsidian note '{}'", note.filename))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync Obsidian note '{}'", note.filename))?;
+        write_new_file_in_dir(&directory, path, note.markdown.as_bytes())
+            .with_context(|| format!("failed to create Obsidian note '{}'", note.filename))?;
     }
 
     Ok(())
@@ -777,7 +779,7 @@ mod tests {
         fs::rename(&output, &pinned)?;
         symlink(&redirected, &output)?;
 
-        write_new_file_in_dir(&directory, "private-memory.md", b"private memory")?;
+        write_new_file_in_dir(&directory, Path::new("private-memory.md"), b"private memory")?;
 
         assert_eq!(
             fs::read(pinned.join("private-memory.md"))?,
@@ -793,16 +795,3 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
-fn write_new_file_in_dir(
-    directory: &cap_std::fs::Dir,
-    filename: &str,
-    content: &[u8],
-) -> Result<()> {
-    let mut options = cap_std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    let mut file = directory.open_with(filename, &options)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    Ok(())
-}
