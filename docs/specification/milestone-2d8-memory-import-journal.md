@@ -26,7 +26,10 @@ import history.
 
 - Every explicit apply attempt has a deterministic batch identity derived from
   the trusted source key, destination namespace, authorized agent identity,
-  bundle format version, and SHA-256 digest of the canonical JSON bundle.
+  bundle format version, and SHA-256 digest of the canonical imported payload.
+- The digest normalizes exporter labels and export timestamps and sorts records
+  and relationships by source ID. Re-reading the same Obsidian directory at a
+  later time therefore produces the same batch identity.
 - Persist the source key, destination namespace, authorized agent, format
   version, bundle digest, expected record/relationship counts, start/completion
   timestamps, status, aggregate outcome counts, and a bounded safe error code.
@@ -62,7 +65,10 @@ import history.
   every imported field. An exact match receives an AlreadyPresent receipt;
   a mismatch blocks the batch.
 - A plan with conflicts is recorded as Blocked with conflict receipts and
-  performs zero memory or relationship writes.
+  performs zero new memory or relationship writes.
+- A post-receipt target mismatch or relationship collision can also block a
+  batch using a safe error code, without changing any previously written
+  receipt.
 - A batch is Completed only after every expected memory and relationship has
   a validated receipt.
 - Failure metadata uses safe error codes only; raw error messages are not
@@ -74,7 +80,8 @@ import history.
 - Add a bounded batch listing query filtered by optional source key and
   destination namespace.
 - Add batch detail lookup with its per-memory and per-relationship receipts.
-- Expose CLI commands to list import batches and inspect one batch by ID.
+- Expose `astra memory import-batches` to list batches and
+  `astra memory import-batch --batch-id` to inspect one batch.
 - Keep the existing preview command read-only.
 - The apply command continues to require --confirm and uses the journal when
   configured by the trusted host.
@@ -102,7 +109,9 @@ The memory insert and its journal receipt are not claimed to be one atomic
 cross-port transaction. The recovery protocol explicitly handles the crash
 window between the memory insert and its receipt by re-reading and fully
 comparing the deterministic target record before writing an AlreadyPresent
-receipt. A batch cannot become Completed while any expected receipt is absent.
+receipt. Relationship inserts use the same pattern: inspect the deterministic
+relationship ID before creating it, then re-inspect after a failed attempt.
+A batch cannot become Completed while any expected receipt is absent.
 
 ## Security and privacy boundaries
 
