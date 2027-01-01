@@ -652,7 +652,7 @@ mod tests {
         store
             .set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
                 source_key: "obsidian-primary".into(),
-                retention_ms: Some(30 * 24 * 60 * 60 * 1_000),
+                retention_ms: Some(1_000),
                 review_on_block: true,
                 expected_version: None,
                 actor_id: "operator".into(),
@@ -709,7 +709,7 @@ mod tests {
             source_trust: astra_core::MemorySourceTrust::Untrusted,
             source_trust_version: 1,
             policy_version: policy.version,
-            created_at_ms: 2_000,
+            created_at_ms: 2_500,
         }
     }
 
@@ -786,7 +786,7 @@ mod tests {
             decision: MemoryLifecycleDecisionKind::Archive,
             actor_id: "reviewer".into(),
             reason: "source retention review approved archive".into(),
-            decided_at_ms: 2_100,
+            decided_at_ms: 2_600,
         };
         let decision = store
             .decide_memory_lifecycle_item(request.clone())
@@ -847,7 +847,7 @@ mod tests {
                 decision: MemoryLifecycleDecisionKind::Archive,
                 actor_id: "reviewer".into(),
                 reason: "stale snapshot".into(),
-                decided_at_ms: 2_100,
+                decided_at_ms: 2_600,
             })
             .await
             .is_err());
@@ -920,7 +920,7 @@ mod tests {
                 decision: MemoryLifecycleDecisionKind::Archive,
                 actor_id: "reviewer".into(),
                 reason: "approved archive after source trust review".into(),
-                decided_at_ms: 2_100,
+                decided_at_ms: 2_600,
             })
             .await
             .unwrap();
@@ -960,7 +960,7 @@ mod tests {
                 decision: MemoryLifecycleDecisionKind::Retain,
                 actor_id: "reviewer".into(),
                 reason: "retain after review".into(),
-                decided_at_ms: 2_100,
+                decided_at_ms: 2_600,
             })
             .await
             .unwrap();
