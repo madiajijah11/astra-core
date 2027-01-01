@@ -10,6 +10,7 @@ pub mod events;
 pub mod memory;
 pub mod memory_context;
 pub mod memory_interop;
+pub mod memory_import_journal;
 pub mod memory_maintenance;
 pub mod memory_relations;
 pub mod memory_review;
@@ -114,6 +115,12 @@ pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_context::{
     HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContext, MemoryContextConfig,
     MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS, MAX_MEMORY_CONTEXT_TOKENS,
+};
+pub use memory_import_journal::{
+    MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
+    MemoryImportDetails, MemoryImportItemOutcome, MemoryImportItemReceipt,
+    MemoryImportJournalErrorCode, MemoryImportJournalStore, MemoryImportListQuery,
+    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
 };
 pub use memory_interop::{
     MemoryExportRequest, MemoryExportScope, MemoryImportItemStatus, MemoryImportPlan,
