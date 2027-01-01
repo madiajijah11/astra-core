@@ -115,9 +115,9 @@ impl MemorySourceGovernanceStore for SqliteSessionStore {
         query.validate()?;
         let rows = sqlx::query("SELECT * FROM memory_sources ORDER BY source_key ASC LIMIT ?1")
             .bind(i64::from(query.limit))
-        .fetch_all(&self.pool)
-        .await
-        .context("failed to list memory sources")?;
+            .fetch_all(&self.pool)
+            .await
+            .context("failed to list memory sources")?;
         rows.iter().map(source_from_row).collect()
     }
 
@@ -395,8 +395,8 @@ mod tests {
 
         let delete = sqlx::query("DELETE FROM memory_source_trust_events WHERE source_key = ?1")
             .bind("obsidian-main-vault")
-        .execute(&store.pool)
-        .await;
+            .execute(&store.pool)
+            .await;
         assert!(delete.is_err());
         store.close().await;
     }
