@@ -640,7 +640,7 @@ mod tests {
             .unwrap();
         let relationship = MemoryImportRelationshipReceipt {
             batch_id: begun.manifest.id.clone(),
-            source_id: source_fingerprint("srcr-", 'd').into(),
+            source_id: source_fingerprint("srcr-", 'd'),
             target_id: MemoryRelationId::new("target-relation-1").unwrap(),
             outcome: MemoryImportRelationshipOutcome::Created,
             recorded_at_ms: 1_070,
