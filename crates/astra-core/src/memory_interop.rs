@@ -302,7 +302,7 @@ impl MemoryImportTarget {
             MAX_SOURCE_KEY_CHARS,
         )?;
         validate_interchange_key(&self.agent_id, "memory_import.agent_id", 128)?;
-        if self.agent_id.chars().any(|character| matches!(character, '/' | '\\\\' | ':')) {
+        if self.agent_id.chars().any(|character| character == '/' || character == char::from(92) || character == ':') {
             bail!("memory_import.agent_id must be a logical identifier, not a filesystem path");
         }
         self.namespace.validate()?;
@@ -311,7 +311,7 @@ impl MemoryImportTarget {
                 bail!("private import namespace must match the host-authorized agent_id");
             }
         }
-        if self.source_key.chars().any(|character| matches!(character, '/' | '\\\\' | ':')) {
+        if self.source_key.chars().any(|character| character == '/' || character == char::from(92) || character == ':') {
             bail!("memory_import.source_key must be a logical label, not a filesystem path");
         }
         Ok(())
