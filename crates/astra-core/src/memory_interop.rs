@@ -6,13 +6,14 @@
 //! host-provided MemoryWriteGate before persistence.
 
 use crate::{
-    AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId, MemoryImportBatch,
-    MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode, MemoryImportItemOutcome,
-    MemoryImportItemReceipt, MemoryImportJournalErrorCode, MemoryImportJournalStore,
-    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
-    MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
-    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore,
-    MemoryStatus, NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
+    AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId,
+    MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
+    MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
+    MemoryImportJournalStore, MemoryImportManifest, MemoryImportRelationshipOutcome,
+    MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
+    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
+    MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -430,11 +431,7 @@ impl MemoryImportPlan {
         let mut relationship_sources = BTreeSet::new();
         let mut relationship_targets = BTreeSet::new();
         for item in &self.relationships {
-            validate_interchange_key(
-                &item.source_id,
-                "memory_import.relationship.source_id",
-                128,
-            )?;
+            validate_interchange_key(&item.source_id, "memory_import.relationship.source_id", 128)?;
             if !relationship_sources.insert(item.source_id.clone()) {
                 bail!("memory import plan contains duplicate source relationship IDs");
             }
@@ -1106,7 +1103,10 @@ impl MemoryInteroperabilityEngine {
                             MemoryImportJournalErrorCode::TargetMismatch,
                         )
                         .await?;
-                    bail!("memory '{}' collides with an existing row; batch is blocked", item.source_id);
+                    bail!(
+                        "memory '{}' collides with an existing row; batch is blocked",
+                        item.source_id
+                    );
                 }
                 None if item.status == MemoryImportItemStatus::AlreadyPresent => {
                     journal
@@ -1116,13 +1116,20 @@ impl MemoryInteroperabilityEngine {
                             MemoryImportJournalErrorCode::TargetMismatch,
                         )
                         .await?;
-                    bail!("memory '{}' disappeared after preview; batch is blocked", item.source_id);
+                    bail!(
+                        "memory '{}' disappeared after preview; batch is blocked",
+                        item.source_id
+                    );
                 }
                 None => {
-                    match self.write_gate.remember_from_host(HostMemoryWriteRequest {
-                        agent_id: plan.agent_id.clone(),
-                        memory: expected.clone(),
-                    }).await {
+                    match self
+                        .write_gate
+                        .remember_from_host(HostMemoryWriteRequest {
+                            agent_id: plan.agent_id.clone(),
+                            memory: expected.clone(),
+                        })
+                        .await
+                    {
                         Ok(_) => {
                             let receipt = MemoryImportItemReceipt {
                                 batch_id: batch_id.clone(),
@@ -1135,47 +1142,53 @@ impl MemoryInteroperabilityEngine {
                             let saved = journal.record_memory_import_item(receipt).await?;
                             memory_receipts.insert(saved.source_id.clone(), saved);
                         }
-                        Err(error) => {
-                            match self.memory.get(item.target_id.clone()).await? {
-                                Some(existing) if imported_record_matches(&existing, expected) => {
-                                    let receipt = MemoryImportItemReceipt {
-                                        batch_id: batch_id.clone(),
-                                        source_id: fingerprint.clone(),
-                                        target_id: item.target_id.clone(),
-                                        outcome: MemoryImportItemOutcome::AlreadyPresent,
-                                        conflict_code: None,
-                                        recorded_at_ms: memory_import_now_ms()?,
-                                    };
-                                    let saved = journal.record_memory_import_item(receipt).await?;
-                                    memory_receipts.insert(saved.source_id.clone(), saved);
-                                }
-                                Some(_) => {
-                                    let receipt = MemoryImportItemReceipt {
-                                        batch_id: batch_id.clone(),
-                                        source_id: fingerprint.clone(),
-                                        target_id: item.target_id.clone(),
-                                        outcome: MemoryImportItemOutcome::Conflict,
-                                        conflict_code: Some(MemoryImportConflictCode::TargetIdCollision),
-                                        recorded_at_ms: memory_import_now_ms()?,
-                                    };
-                                    let saved = journal.record_memory_import_item(receipt).await?;
-                                    memory_receipts.insert(saved.source_id.clone(), saved);
-                                    journal.mark_memory_import_blocked(
+                        Err(error) => match self.memory.get(item.target_id.clone()).await? {
+                            Some(existing) if imported_record_matches(&existing, expected) => {
+                                let receipt = MemoryImportItemReceipt {
+                                    batch_id: batch_id.clone(),
+                                    source_id: fingerprint.clone(),
+                                    target_id: item.target_id.clone(),
+                                    outcome: MemoryImportItemOutcome::AlreadyPresent,
+                                    conflict_code: None,
+                                    recorded_at_ms: memory_import_now_ms()?,
+                                };
+                                let saved = journal.record_memory_import_item(receipt).await?;
+                                memory_receipts.insert(saved.source_id.clone(), saved);
+                            }
+                            Some(_) => {
+                                let receipt = MemoryImportItemReceipt {
+                                    batch_id: batch_id.clone(),
+                                    source_id: fingerprint.clone(),
+                                    target_id: item.target_id.clone(),
+                                    outcome: MemoryImportItemOutcome::Conflict,
+                                    conflict_code: Some(
+                                        MemoryImportConflictCode::TargetIdCollision,
+                                    ),
+                                    recorded_at_ms: memory_import_now_ms()?,
+                                };
+                                let saved = journal.record_memory_import_item(receipt).await?;
+                                memory_receipts.insert(saved.source_id.clone(), saved);
+                                journal
+                                    .mark_memory_import_blocked(
                                         batch_id.clone(),
                                         memory_import_now_ms()?,
                                         MemoryImportJournalErrorCode::TargetMismatch,
-                                    ).await?;
-                                    return Err(error).context("memory target collision; batch is blocked");
-                                }
-                                None => {
-                                    let _ = journal.mark_memory_import_interrupted(
+                                    )
+                                    .await?;
+                                return Err(error)
+                                    .context("memory target collision; batch is blocked");
+                            }
+                            None => {
+                                let _ = journal
+                                    .mark_memory_import_interrupted(
                                         batch_id.clone(),
                                         MemoryImportJournalErrorCode::StorageUnavailable,
-                                    ).await;
-                                    return Err(error).context("memory import failed; batch remains resumable");
-                                }
+                                    )
+                                    .await;
+                                return Err(error)
+                                    .context("memory import failed; batch remains resumable");
                             }
-                        }
+                        },
                     }
                 }
             }
@@ -1194,14 +1207,20 @@ impl MemoryInteroperabilityEngine {
 
                 if let Some(receipt) = previous {
                     if receipt.target_id != expected.id
-                        || !existing.is_some_and(|relation| imported_relation_matches(relation, &expected))
+                        || !existing
+                            .is_some_and(|relation| imported_relation_matches(relation, &expected))
                     {
-                        journal.mark_memory_import_blocked(
-                            batch_id.clone(),
-                            memory_import_now_ms()?,
-                            MemoryImportJournalErrorCode::RelationshipConflict,
-                        ).await?;
-                        bail!("relationship '{}' changed after receipt; batch is blocked", item.source_id);
+                        journal
+                            .mark_memory_import_blocked(
+                                batch_id.clone(),
+                                memory_import_now_ms()?,
+                                MemoryImportJournalErrorCode::RelationshipConflict,
+                            )
+                            .await?;
+                        bail!(
+                            "relationship '{}' changed after receipt; batch is blocked",
+                            item.source_id
+                        );
                     }
                     continue;
                 }
@@ -1219,15 +1238,23 @@ impl MemoryInteroperabilityEngine {
                         relationship_receipts.insert(saved.source_id.clone(), saved);
                         continue;
                     }
-                    journal.mark_memory_import_blocked(
-                        batch_id.clone(),
-                        memory_import_now_ms()?,
-                        MemoryImportJournalErrorCode::RelationshipConflict,
-                    ).await?;
-                    bail!("relationship '{}' conflicts with an existing row; batch is blocked", item.source_id);
+                    journal
+                        .mark_memory_import_blocked(
+                            batch_id.clone(),
+                            memory_import_now_ms()?,
+                            MemoryImportJournalErrorCode::RelationshipConflict,
+                        )
+                        .await?;
+                    bail!(
+                        "relationship '{}' conflicts with an existing row; batch is blocked",
+                        item.source_id
+                    );
                 }
 
-                match relation_store.create_memory_relation(expected.clone()).await {
+                match relation_store
+                    .create_memory_relation(expected.clone())
+                    .await
+                {
                     Ok(_) => {
                         let receipt = MemoryImportRelationshipReceipt {
                             batch_id: batch_id.clone(),
@@ -1243,7 +1270,10 @@ impl MemoryInteroperabilityEngine {
                         let retry = relation_store
                             .list_memory_relations(expected.source_id.clone())
                             .await?;
-                        if retry.iter().any(|relation| imported_relation_matches(relation, &expected)) {
+                        if retry
+                            .iter()
+                            .any(|relation| imported_relation_matches(relation, &expected))
+                        {
                             let receipt = MemoryImportRelationshipReceipt {
                                 batch_id: batch_id.clone(),
                                 source_id: fingerprint.clone(),
@@ -1254,18 +1284,24 @@ impl MemoryInteroperabilityEngine {
                             let saved = journal.record_memory_import_relationship(receipt).await?;
                             relationship_receipts.insert(saved.source_id.clone(), saved);
                         } else if retry.iter().any(|relation| relation.id == expected.id) {
-                            journal.mark_memory_import_blocked(
-                                batch_id.clone(),
-                                memory_import_now_ms()?,
-                                MemoryImportJournalErrorCode::RelationshipConflict,
-                            ).await?;
-                            return Err(error).context("relationship target mismatch; batch is blocked");
+                            journal
+                                .mark_memory_import_blocked(
+                                    batch_id.clone(),
+                                    memory_import_now_ms()?,
+                                    MemoryImportJournalErrorCode::RelationshipConflict,
+                                )
+                                .await?;
+                            return Err(error)
+                                .context("relationship target mismatch; batch is blocked");
                         } else {
-                            let _ = journal.mark_memory_import_interrupted(
-                                batch_id.clone(),
-                                MemoryImportJournalErrorCode::Interrupted,
-                            ).await;
-                            return Err(error).context("relationship import failed; batch remains resumable");
+                            let _ = journal
+                                .mark_memory_import_interrupted(
+                                    batch_id.clone(),
+                                    MemoryImportJournalErrorCode::Interrupted,
+                                )
+                                .await;
+                            return Err(error)
+                                .context("relationship import failed; batch remains resumable");
                         }
                     }
                 }
@@ -1312,8 +1348,12 @@ fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
     let mut canonical = bundle.clone();
     canonical.exporter = "astra-memory-interchange".to_owned();
     canonical.exported_at_ms = 0;
-    canonical.records.sort_by(|left, right| left.id.cmp(&right.id));
-    canonical.relationships.sort_by(|left, right| left.id.cmp(&right.id));
+    canonical
+        .records
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    canonical
+        .relationships
+        .sort_by(|left, right| left.id.cmp(&right.id));
     let json = canonical.to_json()?;
     let digest = Sha256::digest(json.as_bytes());
     let mut output = String::with_capacity(64);
