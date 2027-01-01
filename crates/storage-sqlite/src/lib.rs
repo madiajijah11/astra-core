@@ -1294,7 +1294,7 @@ async fn create_schema_v14(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         BEGIN
             SELECT RAISE(ABORT, 'memory source trust events are immutable');
         END
-        "#
+        "#,
     )
     .execute(&mut **transaction)
     .await
@@ -1307,7 +1307,7 @@ async fn create_schema_v14(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         BEGIN
             SELECT RAISE(ABORT, 'memory source trust events are immutable');
         END
-        "#
+        "#,
     )
     .execute(&mut **transaction)
     .await

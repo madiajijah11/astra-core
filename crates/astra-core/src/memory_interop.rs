@@ -585,10 +585,7 @@ impl MemoryInteroperabilityEngine {
     /// Require an explicitly trusted source before any import write. The
     /// constructor remains source-compatible for embedded callers; production
     /// entry points should always attach the host-owned governance registry.
-    pub fn with_source_governance(
-        mut self,
-        governance: MemorySourceGovernanceEngine,
-    ) -> Self {
+    pub fn with_source_governance(mut self, governance: MemorySourceGovernanceEngine) -> Self {
         self.source_governance = Some(governance);
         self
     }

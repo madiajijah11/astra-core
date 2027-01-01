@@ -64,7 +64,11 @@ impl MemorySourceRecord {
     pub fn validate(&self) -> Result<()> {
         validate_source_key(&self.source_key)?;
         validate_text(&self.label, "memory_source.label", MAX_SOURCE_LABEL_CHARS)?;
-        validate_text(&self.updated_by, "memory_source.updated_by", MAX_ACTOR_CHARS)?;
+        validate_text(
+            &self.updated_by,
+            "memory_source.updated_by",
+            MAX_ACTOR_CHARS,
+        )?;
         validate_text(
             &self.decision_reason,
             "memory_source.decision_reason",
@@ -95,7 +99,11 @@ pub struct MemorySourceTrustEvent {
 impl MemorySourceTrustEvent {
     pub fn validate(&self) -> Result<()> {
         validate_source_key(&self.source_key)?;
-        validate_text(&self.actor_id, "memory_source_event.actor_id", MAX_ACTOR_CHARS)?;
+        validate_text(
+            &self.actor_id,
+            "memory_source_event.actor_id",
+            MAX_ACTOR_CHARS,
+        )?;
         validate_text(&self.reason, "memory_source_event.reason", MAX_REASON_CHARS)?;
         if self.version == 0 || self.version > i64::MAX as u64 || self.changed_at_ms < 0 {
             bail!("memory_source_event version or timestamp is invalid");
@@ -248,10 +256,7 @@ impl MemorySourceGovernanceEngine {
         Ok(record)
     }
 
-    pub async fn list(
-        &self,
-        query: MemorySourceListQuery,
-    ) -> Result<Vec<MemorySourceRecord>> {
+    pub async fn list(&self, query: MemorySourceListQuery) -> Result<Vec<MemorySourceRecord>> {
         query.validate()?;
         let records = self.store.list_memory_sources(query).await?;
         for record in &records {
@@ -355,7 +360,14 @@ mod tests {
 
     #[test]
     fn source_keys_reject_paths_and_unsafe_values() {
-        for value in ["", " spaced ", "../vault", "C:\\vault", "vault:notes", "a\nb"] {
+        for value in [
+            "",
+            " spaced ",
+            "../vault",
+            "C:\\vault",
+            "vault:notes",
+            "a\nb",
+        ] {
             assert!(validate_source_key(value).is_err(), "accepted {value:?}");
         }
         assert!(validate_source_key("obsidian-main-vault").is_ok());

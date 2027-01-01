@@ -13,9 +13,7 @@ fn source_from_row(row: &SqliteRow) -> Result<MemorySourceRecord> {
     let record = MemorySourceRecord {
         source_key: row.try_get("source_key")?,
         label: row.try_get("label")?,
-        trust: MemorySourceTrust::from_db_str(
-            row.try_get::<String, _>("trust_status")?.as_str(),
-        )?,
+        trust: MemorySourceTrust::from_db_str(row.try_get::<String, _>("trust_status")?.as_str())?,
         registered_at_ms: row.try_get("registered_at_ms")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
         updated_by: row.try_get("updated_by")?,
@@ -35,9 +33,7 @@ fn event_from_row(row: &SqliteRow) -> Result<MemorySourceTrustEvent> {
         source_key: row.try_get("source_key")?,
         version: u64::try_from(row.try_get::<i64, _>("version")?)?,
         previous_trust,
-        trust: MemorySourceTrust::from_db_str(
-            row.try_get::<String, _>("trust_status")?.as_str(),
-        )?,
+        trust: MemorySourceTrust::from_db_str(row.try_get::<String, _>("trust_status")?.as_str())?,
         actor_id: row.try_get("actor_id")?,
         reason: row.try_get("reason")?,
         changed_at_ms: row.try_get("changed_at_ms")?,
@@ -117,10 +113,8 @@ impl MemorySourceGovernanceStore for SqliteSessionStore {
         query: MemorySourceListQuery,
     ) -> Result<Vec<MemorySourceRecord>> {
         query.validate()?;
-        let rows = sqlx::query(
-            "SELECT * FROM memory_sources ORDER BY source_key ASC LIMIT ?1",
-        )
-        .bind(i64::from(query.limit))
+        let rows = sqlx::query("SELECT * FROM memory_sources ORDER BY source_key ASC LIMIT ?1")
+            .bind(i64::from(query.limit))
         .fetch_all(&self.pool)
         .await
         .context("failed to list memory sources")?;
@@ -284,7 +278,10 @@ mod tests {
         }
     }
 
-    fn trust_request(expected_version: u64, trust: MemorySourceTrust) -> SetMemorySourceTrustRequest {
+    fn trust_request(
+        expected_version: u64,
+        trust: MemorySourceTrust,
+    ) -> SetMemorySourceTrustRequest {
         SetMemorySourceTrustRequest {
             source_key: "obsidian-main-vault".into(),
             expected_version,
@@ -304,7 +301,10 @@ mod tests {
         assert_eq!(source.trust, MemorySourceTrust::Untrusted);
         assert_eq!(source.version, 1);
 
-        assert!(governance.authorize_import(&source.source_key).await.is_err());
+        assert!(governance
+            .authorize_import(&source.source_key)
+            .await
+            .is_err());
         let events = governance
             .events(MemorySourceEventListQuery {
                 source_key: source.source_key.clone(),
@@ -330,14 +330,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(trusted.version, 2);
-        assert!(governance.authorize_import(&trusted.source_key).await.is_ok());
+        assert!(governance
+            .authorize_import(&trusted.source_key)
+            .await
+            .is_ok());
 
         let blocked = governance
             .set_trust(trust_request(2, MemorySourceTrust::Blocked))
             .await
             .unwrap();
         assert_eq!(blocked.version, 3);
-        assert!(governance.authorize_import(&blocked.source_key).await.is_err());
+        assert!(governance
+            .authorize_import(&blocked.source_key)
+            .await
+            .is_err());
         let events = governance
             .events(MemorySourceEventListQuery {
                 source_key: trusted.source_key,
@@ -387,10 +393,8 @@ mod tests {
         .await;
         assert!(update.is_err());
 
-        let delete = sqlx::query(
-            "DELETE FROM memory_source_trust_events WHERE source_key = ?1",
-        )
-        .bind("obsidian-main-vault")
+        let delete = sqlx::query("DELETE FROM memory_source_trust_events WHERE source_key = ?1")
+            .bind("obsidian-main-vault")
         .execute(&store.pool)
         .await;
         assert!(delete.is_err());

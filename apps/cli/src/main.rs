@@ -7,9 +7,8 @@ use astra_core::{
     MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
     MemorySourceGovernanceStore, MemorySourceListQuery, MemorySourceTrust, MemoryStore,
     MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
-    SetMemorySourceTrustRequest,
-    ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
-    MAX_MEMORY_INTERCHANGE_RECORDS,
+    SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
+    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use cap_primitives::fs::open_dir_nofollow;
@@ -489,7 +488,10 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             print_import_plan(&plan);
             let governance = memory_source_governance(store.clone());
             match governance.get(&source_key).await? {
-                Some(source) => println!("Source trust: {:?} (version={})", source.trust, source.version),
+                Some(source) => println!(
+                    "Source trust: {:?} (version={})",
+                    source.trust, source.version
+                ),
                 None => println!("Source trust: Unregistered (import apply will be denied)"),
             }
             println!("Preview only: no database writes were performed.");
@@ -623,7 +625,10 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             );
             store.close().await;
         }
-        MemoryCommands::Sources { database_path, limit } => {
+        MemoryCommands::Sources {
+            database_path,
+            limit,
+        } => {
             let store = open_store(&database_path).await?;
             let governance = memory_source_governance(store.clone());
             let sources = governance.list(MemorySourceListQuery { limit }).await?;
@@ -725,9 +730,7 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
     Ok(())
 }
 
-fn memory_source_governance(
-    store: Arc<SqliteSessionStore>,
-) -> MemorySourceGovernanceEngine {
+fn memory_source_governance(store: Arc<SqliteSessionStore>) -> MemorySourceGovernanceEngine {
     let governance_store: Arc<dyn MemorySourceGovernanceStore> = store;
     MemorySourceGovernanceEngine::new(governance_store)
 }
