@@ -10,10 +10,10 @@ use crate::{
     MemoryImportBatchStatus, MemoryImportConflictCode, MemoryImportItemOutcome,
     MemoryImportItemReceipt, MemoryImportJournalErrorCode, MemoryImportJournalStore,
     MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
-    MemoryImportRelationshipReceipt,
-    MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
-    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore,
-    MemoryStatus, NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
+    MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
+    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
+    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
+    MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -462,11 +462,7 @@ impl MemoryImportPlan {
         let mut expected_relationships = BTreeMap::new();
         let mut expected_skipped_relationships = 0_u32;
         for relation in &self.source_bundle.relationships {
-            match imported_relation_from_bundle(
-                relation,
-                &self.source_key,
-                &mapped_source_ids,
-            )? {
+            match imported_relation_from_bundle(relation, &self.source_key, &mapped_source_ids)? {
                 Some(expected) => {
                     expected_relationships.insert(expected.source_id.clone(), expected.relation);
                 }
@@ -1756,10 +1752,7 @@ mod tests {
     async fn import_plan_rejects_mutation_after_preview() {
         let (_, engine) = setup();
         let bundle = test_bundle();
-        let mut plan = engine
-            .plan_import(&bundle, import_target())
-            .await
-            .unwrap();
+        let mut plan = engine.plan_import(&bundle, import_target()).await.unwrap();
 
         plan.items[0]
             .memory
@@ -1769,17 +1762,11 @@ mod tests {
             .push_str(" modified");
         assert!(plan.validate().is_err());
 
-        let mut plan = engine
-            .plan_import(&bundle, import_target())
-            .await
-            .unwrap();
+        let mut plan = engine.plan_import(&bundle, import_target()).await.unwrap();
         plan.source_key = "different-vault".into();
         assert!(plan.validate().is_err());
 
-        let mut plan = engine
-            .plan_import(&bundle, import_target())
-            .await
-            .unwrap();
+        let mut plan = engine.plan_import(&bundle, import_target()).await.unwrap();
         plan.bundle_sha256 = "b".repeat(64);
         assert!(plan.validate().is_err());
     }
