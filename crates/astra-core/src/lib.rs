@@ -8,6 +8,7 @@ pub mod deduplication;
 pub mod embeddings;
 pub mod events;
 pub mod memory;
+pub mod memory_context;
 pub mod memory_maintenance;
 pub mod memory_relations;
 pub mod memory_review;
@@ -109,6 +110,10 @@ pub use consolidation_workflow::{
 };
 
 pub use memory::{MemoryScanQuery, MemoryScanStore};
+pub use memory_context::{
+    HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContext, MemoryContextConfig,
+    MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS, MAX_MEMORY_CONTEXT_TOKENS,
+};
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,
     MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceRunReport,

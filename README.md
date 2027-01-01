@@ -484,3 +484,19 @@ by default. The SQLite candidate source performs bounded lexical retrieval and
 submits proposals to the review queue. It does not mutate active memories.
 Semantic candidate retrieval, reviewer authentication, and review HTTP routes
 remain outside this milestone.
+
+
+### Agent Memory Context — Milestone 2D.6
+
+ConversationService can optionally recall a bounded set of active, unexpired
+memories for the session's fixed agent and inject them as a separate system
+message. The default is six memories, a 1,200 estimated-token budget, and no
+Shared namespace inclusion. Memory records are framed as untrusted reference
+data. The current estimator is provider-neutral and approximate rather than an
+exact model tokenizer.
+
+Memory writes are host-only. A separate write gate checks the exact agent
+namespace, Shared-write opt-in, and provenance allowlist. The default gate
+denies all writes; model-directed writes and automatic conversation extraction
+are not enabled. See
+`docs/specification/milestone-2d6-agent-conversation-integration.md`.

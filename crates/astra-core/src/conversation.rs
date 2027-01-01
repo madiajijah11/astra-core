@@ -7,7 +7,8 @@ use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
     CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
-    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, MessageId, MessageRole,
+    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, HostMemoryWriteGate,
+    HostMemoryWriteRequest, MemoryContextEngine, MemoryRecord, MessageId, MessageRole,
     ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus, ToolEngine,
     ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
@@ -130,6 +131,8 @@ pub type ConversationEventStream =
 pub struct ConversationService {
     engine: Arc<AgentEngine>,
     tool_use: Option<Arc<AgentToolUseService>>,
+    memory_context: Option<Arc<MemoryContextEngine>>,
+    memory_write_gate: Option<Arc<HostMemoryWriteGate>>,
     store: Arc<dyn ConversationTurnStore>,
     config: ConversationServiceConfig,
     active_sessions: Arc<Mutex<HashSet<SessionId>>>,
@@ -164,6 +167,8 @@ impl ConversationService {
         Ok(Self {
             engine,
             tool_use: None,
+            memory_context: None,
+            memory_write_gate: None,
             store,
             config,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
@@ -190,6 +195,45 @@ impl ConversationService {
         let mut service = Self::with_config(engine, store, config)?;
         service.tool_use = Some(tool_use);
         Ok(service)
+    }
+
+    /// Enable bounded, host-scoped memory recall for agent and conversation context.
+    pub fn with_memory_context(mut self, memory_context: Arc<MemoryContextEngine>) -> Self {
+        self.memory_context = Some(memory_context);
+        self
+    }
+
+    /// Enable explicit host-originated memory writes. Model/tool calls do not use this gate.
+    pub fn with_memory_write_gate(mut self, write_gate: Arc<HostMemoryWriteGate>) -> Self {
+        self.memory_write_gate = Some(write_gate);
+        self
+    }
+
+    /// Persist a memory through the configured host write policy.
+    pub async fn remember_from_host(
+        &self,
+        request: HostMemoryWriteRequest,
+    ) -> Result<MemoryRecord> {
+        let gate = self
+            .memory_write_gate
+            .as_ref()
+            .context("host memory write gate is not configured")?;
+        gate.remember_from_host(request).await
+    }
+
+    async fn build_memory_context(
+        &self,
+        agent_id: &str,
+        input: &str,
+        as_of_ms: i64,
+    ) -> Result<Option<String>> {
+        let Some(memory_context) = &self.memory_context else {
+            return Ok(None);
+        };
+        Ok(memory_context
+            .build_for_agent(agent_id.to_owned(), input, as_of_ms)
+            .await?
+            .map(|context| context.system_message))
     }
 
     fn reserve_session(&self, session_id: &SessionId) -> Result<ActiveSessionGuard> {
@@ -305,27 +349,47 @@ impl ConversationService {
             .await
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
+        let memory_context = match self
+            .build_memory_context(&session.agent_id, &request.input, turn.created_at_ms)
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                self.fail_pending_turn(&turn, &lease, "agent_execution_failed")
+                    .await
+                    .context(
+                        "memory recall failed and its pending turn could not be marked failed",
+                    )?;
+                return Err(error).context("failed to build bounded agent memory context");
+            }
+        };
 
         let execution_result = if let Some(tool_use) = &self.tool_use {
             tool_use
-                .run(AgentToolUseRequest {
-                    agent_id: session.agent_id.clone(),
-                    execution_scope: request.turn_id.as_str().to_owned(),
-                    history,
-                    input: request.input,
-                    session_id: Some(session.id.clone()),
-                    turn_id: Some(turn.id.clone()),
-                    fencing_token: Some(lease.fencing_token),
-                })
+                .run_with_system_context(
+                    AgentToolUseRequest {
+                        agent_id: session.agent_id.clone(),
+                        execution_scope: request.turn_id.as_str().to_owned(),
+                        history,
+                        input: request.input,
+                        session_id: Some(session.id.clone()),
+                        turn_id: Some(turn.id.clone()),
+                        fencing_token: Some(lease.fencing_token),
+                    },
+                    memory_context.clone(),
+                )
                 .await
                 .map(|result| result.execution)
         } else {
             self.engine
-                .run_with_history(AgentRunHistoryRequest {
-                    agent_id: session.agent_id,
-                    history,
-                    input: request.input,
-                })
+                .run_with_history_and_system_context(
+                    AgentRunHistoryRequest {
+                        agent_id: session.agent_id,
+                        history,
+                        input: request.input,
+                    },
+                    memory_context,
+                )
                 .await
         };
 
@@ -462,21 +526,38 @@ impl ConversationService {
             .await
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
+        let memory_context = match self
+            .build_memory_context(&session.agent_id, &request.input, turn.created_at_ms)
+            .await
+        {
+            Ok(context) => context,
+            Err(error) => {
+                self.fail_pending_turn(&turn, &lease, "stream_execution_failed")
+                    .await
+                    .context(
+                        "memory recall failed and its streaming turn could not be marked failed",
+                    )?;
+                return Err(error).context("failed to build bounded streaming memory context");
+            }
+        };
 
         let provider_events: ConversationExecutionEventStream = if let Some(tool_use) =
             &self.tool_use
         {
             let execution_scope = request.turn_id.as_str().to_owned();
             let tool_stream = match tool_use
-                .run_stream(AgentToolUseRequest {
-                    agent_id: session.agent_id.clone(),
-                    execution_scope,
-                    history,
-                    input: request.input.clone(),
-                    session_id: Some(session.id.clone()),
-                    turn_id: Some(turn.id.clone()),
-                    fencing_token: Some(lease.fencing_token),
-                })
+                .run_stream_with_system_context(
+                    AgentToolUseRequest {
+                        agent_id: session.agent_id.clone(),
+                        execution_scope,
+                        history,
+                        input: request.input.clone(),
+                        session_id: Some(session.id.clone()),
+                        turn_id: Some(turn.id.clone()),
+                        fencing_token: Some(lease.fencing_token),
+                    },
+                    memory_context.clone(),
+                )
                 .await
             {
                 Ok(stream) => stream,
@@ -498,11 +579,14 @@ impl ConversationService {
         } else {
             let model_stream = match self
                 .engine
-                .run_stream_with_history(AgentRunHistoryRequest {
-                    agent_id: session.agent_id.clone(),
-                    history,
-                    input: request.input.clone(),
-                })
+                .run_stream_with_history_and_system_context(
+                    AgentRunHistoryRequest {
+                        agent_id: session.agent_id.clone(),
+                        history,
+                        input: request.input.clone(),
+                    },
+                    memory_context,
+                )
                 .await
             {
                 Ok(stream) => stream,

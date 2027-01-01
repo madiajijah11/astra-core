@@ -257,6 +257,15 @@ impl AgentToolUseService {
     }
 
     pub async fn run(&self, request: AgentToolUseRequest) -> Result<AgentToolUseResponse> {
+        self.run_with_system_context(request, None).await
+    }
+
+    /// Execute bounded model/tool/model orchestration with trusted host context.
+    pub async fn run_with_system_context(
+        &self,
+        request: AgentToolUseRequest,
+        system_context: Option<String>,
+    ) -> Result<AgentToolUseResponse> {
         request.validate()?;
         let history_request = request.to_history_request();
         history_request.validate()?;
@@ -269,7 +278,7 @@ impl AgentToolUseService {
 
         tokio::time::timeout(
             Duration::from_secs(timeout_seconds),
-            self.run_inner(request, history_request),
+            self.run_inner(request, history_request, system_context),
         )
         .await
         .with_context(|| {
@@ -288,6 +297,15 @@ impl AgentToolUseService {
     pub async fn run_stream(
         &self,
         request: AgentToolUseRequest,
+    ) -> Result<AgentToolUseEventStream> {
+        self.run_stream_with_system_context(request, None).await
+    }
+
+    /// Stream bounded orchestration with trusted host-supplied system context.
+    pub async fn run_stream_with_system_context(
+        &self,
+        request: AgentToolUseRequest,
+        system_context: Option<String>,
     ) -> Result<AgentToolUseEventStream> {
         request.validate()?;
         let history_request = request.to_history_request();
@@ -405,6 +423,7 @@ impl AgentToolUseService {
         let tools_for_stream = model_tools;
         let aliases_for_stream = alias_to_definition;
         let checkpoints_for_stream = checkpoints;
+        let system_context_for_stream = system_context;
         let route = self.engine.agent_model_route(&request.agent_id).await?;
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
@@ -540,6 +559,7 @@ impl AgentToolUseService {
                         history_for_stream.clone(),
                         tools_for_stream.clone(),
                         exchanges.clone(),
+                        system_context_for_stream.as_deref(),
                     ),
                 )
                 .await;
@@ -817,6 +837,7 @@ impl AgentToolUseService {
         &self,
         request: AgentToolUseRequest,
         history_request: AgentRunHistoryRequest,
+        system_context: Option<String>,
     ) -> Result<AgentToolUseResponse> {
         let started = Instant::now();
 
@@ -859,6 +880,7 @@ impl AgentToolUseService {
                     history_request.clone(),
                     model_tools.clone(),
                     exchanges.clone(),
+                    system_context.as_deref(),
                 )
                 .await
                 .context("agent model generation failed during tool orchestration")?;
@@ -1292,6 +1314,59 @@ mod tests {
             turn_id: None,
             fencing_token: None,
         }
+    }
+
+    #[tokio::test]
+    async fn host_system_context_is_preserved_across_tool_model_rounds() {
+        let (service, provider, _calls) = setup(
+            vec![
+                tool_response(vec![tool_call("context-call-1", "astra_tool_0")]),
+                final_response("Astra context was used."),
+            ],
+            true,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        service
+            .run_with_system_context(request(), Some("Trusted memory context".into()))
+            .await
+            .expect("tool-use run with host context");
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        for model_request in requests.iter() {
+            assert_eq!(model_request.messages[0].role, crate::MessageRole::System);
+            assert_eq!(model_request.messages[1].role, crate::MessageRole::System);
+            assert_eq!(model_request.messages[1].content, "Trusted memory context");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_system_context_is_forwarded_to_streaming_tool_model_step() {
+        let (service, provider, _calls) = setup_streaming(
+            vec![vec![
+                ModelStreamEvent::TextDelta("Streaming response.".into()),
+                stream_completed(FinishReason::Stop),
+            ]],
+            false,
+            ToolExecutionClass::ReadOnly,
+        )
+        .await;
+
+        let mut stream = service
+            .run_stream_with_system_context(request(), Some("Streaming memory context".into()))
+            .await
+            .expect("stream startup");
+        while let Some(event) = stream.next().await {
+            event.expect("stream execution");
+        }
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].messages[0].role, crate::MessageRole::System);
+        assert_eq!(requests[0].messages[1].role, crate::MessageRole::System);
+        assert_eq!(requests[0].messages[1].content, "Streaming memory context");
     }
 
     #[tokio::test]

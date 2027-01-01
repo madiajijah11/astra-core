@@ -423,12 +423,14 @@ impl AgentEngine {
         request: AgentRunHistoryRequest,
         tools: Vec<ModelToolDefinition>,
         tool_exchanges: Vec<ModelToolExchange>,
+        system_context: Option<&str>,
     ) -> Result<AgentToolModelStep> {
         request.validate()?;
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
         let provider_id = provider.provider_id().to_owned();
         let model = profile.model.model.clone();
         let mut model_request = Self::build_model_request(&profile, request.input);
+        Self::append_system_context(&mut model_request, system_context);
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
@@ -488,6 +490,19 @@ impl AgentEngine {
         }
     }
 
+    fn append_system_context(model_request: &mut ModelRequest, system_context: Option<&str>) {
+        let Some(context) = system_context.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        model_request.messages.insert(
+            1,
+            ModelMessage {
+                role: MessageRole::System,
+                content: context.to_owned(),
+            },
+        );
+    }
+
     /// Execute one user input and collect the complete assistant response.
     pub async fn run(&self, request: AgentRunRequest) -> Result<AgentRunResult> {
         self.run_with_history(AgentRunHistoryRequest {
@@ -503,12 +518,23 @@ impl AgentEngine {
         &self,
         request: AgentRunHistoryRequest,
     ) -> Result<AgentRunResult> {
+        self.run_with_history_and_system_context(request, None)
+            .await
+    }
+
+    /// Execute with an optional trusted host-supplied system context.
+    pub async fn run_with_history_and_system_context(
+        &self,
+        request: AgentRunHistoryRequest,
+        system_context: Option<String>,
+    ) -> Result<AgentRunResult> {
         request.validate()?;
 
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
         let provider_id = provider.provider_id().to_owned();
         let model = profile.model.model.clone();
         let mut model_request = Self::build_model_request(&profile, request.input);
+        Self::append_system_context(&mut model_request, system_context.as_deref());
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
@@ -565,6 +591,16 @@ impl AgentEngine {
         &self,
         request: AgentRunHistoryRequest,
     ) -> Result<ModelEventStream> {
+        self.run_stream_with_history_and_system_context(request, None)
+            .await
+    }
+
+    /// Stream an execution with an optional trusted host-supplied system context.
+    pub async fn run_stream_with_history_and_system_context(
+        &self,
+        request: AgentRunHistoryRequest,
+        system_context: Option<String>,
+    ) -> Result<ModelEventStream> {
         request.validate()?;
 
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
@@ -575,6 +611,7 @@ impl AgentEngine {
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
         let mut model_request = Self::build_model_request(&profile, request.input);
+        Self::append_system_context(&mut model_request, system_context.as_deref());
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
@@ -617,6 +654,7 @@ impl AgentEngine {
         request: AgentRunHistoryRequest,
         tools: Vec<ModelToolDefinition>,
         tool_exchanges: Vec<ModelToolExchange>,
+        system_context: Option<&str>,
     ) -> Result<ModelEventStream> {
         request.validate()?;
         let (profile, provider) = self.resolve_agent(&request.agent_id).await?;
@@ -627,6 +665,7 @@ impl AgentEngine {
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
         let mut model_request = Self::build_model_request(&profile, request.input);
+        Self::append_system_context(&mut model_request, system_context);
         if !request.history.is_empty() {
             let current_input = model_request
                 .messages
@@ -1068,5 +1107,47 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("execution timeout"));
+    }
+
+    #[tokio::test]
+    async fn host_system_context_is_inserted_after_profile_prompt_before_history() {
+        let engine = AgentEngine::new();
+        let provider = Arc::new(MockProvider {
+            requests: Mutex::new(Vec::new()),
+        });
+        engine.register_provider(provider.clone()).await.unwrap();
+        engine.register_agent(test_profile()).await.unwrap();
+
+        engine
+            .run_with_history_and_system_context(
+                AgentRunHistoryRequest {
+                    agent_id: "assistant".into(),
+                    history: vec![
+                        ModelMessage {
+                            role: MessageRole::User,
+                            content: "Earlier question".into(),
+                        },
+                        ModelMessage {
+                            role: MessageRole::Assistant,
+                            content: "Earlier answer".into(),
+                        },
+                    ],
+                    input: "Current question".into(),
+                },
+                Some("Bounded memory reference".into()),
+            )
+            .await
+            .unwrap();
+
+        let requests = provider.requests.lock().await;
+        let messages = &requests[0].messages;
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, MessageRole::System);
+        assert_eq!(messages[0].content, "You are a helpful test agent.");
+        assert_eq!(messages[1].role, MessageRole::System);
+        assert_eq!(messages[1].content, "Bounded memory reference");
+        assert_eq!(messages[2].content, "Earlier question");
+        assert_eq!(messages[3].content, "Earlier answer");
+        assert_eq!(messages[4].content, "Current question");
     }
 }
