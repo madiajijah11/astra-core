@@ -9,6 +9,7 @@ pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod memory_context;
+pub mod memory_governance;
 pub mod memory_import_journal;
 pub mod memory_interop;
 pub mod memory_maintenance;
@@ -130,6 +131,13 @@ pub use memory_interop::{
     MemoryInteroperabilityEngine, ObsidianMemoryNote, MAX_MEMORY_INTERCHANGE_BYTES,
     MAX_MEMORY_INTERCHANGE_RECORDS, MAX_MEMORY_INTERCHANGE_RELATIONS,
     MEMORY_INTERCHANGE_FORMAT_VERSION,
+};
+
+pub use memory_governance::{
+    MemorySourceEventListQuery, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
+    MemorySourceListQuery, MemorySourceRecord, MemorySourceTrust, MemorySourceTrustEvent,
+    RegisterMemorySourceRequest, SetMemorySourceTrustRequest, MAX_MEMORY_SOURCE_EVENTS,
+    MAX_MEMORY_SOURCE_RESULTS,
 };
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,

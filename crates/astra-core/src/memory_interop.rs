@@ -12,8 +12,8 @@ use crate::{
     MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
     MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
     MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
-    MAX_MEMORY_CONTENT_BYTES,
+    MemoryScanQuery, MemoryScanStore, MemorySourceGovernanceEngine, MemoryStatus, NewMemory,
+    NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -553,6 +553,7 @@ pub struct MemoryInteroperabilityEngine {
     relation_store: Option<std::sync::Arc<dyn MemoryRelationStore>>,
     write_gate: HostMemoryWriteGate,
     import_journal: Option<std::sync::Arc<dyn MemoryImportJournalStore>>,
+    source_governance: Option<MemorySourceGovernanceEngine>,
 }
 
 impl MemoryInteroperabilityEngine {
@@ -568,6 +569,7 @@ impl MemoryInteroperabilityEngine {
             relation_store,
             write_gate,
             import_journal: None,
+            source_governance: None,
         }
     }
 
@@ -577,6 +579,13 @@ impl MemoryInteroperabilityEngine {
         journal: std::sync::Arc<dyn MemoryImportJournalStore>,
     ) -> Self {
         self.import_journal = Some(journal);
+        self
+    }
+
+    /// Attach the host-owned trust registry required for every import write.
+    /// Import fails closed when no registry is configured.
+    pub fn with_source_governance(mut self, governance: MemorySourceGovernanceEngine) -> Self {
+        self.source_governance = Some(governance);
         self
     }
 
@@ -850,6 +859,11 @@ impl MemoryInteroperabilityEngine {
     /// relationship IDs are deterministic and exact creates are idempotent.
     pub async fn apply_import_plan(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
         plan.validate()?;
+        let governance = self
+            .source_governance
+            .as_ref()
+            .context("memory source governance must be configured before import")?;
+        governance.authorize_import(&plan.source_key).await?;
         if let Some(journal) = &self.import_journal {
             return self
                 .apply_import_plan_journaled(plan, journal.as_ref())
@@ -1579,8 +1593,62 @@ fn parse_frontmatter<T: DeserializeOwned>(fields: &BTreeMap<&str, &str>, key: &s
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InMemoryMemoryStore, MemoryStore, MemoryWritePolicy};
+    use crate::{
+        InMemoryMemoryStore, MemorySourceEventListQuery, MemorySourceGovernanceStore,
+        MemorySourceListQuery, MemorySourceRecord, MemorySourceTrust, MemorySourceTrustEvent,
+        MemoryStore, MemoryWritePolicy, RegisterMemorySourceRequest, SetMemorySourceTrustRequest,
+    };
+    use anyhow::{bail, Result};
     use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct FixedTrustSourceStore {
+        trust: MemorySourceTrust,
+    }
+
+    #[async_trait::async_trait]
+    impl MemorySourceGovernanceStore for FixedTrustSourceStore {
+        async fn register_memory_source(
+            &self,
+            _request: RegisterMemorySourceRequest,
+        ) -> Result<MemorySourceRecord> {
+            bail!("unused test operation")
+        }
+
+        async fn get_memory_source(&self, source_key: &str) -> Result<Option<MemorySourceRecord>> {
+            Ok(Some(MemorySourceRecord {
+                source_key: source_key.to_owned(),
+                label: "test source".into(),
+                trust: self.trust,
+                registered_at_ms: 0,
+                updated_at_ms: 0,
+                updated_by: "test-operator".into(),
+                decision_reason: "fixed test trust state".into(),
+                version: 1,
+            }))
+        }
+
+        async fn list_memory_sources(
+            &self,
+            _query: MemorySourceListQuery,
+        ) -> Result<Vec<MemorySourceRecord>> {
+            bail!("unused test operation")
+        }
+
+        async fn set_memory_source_trust(
+            &self,
+            _request: SetMemorySourceTrustRequest,
+        ) -> Result<MemorySourceRecord> {
+            bail!("unused test operation")
+        }
+
+        async fn list_memory_source_events(
+            &self,
+            _query: MemorySourceEventListQuery,
+        ) -> Result<Vec<MemorySourceTrustEvent>> {
+            bail!("unused test operation")
+        }
+    }
 
     fn test_record(id: &str, content: &str) -> MemoryRecord {
         NewMemory {
@@ -1604,6 +1672,12 @@ mod tests {
     }
 
     fn setup() -> (Arc<InMemoryMemoryStore>, MemoryInteroperabilityEngine) {
+        setup_with_trust(Some(MemorySourceTrust::Trusted))
+    }
+
+    fn setup_with_trust(
+        trust: Option<MemorySourceTrust>,
+    ) -> (Arc<InMemoryMemoryStore>, MemoryInteroperabilityEngine) {
         let store = Arc::new(InMemoryMemoryStore::new());
         let memory = MemoryEngine::new(store.clone());
         let gate = HostMemoryWriteGate::new(
@@ -1614,7 +1688,12 @@ mod tests {
                 allowed_origins: vec![MemoryOrigin::Imported],
             },
         );
-        let engine = MemoryInteroperabilityEngine::new(memory, store.clone(), None, gate);
+        let mut engine = MemoryInteroperabilityEngine::new(memory, store.clone(), None, gate);
+        if let Some(trust) = trust {
+            let source_store: Arc<dyn MemorySourceGovernanceStore> =
+                Arc::new(FixedTrustSourceStore { trust });
+            engine = engine.with_source_governance(MemorySourceGovernanceEngine::new(source_store));
+        }
         (store, engine)
     }
 
@@ -1768,6 +1847,34 @@ mod tests {
         let mut plan = engine.plan_import(&bundle, import_target()).await.unwrap();
         plan.bundle_sha256 = "b".repeat(64);
         assert!(plan.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn import_fails_closed_when_source_governance_is_not_configured() {
+        let (store, engine) = setup_with_trust(None);
+        let plan = engine
+            .plan_import(&test_bundle(), import_target())
+            .await
+            .unwrap();
+        let target_id = plan.items[0].target_id.clone();
+
+        assert!(engine.apply_import_plan(plan).await.is_err());
+        assert!(store.get_memory(target_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn import_rejects_untrusted_or_blocked_sources_before_writes() {
+        for trust in [MemorySourceTrust::Untrusted, MemorySourceTrust::Blocked] {
+            let (store, engine) = setup_with_trust(Some(trust));
+            let plan = engine
+                .plan_import(&test_bundle(), import_target())
+                .await
+                .unwrap();
+            let target_id = plan.items[0].target_id.clone();
+
+            assert!(engine.apply_import_plan(plan).await.is_err());
+            assert!(store.get_memory(target_id).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]

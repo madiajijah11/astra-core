@@ -473,3 +473,27 @@ mismatched existing rows are conflicts and abort before writes. Shared import
 requires explicit gate authorization. The CLI rejects filesystem symlinks,
 uses safe generated note names, refuses file overwrites, and requires an
 explicit confirmation flag for import.
+
+
+## Memory source governance — Milestone 2D.9
+
+A source key is a logical host-defined identity, never a filesystem path.
+Sources are registered as Untrusted. A host operator must explicitly promote
+the source to Trusted using an optimistic version and a required reason before
+the CLI import path will authorize it. Blocked and unregistered sources are
+denied. Trust transitions are appended to an immutable SQLite audit history
+in the same transaction as the current source state.
+
+Source trust is an integration authorization, not a factual rating. Imported
+records retain Imported provenance, and source trust never increases memory
+confidence or importance. The governance check runs before import-journal
+creation and before any memory or relationship write. Preview remains
+read-only so operators can inspect an untrusted source before approving it.
+Existing write gates, host-selected namespaces, explicit confirmation,
+insert-only conflict behavior, and import recovery remain in force.
+
+
+Import capability is fail-closed when source governance is absent. A host may
+still construct an interoperability engine for export and preview, but apply
+requires an attached host-owned trust registry and an explicitly Trusted source.
+There is no implicit trust bypass in the normal engine API.
