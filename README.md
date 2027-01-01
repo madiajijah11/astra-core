@@ -521,3 +521,23 @@ Archived/expired memory replay, automatic merge, bidirectional sync, watchers,
 arbitrary Markdown conventions, and runtime dependencies on external stores
 remain out of scope. See
 docs/specification/milestone-2d7-memory-interoperability.md.
+
+### Memory Import Journal & Recovery — Milestone 2D.8
+
+Explicit CLI imports are journaled in the same SQLite database as native
+memories. The journal stores source/scope metadata and immutable per-record and
+per-relationship receipts, never memory content or raw external source IDs.
+Receipt identifiers are SHA-256 fingerprints. Repeating the same import
+resumes its existing batch; an exact completed batch returns its prior result,
+while changed target data blocks further writes rather than overwriting it.
+
+Inspect import history and one batch:
+
+```powershell
+cargo run -p astra-cli -- memory import-batches --database-path .\data\astra.sqlite --source-key obsidian-main-vault --limit 20
+cargo run -p astra-cli -- memory import-batch --database-path .\data\astra.sqlite --batch-id imp-<64-hex-digest>
+```
+
+The journal uses SQLite schema version 13 and can be disabled by hosts that
+construct the interoperability engine without a journal adapter. See
+docs/specification/milestone-2d8-memory-import-journal.md.

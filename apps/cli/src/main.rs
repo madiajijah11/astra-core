@@ -1,11 +1,12 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
-    MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
-    MemoryInterchangeBundle, MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin,
-    MemoryRelationStore, MemoryScanStore, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote,
-    PendingTurnQuery, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
-    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
+    MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportBatchId,
+    MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
+    MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin, MemoryRelationStore,
+    MemoryScanStore, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
+    ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
+    MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use cap_primitives::fs::open_dir_nofollow;
@@ -158,6 +159,22 @@ enum MemoryCommands {
         /// Required before any memory or relationship is written.
         #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
         confirm: bool,
+    },
+    /// List durable import batches without displaying imported memory content.
+    ImportBatches {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Inspect one import batch and its immutable item receipts.
+    ImportBatch {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        batch_id: String,
     },
 }
 
@@ -409,6 +426,106 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             println!("Preview only: no database writes were performed.");
             store.close().await;
         }
+        MemoryCommands::ImportBatches {
+            database_path,
+            source_key,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let batches = store
+                .list_memory_import_batches(MemoryImportListQuery {
+                    source_key,
+                    namespace: None,
+                    limit,
+                })
+                .await?;
+            if batches.is_empty() {
+                println!("No memory import batches found.");
+            }
+            for batch in batches {
+                println!(
+                    "batch={} status={:?} source={} agent={} namespace={:?} format_version={} bundle_sha256={}",
+                    batch.manifest.id,
+                    batch.status,
+                    batch.manifest.source_key,
+                    batch.manifest.agent_id,
+                    batch.manifest.namespace,
+                    batch.manifest.format_version,
+                    batch.manifest.bundle_sha256
+                );
+                println!(
+                    "  memories: created={} already_present={} conflicts={} expected={}",
+                    batch.created_count,
+                    batch.already_present_count,
+                    batch.conflict_count,
+                    batch.manifest.expected_memory_count
+                );
+                println!(
+                    "  relationships: created={} already_present={} expected={} started_at_ms={} completed_at_ms={:?} last_error={:?}",
+                    batch.relationships_created_count,
+                    batch.relationships_already_present_count,
+                    batch.manifest.expected_relationship_count,
+                    batch.manifest.started_at_ms,
+                    batch.completed_at_ms,
+                    batch.last_error_code
+                );
+            }
+            store.close().await;
+        }
+        MemoryCommands::ImportBatch {
+            database_path,
+            batch_id,
+        } => {
+            let id = MemoryImportBatchId::new(batch_id)?;
+            let store = open_store(&database_path).await?;
+            let details = store
+                .get_memory_import_details(id.clone())
+                .await?
+                .with_context(|| format!("memory import batch '{}' does not exist", id))?;
+            let batch = details.batch;
+            println!(
+                "batch={} status={:?} source={} agent={} namespace={:?}",
+                batch.manifest.id,
+                batch.status,
+                batch.manifest.source_key,
+                batch.manifest.agent_id,
+                batch.manifest.namespace
+            );
+            println!(
+                "bundle_sha256={} format_version={} started_at_ms={} completed_at_ms={:?} last_error={:?}",
+                batch.manifest.bundle_sha256,
+                batch.manifest.format_version,
+                batch.manifest.started_at_ms,
+                batch.completed_at_ms,
+                batch.last_error_code
+            );
+            println!(
+                "memory receipts: created={} already_present={} conflicts={} expected={}",
+                batch.created_count,
+                batch.already_present_count,
+                batch.conflict_count,
+                batch.manifest.expected_memory_count
+            );
+            println!(
+                "relationship receipts: created={} already_present={} expected={}",
+                batch.relationships_created_count,
+                batch.relationships_already_present_count,
+                batch.manifest.expected_relationship_count
+            );
+            for receipt in details.memory_items {
+                println!(
+                    "  memory source_id={} target_id={} outcome={:?} conflict={:?}",
+                    receipt.source_id, receipt.target_id, receipt.outcome, receipt.conflict_code
+                );
+            }
+            for receipt in details.relationships {
+                println!(
+                    "  relationship source_id={} target_id={} outcome={:?}",
+                    receipt.source_id, receipt.target_id, receipt.outcome
+                );
+            }
+            store.close().await;
+        }
         MemoryCommands::Import {
             database_path,
             format,
@@ -427,12 +544,6 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             let target = import_target(source_key, agent_id, target_shared)?;
             let plan = interop.plan_import(&bundle, target).await?;
             print_import_plan(&plan);
-            if plan.conflict_count() > 0 {
-                bail!(
-                    "import has {} conflicts; resolve them and preview again before applying",
-                    plan.conflict_count()
-                );
-            }
             let report = interop.apply_import_plan(plan).await?;
             println!(
                 "Import complete: created={}, already_present={}, relationships_applied={}, relationships_skipped={}",
@@ -463,7 +574,9 @@ fn build_interoperability_engine(
             allowed_origins: vec![MemoryOrigin::Imported],
         },
     );
+    let journal: Arc<dyn MemoryImportJournalStore> = store;
     MemoryInteroperabilityEngine::new(memory, scan_store, Some(relation_store), write_gate)
+        .with_import_journal(journal)
 }
 
 fn import_target(

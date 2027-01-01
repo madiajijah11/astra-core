@@ -3,12 +3,14 @@
 use crate::{MemoryId, MemoryRecord};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 const MAX_RELATION_ID_BYTES: usize = 128;
 
 /// Stable identifier for one memory relationship.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct MemoryRelationId(String);
 
 impl MemoryRelationId {
