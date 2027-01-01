@@ -7,13 +7,12 @@
 
 use crate::{
     AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId,
-    MemoryImportBatchStatus, MemoryImportConflictCode,
-    MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
-    MemoryImportJournalStore, MemoryImportManifest, MemoryImportRelationshipOutcome,
-    MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
-    MAX_MEMORY_CONTENT_BYTES,
+    MemoryImportBatchStatus, MemoryImportConflictCode, MemoryImportItemOutcome,
+    MemoryImportItemReceipt, MemoryImportJournalErrorCode, MemoryImportJournalStore,
+    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
+    MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
+    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore,
+    MemoryStatus, NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
