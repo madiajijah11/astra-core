@@ -538,3 +538,29 @@ same SQLite transaction. Stale memories are rejected. Archived content is not
 purged, and relationships are not deleted. Schema v16 holds current retention
 policies, append-only policy events, immutable case snapshots, and immutable
 per-item decisions.
+
+
+## Memory lifecycle automation — Milestone 2D.12
+
+The lifecycle automation phase is composed into the existing durable
+MemoryMaintenanceScheduler. It shares the parent schedule, runtime-managed
+worker, SQLite store, lease, and fencing token. It does not spawn another
+scheduler. Automation starts only when explicitly enabled in
+`memory_maintenance.lifecycle_automation_enabled`.
+
+Each parent run scans registered sources in stable order. A Blocked source may
+open a source-blocked review; other registered sources may open retention-due
+reviews when their policies define an age window. Previously reviewed source
+fingerprints are excluded from later cases. Cases contain metadata only.
+
+A run-keyed checkpoint persists the source cursor and counters. The lease and
+fencing token are verified on checkpoint writes and reminder enqueue. A retry
+resumes from the last completed source. Deterministic case and reminder IDs
+make interrupted retries idempotent.
+
+Pending cases enqueue one durable reminder per case/window. Reminder and
+acknowledgement rows are immutable. Acknowledging a reminder only means the
+operator saw it; it does not resolve the lifecycle review. No external
+notification transport is invoked, and no memory is automatically retained,
+archived, or deleted. SQLite schema v17 owns the automation checkpoint and
+outbox.

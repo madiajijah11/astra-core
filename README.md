@@ -610,3 +610,38 @@ cargo run -p astra-cli -- memory decide-source-lifecycle-item --database-path .\
 SQLite schema v16 adds source retention policies, audit events, immutable
 lifecycle case snapshots, and per-memory lifecycle decisions. See
 docs/specification/milestone-2d11-memory-lifecycle-governance.md.
+
+
+### Memory Lifecycle Automation — Milestone 2D.12
+
+Lifecycle automation runs as an optional phase of the existing memory
+maintenance worker. It scans registered sources in stable order, opens
+read-only review cases for Blocked sources or retention-due records, and
+creates durable reminder outbox entries for pending reviews. It never makes
+Retain/Archive decisions and never archives or deletes a memory automatically.
+
+The worker uses the parent maintenance run's lease and fencing token.
+Automation checkpoints resume after the last persisted source. Reminder
+entries are idempotent per case and reminder window. Acknowledging a reminder
+marks only that notification as seen; the underlying lifecycle case remains
+pending until its items receive explicit decisions.
+
+Enable in `[memory_maintenance]` only after native maintenance is enabled:
+
+```toml
+lifecycle_automation_enabled = true
+lifecycle_reminder_interval_ms = 604800000
+lifecycle_max_sources_per_run = 99
+```
+
+Inspect and acknowledge reminders:
+
+```powershell
+cargo run -p astra-cli -- memory lifecycle-reminders --database-path .\data\astra.sqlite --limit 50
+cargo run -p astra-cli -- memory acknowledge-lifecycle-reminder --database-path .\data\astra.sqlite --reminder-id lrm-<64-hex-digest> --actor-id operator --reason "Review notification seen"
+```
+
+SQLite schema v17 adds durable automation checkpoints, reminder outbox entries,
+and immutable reminder acknowledgements. The outbox is local; no external
+notifications are sent. See
+docs/specification/milestone-2d12-memory-lifecycle-automation.md.

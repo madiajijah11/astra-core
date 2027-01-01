@@ -44,10 +44,12 @@ mod maintenance;
 mod source_governance;
 
 mod source_lifecycle;
+mod source_lifecycle_automation;
+mod source_lifecycle_automation;
 mod source_lineage;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -198,6 +200,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -215,6 +218,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -231,6 +235,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -246,6 +251,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -260,6 +266,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -273,6 +280,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -285,6 +293,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
@@ -296,6 +305,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
@@ -306,6 +316,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
@@ -315,6 +326,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         10 => {
             create_schema_v11(&mut transaction).await?;
@@ -323,6 +335,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         11 => {
             create_schema_v12(&mut transaction).await?;
@@ -330,23 +343,31 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         12 => {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         13 => {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
         14 => {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
         }
-        15 => create_schema_v16(&mut transaction).await?,
+        15 => {
+            create_schema_v16(&mut transaction).await?;
+            create_schema_v17(&mut transaction).await?;
+        }
+        16 => create_schema_v17(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1629,6 +1650,117 @@ async fn create_schema_v16(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 16")?;
+    Ok(())
+}
+
+async fn create_schema_v17(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_automation_checkpoints (
+            run_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES memory_maintenance_runs(run_id) ON DELETE RESTRICT,
+            schedule_id TEXT NOT NULL
+                REFERENCES memory_maintenance_schedules(schedule_id) ON DELETE RESTRICT,
+            scheduled_for_ms INTEGER NOT NULL CHECK(scheduled_for_ms >= 0),
+            source_cursor_after TEXT CHECK(
+                source_cursor_after IS NULL
+                OR length(trim(source_cursor_after)) BETWEEN 1 AND 96
+            ),
+            sources_scanned INTEGER NOT NULL DEFAULT 0 CHECK(sources_scanned >= 0),
+            cases_opened INTEGER NOT NULL DEFAULT 0 CHECK(cases_opened >= 0),
+            reminders_queued INTEGER NOT NULL DEFAULT 0 CHECK(reminders_queued >= 0),
+            completed INTEGER NOT NULL DEFAULT 0 CHECK(completed IN (0, 1)),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= scheduled_for_ms),
+            CHECK(cases_opened <= sources_scanned)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create lifecycle automation checkpoint table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_review_reminders (
+            reminder_id TEXT PRIMARY KEY NOT NULL CHECK(
+                length(reminder_id) = 68 AND substr(reminder_id, 1, 4) = 'lrm-'
+                AND substr(reminder_id, 5) NOT GLOB '*[^0-9a-f]*'
+            ),
+            case_id TEXT NOT NULL
+                REFERENCES memory_lifecycle_cases(case_id) ON DELETE RESTRICT,
+            source_key TEXT NOT NULL
+                REFERENCES memory_sources(source_key) ON DELETE RESTRICT,
+            pending_items INTEGER NOT NULL CHECK(pending_items BETWEEN 1 AND 100),
+            window_start_ms INTEGER NOT NULL CHECK(window_start_ms >= 0),
+            queued_at_ms INTEGER NOT NULL CHECK(queued_at_ms >= window_start_ms),
+            UNIQUE(case_id, window_start_ms)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create lifecycle review reminder outbox")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_lifecycle_reminders_pending
+         ON memory_lifecycle_review_reminders(source_key, queued_at_ms DESC, reminder_id DESC)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create lifecycle reminder outbox index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_review_reminder_acks (
+            reminder_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES memory_lifecycle_review_reminders(reminder_id) ON DELETE RESTRICT,
+            actor_id TEXT NOT NULL CHECK(length(trim(actor_id)) BETWEEN 1 AND 128),
+            reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+            acknowledged_at_ms INTEGER NOT NULL CHECK(acknowledged_at_ms >= 0)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create lifecycle reminder acknowledgement table")?;
+
+    for (name, table) in [
+        (
+            "memory_lifecycle_reminders_no_update",
+            "memory_lifecycle_review_reminders",
+        ),
+        (
+            "memory_lifecycle_reminders_no_delete",
+            "memory_lifecycle_review_reminders",
+        ),
+        (
+            "memory_lifecycle_reminder_acks_no_update",
+            "memory_lifecycle_review_reminder_acks",
+        ),
+        (
+            "memory_lifecycle_reminder_acks_no_delete",
+            "memory_lifecycle_review_reminder_acks",
+        ),
+    ] {
+        let operation = if name.ends_with("no_update") {
+            "UPDATE"
+        } else {
+            "DELETE"
+        };
+        let sql = format!(
+            "CREATE TRIGGER {name} BEFORE {operation} ON {table}
+             BEGIN SELECT RAISE(ABORT, 'memory lifecycle reminder records are immutable'); END"
+        );
+        sqlx::query(&sql)
+            .execute(&mut **transaction)
+            .await
+            .with_context(|| format!("failed to create immutable reminder trigger {name}"))?;
+    }
+
+    sqlx::query("PRAGMA user_version = 17")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 17")?;
     Ok(())
 }
 

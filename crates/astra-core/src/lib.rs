@@ -14,6 +14,7 @@ pub mod memory_import_journal;
 pub mod memory_interop;
 
 pub mod memory_lifecycle;
+pub mod memory_lifecycle_automation;
 pub mod memory_lineage;
 pub mod memory_maintenance;
 pub mod memory_relations;
@@ -153,6 +154,14 @@ pub use memory_lineage::{
     MemorySourceLineageEngine, MemorySourceLineageObjectKind, MemorySourceLineageOutcome,
     MemorySourceLineageQuery, MemorySourceLineageRecord, MemorySourceLineageStore,
     MemorySourceLineageTarget, MAX_MEMORY_SOURCE_LINEAGE_RESULTS,
+};
+
+pub use memory_lifecycle_automation::{
+    AcknowledgeMemoryLifecycleReminderRequest, MemoryLifecycleAutomationCheckpoint,
+    MemoryLifecycleAutomationReport, MemoryLifecycleAutomationScheduler,
+    MemoryLifecycleAutomationStore, MemoryLifecycleReminder, MemoryLifecycleReminderAcknowledgement,
+    MemoryLifecycleReminderId, MemoryLifecycleReminderQuery, MemoryLifecycleReminderRecord,
+    MAX_MEMORY_LIFECYCLE_REMINDERS,
 };
 
 pub use memory_lifecycle::{

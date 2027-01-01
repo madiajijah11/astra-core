@@ -5,11 +5,13 @@ use astra_core::{
     MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
     MemoryInteroperabilityEngine, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
     MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleTrigger,
-    MemoryNamespace, MemoryOrigin, MemoryRelationStore, MemoryScanStore,
-    MemorySourceEventListQuery, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
-    MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
-    MemorySourceLineageQuery, MemorySourceLineageStore, MemorySourceLineageTarget,
-    MemorySourceListQuery, MemorySourceRetentionPolicy, MemorySourceTrust, MemoryStore,
+    AcknowledgeMemoryLifecycleReminderRequest, MemoryLifecycleAutomationStore,
+    MemoryLifecycleReminderId, MemoryLifecycleReminderQuery, MemoryNamespace, MemoryOrigin,
+    MemoryRelationStore, MemoryScanStore, MemorySourceEventListQuery,
+    MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleEngine,
+    MemorySourceLifecycleStore, MemorySourceLineageEngine, MemorySourceLineageQuery,
+    MemorySourceLineageStore, MemorySourceLineageTarget, MemorySourceListQuery,
+    MemorySourceRetentionPolicy, MemorySourceTrust, MemoryStore,
     MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
     SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest, ToolCallId,
     ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
@@ -320,6 +322,28 @@ enum MemoryCommands {
         expected_memory_version: u64,
         #[arg(long, value_enum)]
         decision: LifecycleDecisionArg,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// List durable lifecycle review reminders from the local outbox.
+    LifecycleReminders {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: Option<String>,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::SetTrue)]
+        include_acknowledged: bool,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Acknowledge that a lifecycle reminder has been seen. This does not decide its review case.
+    AcknowledgeLifecycleReminder {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        reminder_id: String,
         #[arg(long)]
         actor_id: String,
         #[arg(long)]
@@ -1042,6 +1066,72 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
                 result.case_id, result.target_memory_id, result.decision,
                 result.resulting_memory_version, result.actor_id, result.decided_at_ms
             );
+            store.close().await;
+        }
+        MemoryCommands::LifecycleReminders {
+            database_path,
+            source_key,
+            include_acknowledged,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let automation: Arc<dyn MemoryLifecycleAutomationStore> = store.clone();
+            let reminders = automation
+                .list_lifecycle_reminders(MemoryLifecycleReminderQuery {
+                    source_key,
+                    include_acknowledged,
+                    limit,
+                })
+                .await?;
+            if reminders.is_empty() {
+                println!("No lifecycle review reminders found.");
+            }
+            for record in reminders {
+                let reminder = record.reminder;
+                println!(
+                    "reminder={} case={} source={} pending_items={} window_start_ms={} queued_at_ms={} acknowledged={}",
+                    reminder.id,
+                    reminder.case_id,
+                    reminder.source_key,
+                    reminder.pending_items,
+                    reminder.window_start_ms,
+                    reminder.queued_at_ms,
+                    record.acknowledgement.is_some()
+                );
+                if let Some(acknowledgement) = record.acknowledgement {
+                    println!(
+                        "  acknowledged_at_ms={} actor={} reason={}",
+                        acknowledgement.acknowledged_at_ms,
+                        acknowledgement.actor_id,
+                        acknowledgement.reason
+                    );
+                }
+            }
+            store.close().await;
+        }
+        MemoryCommands::AcknowledgeLifecycleReminder {
+            database_path,
+            reminder_id,
+            actor_id,
+            reason,
+        } => {
+            let store = open_store(&database_path).await?;
+            let automation: Arc<dyn MemoryLifecycleAutomationStore> = store.clone();
+            let acknowledgement = automation
+                .acknowledge_lifecycle_reminder(AcknowledgeMemoryLifecycleReminderRequest {
+                    reminder_id: MemoryLifecycleReminderId::new(reminder_id)?,
+                    actor_id,
+                    reason,
+                    acknowledged_at_ms: unix_now_ms()?,
+                })
+                .await?;
+            println!(
+                "Lifecycle reminder acknowledged: reminder={} actor={} at={}",
+                acknowledgement.reminder_id,
+                acknowledgement.actor_id,
+                acknowledgement.acknowledged_at_ms
+            );
+            println!("The review case remains pending until each item receives an explicit decision.");
             store.close().await;
         }
     }

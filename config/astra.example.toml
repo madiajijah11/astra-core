@@ -23,3 +23,8 @@ max_candidates_per_memory = 20
 max_sources_per_plan = 5
 lease_ttl_ms = 60000
 max_attempts = 3
+# Lifecycle automation is opt-in and shares the memory-maintenance worker.
+# It only opens review cases and queues reminders; it never archives memories.
+lifecycle_automation_enabled = false
+lifecycle_reminder_interval_ms = 604800000
+lifecycle_max_sources_per_run = 99
