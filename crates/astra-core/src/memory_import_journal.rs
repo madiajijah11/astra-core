@@ -496,7 +496,7 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > MAX_IMPORT_SOURCE_KEY_CHARS
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| matches!(character, '/' | '\\\\' | ':'))
+        || value.chars().any(|character| character == '/' || character == char::from(92) || character == ':')
     {
         bail!("memory_import.source_key must be a logical label, not a filesystem path");
     }
@@ -508,7 +508,7 @@ fn validate_agent_id(value: &str) -> Result<()> {
         || value != value.trim()
         || value.len() > 128
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| matches!(character, '/' | '\\\\' | ':'))
+        || value.chars().any(|character| character == '/' || character == char::from(92) || character == ':')
     {
         bail!("memory_import.agent_id must be 1..=128 safe identifier characters");
     }
