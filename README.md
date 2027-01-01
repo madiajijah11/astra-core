@@ -567,3 +567,25 @@ creating an import journal batch or writing memories. Preview remains read-only
 and reports untrusted sources. SQLite schema version 14 stores current source policy and
 immutable trust-decision history. See
 docs/specification/milestone-2d9-memory-source-governance.md.
+
+
+### Memory Source Lineage Ledger — Milestone 2D.10
+
+Astra records which external source item first mapped to each imported memory
+or relationship. Source IDs are stored as SHA-256 fingerprints, not raw IDs or
+paths. Mappings are append-only and idempotent; a source item cannot silently
+move to a different Astra target. Import apply requires both source governance
+and a lineage store. Journaled CLI imports also link lineage to the durable
+import batch, and retries repair a missing lineage record before completion.
+
+Inspect source mappings, the origin of one memory, or one import batch:
+
+```powershell
+cargo run -p astra-cli -- memory source-lineage --database-path .\\data\\astra.sqlite --source-key obsidian-main-vault --limit 50
+cargo run -p astra-cli -- memory memory-lineage --database-path .\\data\\astra.sqlite --memory-id <memory-id> --limit 20
+cargo run -p astra-cli -- memory batch-lineage --database-path .\\data\\astra.sqlite --batch-id imp-<64-hex-digest> --limit 100
+```
+
+Blocking a source stops future imports but does not automatically delete or
+archive its existing memories. SQLite schema v15 adds the durable lineage
+ledger. See docs/specification/milestone-2d10-memory-source-lineage.md.

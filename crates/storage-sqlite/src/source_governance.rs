@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v13_to_v14_migration_preserves_preexisting_session_data() {
+    async fn v13_to_v15_migration_preserves_preexisting_session_data() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-governance.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -416,6 +416,31 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+
+        sqlx::query("DROP TRIGGER memory_source_lineage_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_source_lineage_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_source_lineage_source")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_source_lineage_target")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_source_lineage_batch")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_source_lineage")
+            .execute(&store.pool)
+            .await
+            .unwrap();
 
         sqlx::query("DROP TRIGGER memory_source_trust_events_no_update")
             .execute(&store.pool)
@@ -450,7 +475,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let session: Option<String> =
             sqlx::query_scalar("SELECT id FROM sessions WHERE id = 'existing-session'")
                 .fetch_optional(&migrated.pool)
@@ -461,22 +486,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v14_migrates_and_creates_the_governance_tables() {
+    async fn schema_v15_migrates_and_creates_governance_and_lineage_tables() {
         let directory = TempDir::new().unwrap();
         let store = open_test_store(&directory).await;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 14);
+        assert_eq!(version, 15);
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'table' AND name IN ('memory_sources', 'memory_source_trust_events')",
+             WHERE type = 'table' AND name IN (
+                'memory_sources', 'memory_source_trust_events', 'memory_source_lineage'
+             )",
         )
         .fetch_one(&store.pool)
         .await
         .unwrap();
-        assert_eq!(tables, 2);
+        assert_eq!(tables, 3);
         store.close().await;
     }
 }

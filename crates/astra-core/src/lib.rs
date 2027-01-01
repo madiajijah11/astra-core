@@ -12,6 +12,7 @@ pub mod memory_context;
 pub mod memory_governance;
 pub mod memory_import_journal;
 pub mod memory_interop;
+pub mod memory_lineage;
 pub mod memory_maintenance;
 pub mod memory_relations;
 pub mod memory_review;
@@ -144,4 +145,10 @@ pub use memory_maintenance::{
     MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceRunReport,
     MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler,
     MemoryMaintenanceStore, SystemMemoryMaintenanceClock,
+};
+
+pub use memory_lineage::{
+    MemorySourceLineageEngine, MemorySourceLineageObjectKind, MemorySourceLineageOutcome,
+    MemorySourceLineageQuery, MemorySourceLineageRecord, MemorySourceLineageStore,
+    MemorySourceLineageTarget, MAX_MEMORY_SOURCE_LINEAGE_RESULTS,
 };

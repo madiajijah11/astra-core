@@ -5,10 +5,11 @@ use astra_core::{
     MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
     MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin, MemoryRelationStore,
     MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
-    MemorySourceGovernanceStore, MemorySourceListQuery, MemorySourceTrust, MemoryStore,
-    MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
-    SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
-    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
+    MemorySourceGovernanceStore, MemorySourceLineageEngine, MemorySourceLineageQuery,
+    MemorySourceLineageStore, MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceTrust,
+    MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
+    RegisterMemorySourceRequest, SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger,
+    ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use cap_primitives::fs::open_dir_nofollow;
@@ -220,6 +221,33 @@ enum MemoryCommands {
         #[arg(long)]
         source_key: String,
         #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// List imported Astra objects first mapped from one registered source.
+    SourceLineage {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Find the external source mapping for one Astra memory ID.
+    MemoryLineage {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        memory_id: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// List lineage mappings associated with one durable import batch.
+    BatchLineage {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        batch_id: String,
+        #[arg(long, default_value_t = 100)]
         limit: u32,
     },
 }
@@ -726,6 +754,61 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             }
             store.close().await;
         }
+        MemoryCommands::SourceLineage {
+            database_path,
+            source_key,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let lineage = memory_source_lineage_engine(store.clone());
+            let records = lineage
+                .list(MemorySourceLineageQuery {
+                    source_key: Some(source_key),
+                    batch_id: None,
+                    target: None,
+                    limit,
+                })
+                .await?;
+            print_source_lineage(&records);
+            store.close().await;
+        }
+        MemoryCommands::MemoryLineage {
+            database_path,
+            memory_id,
+            limit,
+        } => {
+            let target = MemorySourceLineageTarget::Memory(astra_core::MemoryId::new(memory_id)?);
+            let store = open_store(&database_path).await?;
+            let lineage = memory_source_lineage_engine(store.clone());
+            let records = lineage
+                .list(MemorySourceLineageQuery {
+                    source_key: None,
+                    batch_id: None,
+                    target: Some(target),
+                    limit,
+                })
+                .await?;
+            print_source_lineage(&records);
+            store.close().await;
+        }
+        MemoryCommands::BatchLineage {
+            database_path,
+            batch_id,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let lineage = memory_source_lineage_engine(store.clone());
+            let records = lineage
+                .list(MemorySourceLineageQuery {
+                    source_key: None,
+                    batch_id: Some(MemoryImportBatchId::new(batch_id)?),
+                    target: None,
+                    limit,
+                })
+                .await?;
+            print_source_lineage(&records);
+            store.close().await;
+        }
     }
     Ok(())
 }
@@ -733,6 +816,32 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
 fn memory_source_governance(store: Arc<SqliteSessionStore>) -> MemorySourceGovernanceEngine {
     let governance_store: Arc<dyn MemorySourceGovernanceStore> = store;
     MemorySourceGovernanceEngine::new(governance_store)
+}
+
+fn memory_source_lineage_engine(store: Arc<SqliteSessionStore>) -> MemorySourceLineageEngine {
+    let lineage_store: Arc<dyn MemorySourceLineageStore> = store;
+    MemorySourceLineageEngine::new(lineage_store)
+}
+
+fn print_source_lineage(records: &[astra_core::MemorySourceLineageRecord]) {
+    if records.is_empty() {
+        println!("No source lineage mappings found.");
+    }
+    for record in records {
+        println!(
+            "source={} kind={:?} source_fingerprint={} target={} outcome={:?} first_batch={} recorded_at_ms={}",
+            record.source_key,
+            record.target.object_kind(),
+            record.source_fingerprint,
+            record.target.id(),
+            record.outcome,
+            record.batch_id
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "none".to_owned()),
+            record.recorded_at_ms
+        );
+    }
 }
 
 fn build_interoperability_engine(
@@ -752,10 +861,12 @@ fn build_interoperability_engine(
         },
     );
     let journal: Arc<dyn MemoryImportJournalStore> = store.clone();
-    let governance = memory_source_governance(store);
+    let governance = memory_source_governance(store.clone());
+    let lineage: Arc<dyn MemorySourceLineageStore> = store;
     MemoryInteroperabilityEngine::new(memory, scan_store, Some(relation_store), write_gate)
         .with_import_journal(journal)
         .with_source_governance(governance)
+        .with_source_lineage(lineage)
 }
 
 fn import_target(
