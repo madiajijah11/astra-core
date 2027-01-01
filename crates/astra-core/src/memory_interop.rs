@@ -6,14 +6,13 @@
 //! host-provided MemoryWriteGate before persistence.
 
 use crate::{
-    AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId,
-    MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
-    MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
-    MemoryImportJournalStore, MemoryImportManifest, MemoryImportRelationshipOutcome,
-    MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemoryScanQuery, MemoryScanStore, MemoryStatus, NewMemory, NewMemoryRelation,
-    MAX_MEMORY_CONTENT_BYTES,
+    AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId, MemoryImportBatch,
+    MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode, MemoryImportItemOutcome,
+    MemoryImportItemReceipt, MemoryImportJournalErrorCode, MemoryImportJournalStore,
+    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
+    MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation,
+    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore,
+    MemoryStatus, NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -309,18 +308,18 @@ impl MemoryImportTarget {
         {
             bail!("memory_import.agent_id must be a logical identifier, not a filesystem path");
         }
-        self.namespace.validate()?;
-        if let MemoryNamespace::Agent { agent_id } = &self.namespace {
-            if agent_id != &self.agent_id {
-                bail!("private import namespace must match the host-authorized agent_id");
-            }
-        }
         if self
             .source_key
             .chars()
             .any(|character| character == '/' || character == char::from(92) || character == ':')
         {
             bail!("memory_import.source_key must be a logical label, not a filesystem path");
+        }
+        self.namespace.validate()?;
+        if let MemoryNamespace::Agent { agent_id } = &self.namespace {
+            if agent_id != &self.agent_id {
+                bail!("private import namespace must match the host-authorized agent_id");
+            }
         }
         Ok(())
     }
@@ -428,18 +427,22 @@ impl MemoryImportPlan {
             }
         }
 
-        let mut relation_sources = BTreeSet::new();
-        let mut relation_targets = BTreeSet::new();
+        let mut relationship_sources = BTreeSet::new();
+        let mut relationship_targets = BTreeSet::new();
         for item in &self.relationships {
-            validate_interchange_key(&item.source_id, "memory_import.relationship.source_id", 128)?;
-            if !relation_sources.insert(item.source_id.clone()) {
+            validate_interchange_key(
+                &item.source_id,
+                "memory_import.relationship.source_id",
+                128,
+            )?;
+            if !relationship_sources.insert(item.source_id.clone()) {
                 bail!("memory import plan contains duplicate source relationship IDs");
             }
             let expected_id = imported_relation_id(&self.source_key, &item.source_id)?;
             if item.relation.id.as_str() != expected_id.as_str() {
                 bail!("memory import plan contains a non-deterministic target relationship ID");
             }
-            if !relation_targets.insert(item.relation.id.as_str().to_owned()) {
+            if !relationship_targets.insert(item.relation.id.as_str().to_owned()) {
                 bail!("memory import plan maps multiple source relationships to one target ID");
             }
             if !target_ids.contains(item.relation.source_id.as_str())
@@ -515,7 +518,7 @@ impl MemoryInteroperabilityEngine {
         }
     }
 
-    /// Enable durable, metadata-only journaling for import batches.
+    /// Enable durable, metadata-only journaling for explicit import batches.
     pub fn with_import_journal(
         mut self,
         journal: std::sync::Arc<dyn MemoryImportJournalStore>,
@@ -595,6 +598,589 @@ impl MemoryInteroperabilityEngine {
             records.iter().map(|record| record.id.clone()).collect();
         let mut relationships = BTreeMap::new();
         if let Some(relation_store) = &self.relation_store {
+            for record_id in &exported_ids {
+                let id = MemoryId::new(record_id.clone())?;
+                for relation in relation_store
+                    .list_memory_relations(id)
+                    .await
+                    .context("failed to scan memory relationships for export")?
+                {
+                    if !exported_ids.contains(relation.source_id.as_str())
+                        || !exported_ids.contains(relation.target_id.as_str())
+                        || relation.kind == MemoryRelationKind::Supersedes
+                    {
+                        continue;
+                    }
+                    relationships.insert(
+                        relation.id.as_str().to_owned(),
+                        MemoryInterchangeRelation {
+                            id: relation.id.as_str().to_owned(),
+                            source_id: relation.source_id.as_str().to_owned(),
+                            target_id: relation.target_id.as_str().to_owned(),
+                            kind: relation.kind.as_db_str().to_owned(),
+                            created_at_ms: relation.created_at_ms,
+                        },
+                    );
+                }
+            }
+        }
+
+        let bundle = MemoryInterchangeBundle {
+            format_version: MEMORY_INTERCHANGE_FORMAT_VERSION,
+            exporter: "astra-core".into(),
+            exported_at_ms,
+            records,
+            relationships: relationships.into_values().collect(),
+        };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    /// Produce one Markdown note per record. The frontmatter is a strict YAML
+    /// subset using JSON-quoted scalars/arrays, so strings are escaped safely
+    /// and the same parser can read the exact format back without a YAML
+    /// implementation becoming a runtime dependency.
+    pub fn to_obsidian_notes(bundle: &MemoryInterchangeBundle) -> Result<Vec<ObsidianMemoryNote>> {
+        bundle.validate()?;
+        let mut notes = Vec::with_capacity(bundle.records.len());
+        for record in &bundle.records {
+            let related = bundle
+                .relationships
+                .iter()
+                .filter(|relation| {
+                    relation.source_id == record.id || relation.target_id == record.id
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let fields = vec![
+                format!(
+                    "astra_memory_version: {}",
+                    MEMORY_INTERCHANGE_FORMAT_VERSION
+                ),
+                format!("id: {}", serde_json::to_string(&record.id)?),
+                format!("kind: {}", serde_json::to_string(&record.kind)?),
+                format!("title: {}", serde_json::to_string(&record.title)?),
+                format!("tags: {}", serde_json::to_string(&record.tags)?),
+                format!("provenance: {}", serde_json::to_string(&record.provenance)?),
+                format!("confidence: {}", record.confidence),
+                format!("importance: {}", record.importance),
+                format!("created_at_ms: {}", record.created_at_ms),
+                format!(
+                    "expires_at_ms: {}",
+                    serde_json::to_string(&record.expires_at_ms)?
+                ),
+                format!("relationships: {}", serde_json::to_string(&related)?),
+            ];
+            let markdown = format!("---\n{}\n---\n{}", fields.join("\n"), record.content);
+            notes.push(ObsidianMemoryNote {
+                filename: obsidian_filename(&record.id),
+                markdown,
+            });
+        }
+        Ok(notes)
+    }
+
+    /// Parse a directory's Markdown notes into one canonical interchange
+    /// bundle. Caller controls which files are read from disk.
+    pub fn from_obsidian_notes(
+        notes: &[ObsidianMemoryNote],
+        exported_at_ms: i64,
+    ) -> Result<MemoryInterchangeBundle> {
+        if notes.len() > MAX_MEMORY_INTERCHANGE_RECORDS {
+            bail!(
+                "Obsidian import contains more than {} notes",
+                MAX_MEMORY_INTERCHANGE_RECORDS
+            );
+        }
+        let mut records = Vec::with_capacity(notes.len());
+        let mut relationships = BTreeMap::new();
+        for note in notes {
+            let (record, note_relationships) = parse_obsidian_note(&note.markdown)
+                .with_context(|| format!("invalid Obsidian note '{}'", note.filename))?;
+            records.push(record);
+            for relation in note_relationships {
+                if let Some(existing) = relationships.get(&relation.id) {
+                    if existing != &relation {
+                        bail!(
+                            "Obsidian notes contain conflicting definitions for relationship '{}'",
+                            relation.id
+                        );
+                    }
+                } else {
+                    relationships.insert(relation.id.clone(), relation);
+                }
+            }
+        }
+        let bundle = MemoryInterchangeBundle {
+            format_version: MEMORY_INTERCHANGE_FORMAT_VERSION,
+            exporter: "obsidian".into(),
+            exported_at_ms,
+            records,
+            relationships: relationships.into_values().collect(),
+        };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    /// Build a no-write import plan. The external record's namespace and
+    /// provenance are display metadata only; target namespace and import
+    /// provenance are rebuilt from trusted host input.
+    pub async fn plan_import(
+        &self,
+        bundle: &MemoryInterchangeBundle,
+        target: MemoryImportTarget,
+    ) -> Result<MemoryImportPlan> {
+        bundle.validate()?;
+        target.validate()?;
+
+        let mut mapped_ids = BTreeMap::new();
+        let mut items = Vec::with_capacity(bundle.records.len());
+        for record in &bundle.records {
+            let target_id = imported_memory_id(&target.source_key, &record.id)?;
+            if mapped_ids
+                .insert(record.id.clone(), target_id.clone())
+                .is_some()
+            {
+                bail!("duplicate source memory ID '{}'", record.id);
+            }
+            let reference = format!("astra-import:{}:{}", target.source_key, record.id);
+            let memory = NewMemory {
+                id: target_id.clone(),
+                namespace: target.namespace.clone(),
+                kind: record.kind,
+                title: record.title.clone(),
+                content: record.content.clone(),
+                tags: record.tags.clone(),
+                provenance: MemoryProvenance {
+                    origin: MemoryOrigin::Imported,
+                    reference: Some(reference),
+                },
+                confidence: record.confidence,
+                importance: record.importance,
+                created_at_ms: record.created_at_ms,
+                expires_at_ms: record.expires_at_ms,
+            }
+            .normalized()?;
+
+            let (status, conflict_reason) = match self.memory.get(target_id.clone()).await? {
+                None => (MemoryImportItemStatus::Create, None),
+                Some(existing) if imported_record_matches(&existing, &memory) => {
+                    (MemoryImportItemStatus::AlreadyPresent, None)
+                }
+                Some(existing) => (
+                    MemoryImportItemStatus::Conflict,
+                    Some(format!(
+                        "target ID already exists with different content or lifecycle (status={:?}, version={})",
+                        existing.status, existing.version
+                    )),
+                ),
+            };
+            items.push(MemoryImportPlanItem {
+                source_id: record.id.clone(),
+                target_id,
+                status,
+                conflict_reason,
+                memory: Some(memory),
+            });
+        }
+
+        let mut relationships = Vec::new();
+        let mut skipped_relationships = 0_u32;
+        for relation in &bundle.relationships {
+            let (Some(source_id), Some(target_id)) = (
+                mapped_ids.get(&relation.source_id),
+                mapped_ids.get(&relation.target_id),
+            ) else {
+                skipped_relationships = skipped_relationships.saturating_add(1);
+                continue;
+            };
+            let kind = MemoryRelationKind::from_db_str(&relation.kind)?;
+            if kind == MemoryRelationKind::Supersedes {
+                bail!("Supersedes relationships require an explicit lifecycle operation");
+            }
+            let relation_id = imported_relation_id(&target.source_key, &relation.id)?;
+            let relation_request = NewMemoryRelation {
+                id: MemoryRelationId::new(relation_id)?,
+                source_id: source_id.clone(),
+                target_id: target_id.clone(),
+                kind,
+                created_at_ms: relation.created_at_ms,
+            }
+            .normalized()?;
+            relationships.push(MemoryImportPlanRelation {
+                source_id: relation.id.clone(),
+                relation: relation_request,
+            });
+        }
+
+        let bundle_sha256 = canonical_bundle_sha256(bundle)?;
+        Ok(MemoryImportPlan {
+            source_key: target.source_key,
+            agent_id: target.agent_id,
+            namespace: target.namespace,
+            format_version: bundle.format_version,
+            bundle_sha256,
+            items,
+            relationships,
+            skipped_relationships,
+        })
+    }
+
+    /// Apply a previously reviewed plan. Conflicts abort before the first write.
+    /// If interrupted midway, retrying the same plan is safe: record IDs and
+    /// relationship IDs are deterministic and exact creates are idempotent.
+    pub async fn apply_import_plan(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
+        plan.validate()?;
+        if let Some(journal) = &self.import_journal {
+            return self.apply_import_plan_journaled(plan, journal.as_ref()).await;
+        }
+        self.apply_import_plan_without_journal(plan).await
+    }
+
+    async fn apply_import_plan_without_journal(&self, plan: MemoryImportPlan) -> Result<MemoryImportReport> {
+        plan.validate()?;
+        if let Some(journal) = &self.import_journal {
+            return self.apply_import_plan_journaled(plan, journal.as_ref()).await;
+        }
+        self.apply_import_plan_without_journal(plan).await
+    }
+
+    async fn apply_import_plan_without_journal(
+        &self,
+        plan: MemoryImportPlan,
+    ) -> Result<MemoryImportReport> {
+        if plan.conflict_count() > 0 {
+            bail!(
+                "memory import has {} conflicts; no writes were attempted",
+                plan.conflict_count()
+            );
+        }
+        if !plan.relationships.is_empty() && self.relation_store.is_none() {
+            bail!("memory relationship import requires a configured relation store");
+        }
+
+        let mut report = MemoryImportReport {
+            relationships_skipped: plan.skipped_relationships,
+            ..MemoryImportReport::default()
+        };
+
+        for item in &plan.items {
+            match item.status {
+                MemoryImportItemStatus::AlreadyPresent => {
+                    let expected = item
+                        .memory
+                        .as_ref()
+                        .context("memory import plan is missing its expected existing record")?;
+                    match self.memory.get(item.target_id.clone()).await? {
+                        Some(existing) if imported_record_matches(&existing, expected) => {
+                            report.memories_already_present =
+                                report.memories_already_present.saturating_add(1);
+                        }
+                        _ => {
+                            bail!(
+                                "memory '{}' changed after preview; rebuild the import plan",
+                                item.source_id
+                            );
+                        }
+                    }
+                }
+                MemoryImportItemStatus::Conflict => {
+                    bail!("memory import plan unexpectedly contains a conflict");
+                }
+                MemoryImportItemStatus::Create => {
+                    let memory = item
+                        .memory
+                        .clone()
+                        .context("memory import plan is missing its create payload")?;
+                    match self
+                        .write_gate
+                        .remember_from_host(HostMemoryWriteRequest {
+                            agent_id: plan.agent_id.clone(),
+                            memory: memory.clone(),
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            report.memories_created = report.memories_created.saturating_add(1);
+                        }
+                        Err(error) => {
+                            // A concurrent retry may have inserted this exact row.
+                            // Treat only an exact match as success; never overwrite.
+                            match self.memory.get(item.target_id.clone()).await? {
+                                Some(existing) if imported_record_matches(&existing, &memory) => {
+                                    report.memories_already_present =
+                                        report.memories_already_present.saturating_add(1);
+                                }
+                                _ => {
+                                    return Err(error).context(format!(
+                                        "failed to import memory '{}'; completed inserts are safe to retry",
+                                        item.source_id
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(relation_store) = &self.relation_store {
+            for relationship in &plan.relationships {
+                relation_store
+                    .create_memory_relation(relationship.relation.clone())
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "failed to import relationship '{}'; completed inserts are safe to retry",
+                            relationship.source_id
+                        )
+                    })?;
+                report.relationships_applied = report.relationships_applied.saturating_add(1);
+            }
+        }
+
+        Ok(report)
+    }
+        // The manifest stores only source/scope metadata and a stable
+        // digest; no memory content or raw external source IDs are journaled.
+        let manifest = MemoryImportManifest::new(
+            plan.source_key.clone(),
+            plan.agent_id.clone(),
+            plan.namespace.clone(),
+            plan.format_version,
+            plan.bundle_sha256.clone(),
+            u32::try_from(plan.items.len())?,
+            u32::try_from(plan.relationships.len())?,
+            memory_import_now_ms()?,
+        )?;
+        let mut batch = journal.begin_memory_import(manifest).await?;
+        if batch.status == MemoryImportBatchStatus::Completed {
+            return Ok(MemoryImportReport {
+                memories_created: batch.created_count,
+                memories_already_present: batch.already_present_count,
+                relationships_applied: batch.relationships_created_count
+                    + batch.relationships_already_present_count,
+                relationships_skipped: plan.skipped_relationships,
+            });
+        }
+        if batch.status == MemoryImportBatchStatus::Blocked {
+            bail!("memory import batch '{}' is blocked", batch.manifest.id);
+        }
+
+        let batch_id = batch.manifest.id.clone();
+        let details = journal
+            .get_memory_import_details(batch_id.clone())
+            .await?
+            .context("memory import journal batch disappeared after begin")?;
+        let mut memory_receipts = BTreeMap::new();
+        for receipt in details.memory_items {
+            memory_receipts.insert(receipt.source_id.clone(), receipt);
+        }
+        let mut relationship_receipts = BTreeMap::new();
+        for receipt in details.relationships {
+            relationship_receipts.insert(receipt.source_id.clone(), receipt);
+        }
+
+        if plan.conflict_count() > 0 {
+            for item in &plan.items {
+                if item.status != MemoryImportItemStatus::Conflict {
+                    continue;
+                }
+                let receipt_source_id =
+                    memory_import_receipt_fingerprint("srcm-", &plan.source_key, &item.source_id)?;
+                if memory_receipts.contains_key(&receipt_source_id) {
+                    continue;
+                }
+                let receipt = MemoryImportItemReceipt {
+                    batch_id: batch_id.clone(),
+                    source_id: receipt_source_id.clone(),
+                    target_id: item.target_id.clone(),
+                    outcome: MemoryImportItemOutcome::Conflict,
+                    conflict_code: Some(MemoryImportConflictCode::TargetIdCollision),
+                    recorded_at_ms: memory_import_now_ms()?,
+                };
+                let saved = journal.record_memory_import_item(receipt).await?;
+                memory_receipts.insert(saved.source_id.clone(), saved);
+            }
+            journal
+                .mark_memory_import_blocked(
+                    batch_id,
+                    memory_import_now_ms()?,
+                    MemoryImportJournalErrorCode::TargetMismatch,
+                )
+                .await?;
+            bail!(
+                "memory import contains {} conflicts; no new memory or relationship writes were attempted",
+                plan.conflict_count()
+            );
+        }
+
+        for item in &plan.items {
+            let receipt_source_id =
+                memory_import_receipt_fingerprint("srcm-", &plan.source_key, &item.source_id)?;
+            let expected = item
+                .memory
+                .as_ref()
+                .context("memory import plan is missing its expected memory payload")?;
+            let prior_receipt = memory_receipts.get(&receipt_source_id).cloned();
+            let current = self.memory.get(item.target_id.clone()).await?;
+
+            if let Some(receipt) = prior_receipt {
+                if receipt.target_id != item.target_id {
+                    journal
+                        .mark_memory_import_blocked(
+                            batch_id.clone(),
+                            memory_import_now_ms()?,
+                            MemoryImportJournalErrorCode::TargetMismatch,
+                        )
+                        .await?;
+                    bail!("memory import receipt target does not match the current plan");
+                }
+                match current {
+                    Some(existing) if imported_record_matches(&existing, expected) => continue,
+                    _ => {
+                        journal
+                            .mark_memory_import_blocked(
+                                batch_id.clone(),
+                                memory_import_now_ms()?,
+                                MemoryImportJournalErrorCode::TargetMismatch,
+                            )
+                            .await?;
+                        bail!(
+                            "memory '{}' changed or disappeared after its import receipt; batch is blocked",
+                            item.source_id
+                        );
+                    }
+                }
+            }
+
+            match current {
+                Some(existing) if imported_record_matches(&existing, expected) => {
+                    let receipt = MemoryImportItemReceipt {
+                        batch_id: batch_id.clone(),
+                        source_id: receipt_source_id.clone(),
+                        target_id: item.target_id.clone(),
+                        outcome: MemoryImportItemOutcome::AlreadyPresent,
+                        conflict_code: None,
+                        recorded_at_ms: memory_import_now_ms()?,
+                    };
+                    let saved = journal.record_memory_import_item(receipt).await?;
+                    memory_receipts.insert(saved.source_id.clone(), saved);
+                }
+                Some(existing) => {
+                    let conflict_code = if existing.status != MemoryStatus::Active {
+                        MemoryImportConflictCode::TargetArchivedOrExpired
+                    } else {
+                        MemoryImportConflictCode::TargetIdCollision
+                    };
+                    let receipt = MemoryImportItemReceipt {
+                        batch_id: batch_id.clone(),
+                        source_id: receipt_source_id.clone(),
+                        target_id: item.target_id.clone(),
+                        outcome: MemoryImportItemOutcome::Conflict,
+                        conflict_code: Some(conflict_code),
+                        recorded_at_ms: memory_import_now_ms()?,
+                    };
+                    let saved = journal.record_memory_import_item(receipt).await?;
+                    memory_receipts.insert(saved.source_id.clone(), saved);
+                    journal
+                        .mark_memory_import_blocked(
+                            batch_id.clone(),
+                            memory_import_now_ms()?,
+                            MemoryImportJournalErrorCode::TargetMismatch,
+                        )
+                        .await?;
+                    bail!(
+                        "memory '{}' conflicts with an existing target; the batch is blocked",
+                        item.source_id
+                    );
+                }
+                None if item.status == MemoryImportItemStatus::AlreadyPresent => {
+                    journal
+                        .mark_memory_import_blocked(
+                            batch_id.clone(),
+                            memory_import_now_ms()?,
+                            MemoryImportJournalErrorCode::TargetMismatch,
+                        )
+                        .await?;
+                    bail!("memory '{}' disappeared after preview; batch is blocked", item.source_id);
+                }
+                None => {
+                    match self
+                        .write_gate
+                        .remember_from_host(HostMemoryWriteRequest {
+                            agent_id: plan.agent_id.clone(),
+                            memory: expected.clone(),
+                        })
+                        .await
+                    {
+                        Ok(_) => {
+                            let receipt = MemoryImportItemReceipt {
+                                batch_id: batch_id.clone(),
+                                source_id: receipt_source_id.clone(),
+                                target_id: item.target_id.clone(),
+                                outcome: MemoryImportItemOutcome::Created,
+                                conflict_code: None,
+                                recorded_at_ms: memory_import_now_ms()?,
+                            };
+                            let saved = journal.record_memory_import_item(receipt).await?;
+                            memory_receipts.insert(saved.source_id.clone(), saved);
+                        }
+                        Err(error) => match self.memory.get(item.target_id.clone()).await? {
+                            Some(existing) if imported_record_matches(&existing, expected) => {
+                                let receipt = MemoryImportItemReceipt {
+                                    batch_id: batch_id.clone(),
+                                    source_id: receipt_source_id.clone(),
+                                    target_id: item.target_id.clone(),
+                                    outcome: MemoryImportItemOutcome::AlreadyPresent,
+                                    conflict_code: None,
+                                    recorded_at_ms: memory_import_now_ms()?,
+                                };
+                                let saved = journal.record_memory_import_item(receipt).await?;
+                                memory_receipts.insert(saved.source_id.clone(), saved);
+                            }
+                            Some(_) => {
+                                let receipt = MemoryImportItemReceipt {
+                                    batch_id: batch_id.clone(),
+                                    source_id: receipt_source_id.clone(),
+                                    target_id: item.target_id.clone(),
+                                    outcome: MemoryImportItemOutcome::Conflict,
+                                    conflict_code: Some(
+                                        MemoryImportConflictCode::TargetIdCollision,
+                                    ),
+                                    recorded_at_ms: memory_import_now_ms()?,
+                                };
+                                let saved = journal.record_memory_import_item(receipt).await?;
+                                memory_receipts.insert(saved.source_id.clone(), saved);
+                                journal
+                                    .mark_memory_import_blocked(
+                                        batch_id.clone(),
+                                        memory_import_now_ms()?,
+                                        MemoryImportJournalErrorCode::TargetMismatch,
+                                    )
+                                    .await?;
+                                return Err(error).context(
+                                    "memory import target collided and batch was blocked",
+                                );
+                            }
+                            None => {
+                                let _ = journal
+                                    .mark_memory_import_interrupted(
+                                        batch_id.clone(),
+                                        MemoryImportJournalErrorCode::StorageUnavailable,
+                                    )
+                                    .await;
+                                return Err(error).context(
+                                    "memory import write failed; batch remains resumable",
+                                );
+                            }
+                        },
+                    }
+                }
+            }
+        }
+
+        if let Some(relation_store) = &self.relation_store {
             for item in &plan.relationships {
                 let receipt_source_id =
                     memory_import_receipt_fingerprint("srcr-", &plan.source_key, &item.source_id)?;
@@ -660,10 +1246,7 @@ impl MemoryInteroperabilityEngine {
                     );
                 }
 
-                match relation_store
-                    .create_memory_relation(expected.clone())
-                    .await
-                {
+                match relation_store.create_memory_relation(expected.clone()).await {
                     Ok(_) => {
                         let receipt = MemoryImportRelationshipReceipt {
                             batch_id: batch_id.clone(),
@@ -692,10 +1275,7 @@ impl MemoryInteroperabilityEngine {
                             };
                             let saved = journal.record_memory_import_relationship(receipt).await?;
                             relationship_receipts.insert(saved.source_id.clone(), saved);
-                        } else if retry_relations
-                            .iter()
-                            .any(|relation| relation.id == expected.id)
-                        {
+                        } else if retry_relations.iter().any(|relation| relation.id == expected.id) {
                             journal
                                 .mark_memory_import_blocked(
                                     batch_id.clone(),
@@ -719,20 +1299,24 @@ impl MemoryInteroperabilityEngine {
                     }
                 }
             }
+        } else if !plan.relationships.is_empty() {
+            bail!("memory relationship import requires a configured relation store");
         }
 
-        batch = journal
+        let completed = journal
             .complete_memory_import(batch_id, memory_import_now_ms()?)
             .await?;
-        batch.validate()?;
+        completed.validate()?;
         Ok(MemoryImportReport {
-            memories_created: batch.created_count,
-            memories_already_present: batch.already_present_count,
-            relationships_applied: batch.relationships_created_count
-                + batch.relationships_already_present_count,
+            memories_created: completed.created_count,
+            memories_already_present: completed.already_present_count,
+            relationships_applied: completed.relationships_created_count
+                + completed.relationships_already_present_count,
             relationships_skipped: plan.skipped_relationships,
         })
     }
+
+
 }
 
 fn memory_import_receipt_fingerprint(
@@ -742,7 +1326,7 @@ fn memory_import_receipt_fingerprint(
 ) -> Result<String> {
     validate_interchange_key(source_key, "memory_import.source_key", MAX_SOURCE_KEY_CHARS)?;
     validate_interchange_key(source_id, "memory_import.source_id", 128)?;
-    let identity = serde_json::to_vec(&(
+    let identity = serde_json::to_vec((
         "astra-memory-import-receipt-v1",
         prefix,
         source_key,
@@ -758,18 +1342,11 @@ fn memory_import_receipt_fingerprint(
 }
 
 fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
-    // Export timestamps, exporter labels, and source array order do not change
-    // the imported records. Normalize them so re-reading the same Obsidian
-    // directory yields the same batch identity across separate CLI invocations.
     let mut canonical = bundle.clone();
     canonical.exporter = "astra-memory-interchange".to_owned();
     canonical.exported_at_ms = 0;
-    canonical
-        .records
-        .sort_by(|left, right| left.id.cmp(&right.id));
-    canonical
-        .relationships
-        .sort_by(|left, right| left.id.cmp(&right.id));
+    canonical.records.sort_by(|left, right| left.id.cmp(&right.id));
+    canonical.relationships.sort_by(|left, right| left.id.cmp(&right.id));
     let json = canonical.to_json()?;
     let digest = Sha256::digest(json.as_bytes());
     let mut output = String::with_capacity(64);
