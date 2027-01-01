@@ -120,7 +120,8 @@ pub use memory_import_journal::{
     MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
     MemoryImportDetails, MemoryImportItemOutcome, MemoryImportItemReceipt,
     MemoryImportJournalErrorCode, MemoryImportJournalStore, MemoryImportListQuery,
-    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
+    MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
+    MemoryImportRelationshipReceipt,
 };
 pub use memory_interop::{
     MemoryExportRequest, MemoryExportScope, MemoryImportItemStatus, MemoryImportPlan,
