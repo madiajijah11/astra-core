@@ -336,6 +336,22 @@ mod tests {
         let store = open_test_store(&directory).await;
         let batch = setup_batch(&store).await;
         create_memory(&store, "lineage-memory").await;
+        store
+            .record_memory_import_item(MemoryImportItemReceipt {
+                batch_id: batch.manifest.id.clone(),
+                source_id: format!("srcm-{}", "b".repeat(64)),
+                target_id: astra_core::MemoryId::new("lineage-memory").unwrap(),
+                outcome: MemoryImportItemOutcome::Created,
+                conflict_code: None,
+                recorded_at_ms: 1_100,
+            })
+            .await
+            .unwrap();
+        store
+            .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
+            .await
+            .unwrap();
+        create_memory(&store, "lineage-memory").await;
         let fingerprint = format!("srcm-{}", "b".repeat(64));
         store
             .record_memory_import_item(MemoryImportItemReceipt {
@@ -561,38 +577,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v15_migration_preserves_source_registry_and_import_batch() {
+    async fn schema_v15_to_v16_migration_preserves_source_registry_and_import_batch() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-lineage.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
             .await
             .unwrap();
         let batch = setup_batch(&store).await;
-        sqlx::query("DROP TRIGGER memory_source_lineage_no_update")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP TRIGGER memory_source_lineage_no_delete")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX idx_memory_source_lineage_source")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX idx_memory_source_lineage_target")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP INDEX idx_memory_source_lineage_batch")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE memory_source_lineage")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("PRAGMA user_version = 14")
+        sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_source_retention_events_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_items_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_items_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_cases_source")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_items_target")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_decisions_time")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_decisions")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_case_items")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_cases")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_source_retention_events")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_source_retention_policies")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("PRAGMA user_version = 15")
             .execute(&store.pool)
             .await
             .unwrap();
@@ -605,17 +629,28 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert!(migrated
             .get_memory_source("obsidian-main-vault")
             .await
             .unwrap()
             .is_some());
         assert!(migrated
-            .get_memory_import_batch(batch.manifest.id)
+            .get_memory_import_batch(batch.manifest.id.clone())
             .await
             .unwrap()
             .is_some());
+        let lineage = migrated
+            .list_memory_source_lineage(MemorySourceLineageQuery {
+                source_key: Some("obsidian-main-vault".into()),
+                batch_id: None,
+                target: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(lineage.len(), 1);
+        assert_eq!(lineage[0].target.id(), "lineage-memory");
         migrated.close().await;
     }
 }

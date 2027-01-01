@@ -43,9 +43,10 @@ mod import_journal;
 mod maintenance;
 mod source_governance;
 mod source_lineage;
+mod source_lifecycle;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -195,6 +196,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -211,6 +213,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -226,6 +229,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -240,6 +244,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -253,6 +258,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -265,6 +271,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -276,6 +283,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
@@ -286,6 +294,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
@@ -295,6 +304,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
@@ -303,6 +313,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         10 => {
             create_schema_v11(&mut transaction).await?;
@@ -310,23 +321,31 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         11 => {
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         12 => {
             create_schema_v13(&mut transaction).await?;
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
         13 => {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
         }
-        14 => create_schema_v15(&mut transaction).await?,
+        14 => {
+            create_schema_v15(&mut transaction).await?;
+            create_schema_v16(&mut transaction).await?;
+        }
+        15 => create_schema_v16(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1425,6 +1444,168 @@ async fn create_schema_v15(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 15")?;
+    Ok(())
+}
+
+async fn create_schema_v16(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_source_retention_policies (
+            source_key TEXT PRIMARY KEY NOT NULL
+                REFERENCES memory_sources(source_key) ON DELETE RESTRICT,
+            retention_ms INTEGER CHECK(
+                retention_ms IS NULL OR retention_ms BETWEEN 1000 AND 315360000000
+            ),
+            review_on_block INTEGER NOT NULL CHECK(review_on_block IN (0, 1)),
+            updated_at_ms INTEGER NOT NULL CHECK(updated_at_ms >= 0),
+            updated_by TEXT NOT NULL CHECK(length(trim(updated_by)) BETWEEN 1 AND 128),
+            reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+            version INTEGER NOT NULL CHECK(version > 0)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory source retention policy table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_source_retention_events (
+            source_key TEXT NOT NULL
+                REFERENCES memory_sources(source_key) ON DELETE RESTRICT,
+            version INTEGER NOT NULL CHECK(version > 0),
+            retention_ms INTEGER CHECK(
+                retention_ms IS NULL OR retention_ms BETWEEN 1000 AND 315360000000
+            ),
+            review_on_block INTEGER NOT NULL CHECK(review_on_block IN (0, 1)),
+            actor_id TEXT NOT NULL CHECK(length(trim(actor_id)) BETWEEN 1 AND 128),
+            reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+            changed_at_ms INTEGER NOT NULL CHECK(changed_at_ms >= 0),
+            PRIMARY KEY(source_key, version)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory source retention event table")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_cases (
+            case_id TEXT PRIMARY KEY NOT NULL CHECK(
+                length(case_id) = 68 AND substr(case_id, 1, 4) = 'lcs-'
+                AND substr(case_id, 5) NOT GLOB '*[^0-9a-f]*'
+            ),
+            source_key TEXT NOT NULL
+                REFERENCES memory_sources(source_key) ON DELETE RESTRICT,
+            trigger TEXT NOT NULL CHECK(trigger IN ('source_blocked', 'retention_due')),
+            source_trust TEXT NOT NULL CHECK(source_trust IN ('untrusted', 'trusted', 'blocked')),
+            source_trust_version INTEGER NOT NULL CHECK(source_trust_version > 0),
+            policy_version INTEGER NOT NULL CHECK(policy_version > 0),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0),
+            CHECK(trigger <> 'source_blocked' OR source_trust = 'blocked')
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle case table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_lifecycle_cases_source
+         ON memory_lifecycle_cases(source_key, created_at_ms DESC, case_id DESC)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle case index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_case_items (
+            case_id TEXT NOT NULL
+                REFERENCES memory_lifecycle_cases(case_id) ON DELETE RESTRICT,
+            source_fingerprint TEXT NOT NULL CHECK(
+                length(source_fingerprint) = 69
+                AND substr(source_fingerprint, 1, 5) = 'srcm-'
+                AND substr(source_fingerprint, 6) NOT GLOB '*[^0-9a-f]*'
+            ),
+            target_memory_id TEXT NOT NULL
+                REFERENCES memories(memory_id) ON DELETE RESTRICT,
+            expected_memory_version INTEGER NOT NULL CHECK(expected_memory_version > 0),
+            source_recorded_at_ms INTEGER NOT NULL CHECK(source_recorded_at_ms >= 0),
+            PRIMARY KEY(case_id, source_fingerprint),
+            UNIQUE(case_id, target_memory_id)
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle case item table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_lifecycle_items_target
+         ON memory_lifecycle_case_items(target_memory_id, case_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle target index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE memory_lifecycle_decisions (
+            case_id TEXT NOT NULL,
+            source_fingerprint TEXT NOT NULL,
+            target_memory_id TEXT NOT NULL
+                REFERENCES memories(memory_id) ON DELETE RESTRICT,
+            decision TEXT NOT NULL CHECK(decision IN ('retain', 'archive')),
+            actor_id TEXT NOT NULL CHECK(length(trim(actor_id)) BETWEEN 1 AND 128),
+            reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 1000),
+            decided_at_ms INTEGER NOT NULL CHECK(decided_at_ms >= 0),
+            resulting_memory_version INTEGER NOT NULL CHECK(resulting_memory_version > 0),
+            PRIMARY KEY(case_id, source_fingerprint),
+            FOREIGN KEY(case_id, source_fingerprint)
+                REFERENCES memory_lifecycle_case_items(case_id, source_fingerprint)
+                ON DELETE RESTRICT
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle decision table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_memory_lifecycle_decisions_time
+         ON memory_lifecycle_decisions(decided_at_ms DESC, case_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create memory lifecycle decision index")?;
+
+    for (name, table) in [
+        ("memory_source_retention_events_no_update", "memory_source_retention_events"),
+        ("memory_source_retention_events_no_delete", "memory_source_retention_events"),
+        ("memory_lifecycle_cases_no_update", "memory_lifecycle_cases"),
+        ("memory_lifecycle_cases_no_delete", "memory_lifecycle_cases"),
+        ("memory_lifecycle_items_no_update", "memory_lifecycle_case_items"),
+        ("memory_lifecycle_items_no_delete", "memory_lifecycle_case_items"),
+        ("memory_lifecycle_decisions_no_update", "memory_lifecycle_decisions"),
+        ("memory_lifecycle_decisions_no_delete", "memory_lifecycle_decisions"),
+    ] {
+        let operation = if name.ends_with("no_update") { "UPDATE" } else { "DELETE" };
+        let sql = format!(
+            "CREATE TRIGGER {name} BEFORE {operation} ON {table}
+             BEGIN SELECT RAISE(ABORT, 'memory lifecycle audit data is immutable'); END"
+        );
+        sqlx::query(&sql)
+            .execute(&mut **transaction)
+            .await
+            .with_context(|| format!("failed to create immutable lifecycle trigger {name}"))?;
+    }
+
+    sqlx::query("PRAGMA user_version = 16")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 16")?;
     Ok(())
 }
 
@@ -8392,7 +8573,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v10_database_to_v15_and_preserves_existing_review_candidates() {
+    async fn migrates_v10_database_to_v16_and_preserves_existing_review_candidates() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v10-to-v11.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8439,7 +8620,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
         let candidate = MemoryReviewStore::get_memory_review(
             &store,
             MemoryReviewId::new("legacy-review-v10").unwrap(),
@@ -8453,7 +8634,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v11_database_to_v15_and_creates_maintenance_tables() {
+    async fn migrates_v11_database_to_v16_and_creates_maintenance_tables() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v11-to-v12.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8484,7 +8665,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
 
         let schedules_exist: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table'
@@ -8506,7 +8687,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v9_database_to_v15_and_preserves_memory_relations() {
+    async fn migrates_v9_database_to_v16_and_preserves_memory_relations() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v9-to-v11.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8560,7 +8741,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
         let relations = MemoryRelationStore::list_memory_relations(
             &store,
             MemoryId::new("review-migration-a").unwrap(),
@@ -8584,7 +8765,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v8_database_to_v15_and_preserves_existing_memory_vectors() {
+    async fn migrates_v8_database_to_v16_and_preserves_existing_memory_vectors() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v8-to-v9.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8657,7 +8838,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preserved-memory").unwrap())
             .await
             .unwrap()
@@ -8687,7 +8868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v7_database_to_v15_and_preserves_existing_memories() {
+    async fn migrates_v7_database_to_v16_and_preserves_existing_memories() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v7-to-v8.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8736,7 +8917,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
         let memory = MemoryStore::get_memory(&store, MemoryId::new("preexisting-memory").unwrap())
             .await
             .unwrap()
@@ -8761,7 +8942,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v6_database_to_v15_without_losing_existing_records() {
+    async fn migrates_v6_database_to_v16_without_losing_existing_records() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v6-to-v7.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -8787,7 +8968,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(migrated_version, 15);
+        assert_eq!(migrated_version, 16);
 
         let session = store
             .get_session(SessionId::new("legacy-session").unwrap())
@@ -9154,7 +9335,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert_eq!(session.title.as_deref(), Some("Legacy"));
         assert_eq!(session.version, 2);
         assert_eq!(messages.len(), 1);
@@ -9723,7 +9904,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v2_database_to_v15_without_losing_turns() {
+    async fn migrates_v2_database_to_v16_without_losing_turns() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v2-to-v3.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9754,7 +9935,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         assert!(ledger_table_exists);
         let batch_table_exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(
@@ -9795,7 +9976,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v5_database_to_v15_without_losing_execution_ledger() {
+    async fn migrates_v5_database_to_v16_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v5-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -9832,7 +10013,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
 
         let batch_columns: Vec<String> = sqlx::query("PRAGMA table_info(tool_execution_batches)")
             .fetch_all(&store.pool)
@@ -11136,7 +11317,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrates_v3_database_to_v15_without_losing_execution_ledger() {
+    async fn migrates_v3_database_to_v16_without_losing_execution_ledger() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v3-to-v6.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -11166,7 +11347,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
 
         let execution = store
             .get_execution(ToolCallId::new("legacy-call").unwrap())
@@ -11207,7 +11388,7 @@ mod tests {
         assert!(lease_table_exists);
     }
     #[tokio::test]
-    async fn migrates_v12_database_to_v15_without_losing_existing_sessions() {
+    async fn migrates_v12_database_to_v16_without_losing_existing_sessions() {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("v12-to-v13.sqlite");
         let legacy = create_v1_database(&path, false).await;
@@ -11239,7 +11420,7 @@ mod tests {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
 
         let import_tables_exist: bool = sqlx::query_scalar(
             "SELECT

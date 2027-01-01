@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v13_to_v15_migration_preserves_preexisting_session_data() {
+    async fn v13_to_v16_migration_preserves_preexisting_session_data() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-governance.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -416,6 +416,39 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+
+        sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_source_retention_events_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_items_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_items_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_update")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_delete")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_cases_source")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_items_target")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_decisions_time")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_decisions")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_case_items")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_cases")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_source_retention_events")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("DROP TABLE memory_source_retention_policies")
+            .execute(&store.pool).await.unwrap();
 
         sqlx::query("DROP TRIGGER memory_source_lineage_no_update")
             .execute(&store.pool)
@@ -475,7 +508,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let session: Option<String> =
             sqlx::query_scalar("SELECT id FROM sessions WHERE id = 'existing-session'")
                 .fetch_optional(&migrated.pool)
@@ -486,24 +519,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v15_migrates_and_creates_governance_and_lineage_tables() {
+    async fn schema_v16_migrates_and_creates_lifecycle_tables() {
         let directory = TempDir::new().unwrap();
         let store = open_test_store(&directory).await;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
             .fetch_one(&store.pool)
             .await
             .unwrap();
-        assert_eq!(version, 15);
+        assert_eq!(version, 16);
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name IN (
-                'memory_sources', 'memory_source_trust_events', 'memory_source_lineage'
+                'memory_sources', 'memory_source_trust_events', 'memory_source_lineage',
+                'memory_source_retention_policies', 'memory_source_retention_events',
+                'memory_lifecycle_cases', 'memory_lifecycle_case_items',
+                'memory_lifecycle_decisions'
              )",
         )
         .fetch_one(&store.pool)
         .await
         .unwrap();
-        assert_eq!(tables, 3);
+        assert_eq!(tables, 8);
         store.close().await;
     }
 }
