@@ -723,7 +723,7 @@ fn init_logging(filter: &str) {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::{open_export_directory, write_new_file_in_dir};
     use anyhow::Result;
@@ -732,7 +732,6 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    #[cfg(unix)]
     fn test_root(label: &str) -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -744,7 +743,6 @@ mod tests {
         ))
     }
 
-    #[cfg(unix)]
     #[test]
     fn obsidian_export_rejects_a_symlinked_destination() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -764,7 +762,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn obsidian_export_writes_to_the_pinned_directory_after_path_replacement() -> Result<()> {
         use std::os::unix::fs::symlink;
@@ -796,7 +793,7 @@ mod tests {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 fn write_new_file_in_dir(
     directory: &cap_std::fs::Dir,
     filename: &str,
