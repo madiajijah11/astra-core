@@ -51,9 +51,7 @@ fn manifest_from_row(row: &SqliteRow) -> Result<MemoryImportManifest> {
 fn batch_from_row(row: &SqliteRow) -> Result<MemoryImportBatch> {
     let batch = MemoryImportBatch {
         manifest: manifest_from_row(row)?,
-        status: MemoryImportBatchStatus::from_db_str(
-            row.try_get::<String, _>("status")?.as_str(),
-        )?,
+        status: MemoryImportBatchStatus::from_db_str(row.try_get::<String, _>("status")?.as_str())?,
         completed_at_ms: row.try_get("completed_at_ms")?,
         created_count: u32::try_from(row.try_get::<i64, _>("created_count")?)?,
         already_present_count: u32::try_from(row.try_get::<i64, _>("already_present_count")?)?,
@@ -134,7 +132,9 @@ fn relationship_receipt_from_row(row: SqliteRow) -> Result<MemoryImportRelations
     let receipt = MemoryImportRelationshipReceipt {
         batch_id: MemoryImportBatchId::new(row.try_get::<String, _>("batch_id")?)?,
         source_id: row.try_get("source_id")?,
-        target_id: astra_core::MemoryRelationId::new(row.try_get::<String, _>("target_relation_id")?)?,
+        target_id: astra_core::MemoryRelationId::new(
+            row.try_get::<String, _>("target_relation_id")?,
+        )?,
         outcome: MemoryImportRelationshipOutcome::from_db_str(
             row.try_get::<String, _>("outcome")?.as_str(),
         )?,
@@ -167,7 +167,10 @@ fn same_relationship_receipt(
 
 #[async_trait::async_trait]
 impl MemoryImportJournalStore for SqliteSessionStore {
-    async fn begin_memory_import(&self, manifest: MemoryImportManifest) -> Result<MemoryImportBatch> {
+    async fn begin_memory_import(
+        &self,
+        manifest: MemoryImportManifest,
+    ) -> Result<MemoryImportBatch> {
         manifest.validate()?;
         let (namespace_kind, namespace_agent_id) = namespace_columns(&manifest.namespace);
         let mut transaction = self.pool.begin().await?;
@@ -224,14 +227,13 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         let mut transaction = self.pool.begin().await?;
         let batch = get_batch_tx(&mut transaction, &receipt.batch_id).await?;
 
-        let existing = sqlx::query(
-            "SELECT * FROM memory_import_items WHERE batch_id = ?1 AND source_id = ?2",
-        )
-        .bind(receipt.batch_id.as_str())
-        .bind(&receipt.source_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .context("failed to check existing memory import receipt")?;
+        let existing =
+            sqlx::query("SELECT * FROM memory_import_items WHERE batch_id = ?1 AND source_id = ?2")
+                .bind(receipt.batch_id.as_str())
+                .bind(&receipt.source_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .context("failed to check existing memory import receipt")?;
         if let Some(row) = existing {
             let existing = memory_receipt_from_row(row)?;
             if !same_memory_receipt(&existing, &receipt) {
@@ -244,7 +246,8 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         if batch.status != MemoryImportBatchStatus::InProgress {
             bail!("memory import batch is not accepting new item receipts");
         }
-        let current_count = batch.created_count + batch.already_present_count + batch.conflict_count;
+        let current_count =
+            batch.created_count + batch.already_present_count + batch.conflict_count;
         if current_count >= batch.manifest.expected_memory_count {
             bail!("memory import batch already has all expected memory receipts");
         }
@@ -258,7 +261,11 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         .bind(&receipt.source_id)
         .bind(receipt.target_id.as_str())
         .bind(receipt.outcome.as_db_str())
-        .bind(receipt.conflict_code.map(MemoryImportConflictCode::as_db_str))
+        .bind(
+            receipt
+                .conflict_code
+                .map(MemoryImportConflictCode::as_db_str),
+        )
         .bind(receipt.recorded_at_ms)
         .execute(&mut *transaction)
         .await
@@ -508,13 +515,12 @@ impl MemoryImportJournalStore for SqliteSessionStore {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use astra_core::{
-        MemoryId, MemoryImportConflictCode, MemoryImportItemOutcome, MemoryImportRelationshipOutcome,
-        MemoryRelationId,
+        MemoryId, MemoryImportConflictCode, MemoryImportItemOutcome,
+        MemoryImportRelationshipOutcome, MemoryRelationId,
     };
     use tempfile::TempDir;
 
@@ -526,7 +532,11 @@ mod tests {
         .unwrap()
     }
 
-    fn manifest(expected_memories: u32, expected_relationships: u32, started_at_ms: i64) -> MemoryImportManifest {
+    fn manifest(
+        expected_memories: u32,
+        expected_relationships: u32,
+        started_at_ms: i64,
+    ) -> MemoryImportManifest {
         MemoryImportManifest::new(
             "obsidian-main-vault".into(),
             "assistant".into(),
@@ -586,7 +596,10 @@ mod tests {
             None,
             1_001,
         );
-        let stored_first = store.record_memory_import_item(first.clone()).await.unwrap();
+        let stored_first = store
+            .record_memory_import_item(first.clone())
+            .await
+            .unwrap();
         let replay = store
             .record_memory_import_item(memory_receipt(
                 begun.manifest.id.clone(),
@@ -664,7 +677,10 @@ mod tests {
     async fn conflicting_receipt_blocks_batch_without_rewriting_the_receipt() {
         let directory = TempDir::new().unwrap();
         let store = open_test_store(&directory).await;
-        let begun = store.begin_memory_import(manifest(1, 0, 5_000)).await.unwrap();
+        let begun = store
+            .begin_memory_import(manifest(1, 0, 5_000))
+            .await
+            .unwrap();
         let receipt = memory_receipt(
             begun.manifest.id.clone(),
             &source_fingerprint("srcm-", 'c'),
@@ -673,7 +689,10 @@ mod tests {
             Some(MemoryImportConflictCode::TargetIdCollision),
             5_001,
         );
-        let stored = store.record_memory_import_item(receipt.clone()).await.unwrap();
+        let stored = store
+            .record_memory_import_item(receipt.clone())
+            .await
+            .unwrap();
         let blocked = store
             .mark_memory_import_blocked(
                 begun.manifest.id.clone(),
@@ -709,7 +728,10 @@ mod tests {
     async fn import_batch_listing_is_bounded_and_filtered_by_source() {
         let directory = TempDir::new().unwrap();
         let store = open_test_store(&directory).await;
-        store.begin_memory_import(manifest(0, 0, 1_000)).await.unwrap();
+        store
+            .begin_memory_import(manifest(0, 0, 1_000))
+            .await
+            .unwrap();
 
         let all = store
             .list_memory_import_batches(MemoryImportListQuery {
