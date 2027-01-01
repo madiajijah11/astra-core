@@ -544,12 +544,6 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             let target = import_target(source_key, agent_id, target_shared)?;
             let plan = interop.plan_import(&bundle, target).await?;
             print_import_plan(&plan);
-            if plan.conflict_count() > 0 {
-                bail!(
-                    "import has {} conflicts; resolve them and preview again before applying",
-                    plan.conflict_count()
-                );
-            }
             let report = interop.apply_import_plan(plan).await?;
             println!(
                 "Import complete: created={}, already_present={}, relationships_applied={}, relationships_skipped={}",
