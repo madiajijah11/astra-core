@@ -6,7 +6,8 @@ use astra_core::{
     MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
     MemoryImportDetails, MemoryImportItemOutcome, MemoryImportItemReceipt,
     MemoryImportJournalErrorCode, MemoryImportJournalStore, MemoryImportListQuery,
-    MemoryImportManifest, MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt,
+    MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
+    MemoryImportRelationshipReceipt,
     MemoryNamespace,
 };
 use sqlx::{sqlite::SqliteRow, Row};
@@ -31,16 +32,18 @@ fn manifest_from_row(row: &SqliteRow) -> Result<MemoryImportManifest> {
         row.try_get::<String, _>("namespace_kind")?.as_str(),
         row.try_get::<String, _>("namespace_agent_id")?.as_str(),
     )?;
-    let manifest = MemoryImportManifest::new(
-        row.try_get("source_key")?,
-        row.try_get("agent_id")?,
+    let manifest = MemoryImportManifest::new(MemoryImportManifestInput {
+        source_key: row.try_get("source_key")?,
+        agent_id: row.try_get("agent_id")?,
         namespace,
-        u32::try_from(row.try_get::<i64, _>("format_version")?)?,
-        row.try_get("bundle_sha256")?,
-        u32::try_from(row.try_get::<i64, _>("expected_memory_count")?)?,
-        u32::try_from(row.try_get::<i64, _>("expected_relationship_count")?)?,
-        row.try_get("started_at_ms")?,
-    )?;
+        format_version: u32::try_from(row.try_get::<i64, _>("format_version")?)?,
+        bundle_sha256: row.try_get("bundle_sha256")?,
+        expected_memory_count: u32::try_from(row.try_get::<i64, _>("expected_memory_count")?)?,
+        expected_relationship_count: u32::try_from(
+            row.try_get::<i64, _>("expected_relationship_count")?,
+        )?,
+        started_at_ms: row.try_get("started_at_ms")?,
+    })?;
     let stored_id = MemoryImportBatchId::new(row.try_get::<String, _>("batch_id")?)?;
     if stored_id != manifest.id {
         bail!("SQLite memory import batch identity does not match its manifest");
@@ -537,16 +540,16 @@ mod tests {
         expected_relationships: u32,
         started_at_ms: i64,
     ) -> MemoryImportManifest {
-        MemoryImportManifest::new(
-            "obsidian-main-vault".into(),
-            "assistant".into(),
-            MemoryNamespace::agent("assistant").unwrap(),
-            1,
-            "a".repeat(64),
-            expected_memories,
-            expected_relationships,
+        MemoryImportManifest::new(MemoryImportManifestInput {
+            source_key: "obsidian-main-vault".into(),
+            agent_id: "assistant".into(),
+            namespace: MemoryNamespace::agent("assistant").unwrap(),
+            format_version: 1,
+            bundle_sha256: "a".repeat(64),
+            expected_memory_count: expected_memories,
+            expected_relationship_count: expected_relationships,
             started_at_ms,
-        )
+        })
         .unwrap()
     }
 
