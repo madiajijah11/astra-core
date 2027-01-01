@@ -314,25 +314,26 @@ pub struct MemoryImportBatch {
 impl MemoryImportBatch {
     pub fn validate(&self) -> Result<()> {
         self.manifest.validate()?;
-        if self.created_count + self.already_present_count + self.conflict_count
-            > self.manifest.expected_memory_count
-        {
+        let memory_receipt_count = u64::from(self.created_count)
+            + u64::from(self.already_present_count)
+            + u64::from(self.conflict_count);
+        let expected_memory_count = u64::from(self.manifest.expected_memory_count);
+        let relationship_receipt_count = u64::from(self.relationships_created_count)
+            + u64::from(self.relationships_already_present_count);
+        let expected_relationship_count = u64::from(self.manifest.expected_relationship_count);
+        if memory_receipt_count > expected_memory_count {
             bail!("memory import receipt counts exceed the manifest record count");
         }
-        if self.relationships_created_count + self.relationships_already_present_count
-            > self.manifest.expected_relationship_count
-        {
+        if relationship_receipt_count > expected_relationship_count {
             bail!("memory import relationship receipt counts exceed the manifest count");
         }
         match self.status {
             MemoryImportBatchStatus::Completed => {
                 if self.completed_at_ms.is_none()
-                    || self.created_count + self.already_present_count
-                        != self.manifest.expected_memory_count
+                    || u64::from(self.created_count) + u64::from(self.already_present_count)
+                        != expected_memory_count
                     || self.conflict_count != 0
-                    || self.relationships_created_count
-                        + self.relationships_already_present_count
-                        != self.manifest.expected_relationship_count
+                    || relationship_receipt_count != expected_relationship_count
                 {
                     bail!("completed memory import batch is missing required receipts");
                 }
@@ -645,6 +646,66 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn receipt_validation_rejects_raw_external_ids() {
+        let manifest = valid_manifest();
+        let memory = MemoryImportItemReceipt {
+            batch_id: manifest.id.clone(),
+            source_id: "folder/secret-note.md".into(),
+            target_id: MemoryId::new("target-1").unwrap(),
+            outcome: MemoryImportItemOutcome::Created,
+            conflict_code: None,
+            recorded_at_ms: 1_001,
+        };
+        assert!(memory.validate().is_err());
+
+        let relation = MemoryImportRelationshipReceipt {
+            batch_id: manifest.id,
+            source_id: "relation-source-id".into(),
+            target_id: MemoryRelationId::new("relation-target-1").unwrap(),
+            outcome: MemoryImportRelationshipOutcome::Created,
+            recorded_at_ms: 1_001,
+        };
+        assert!(relation.validate().is_err());
+    }
+
+    #[test]
+    fn source_key_rejects_filesystem_paths() {
+        assert!(MemoryImportManifest::new(
+            "../private-vault".into(),
+            "assistant".into(),
+            MemoryNamespace::agent("assistant").unwrap(),
+            1,
+            "a".repeat(64),
+            0,
+            0,
+            1_000,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn aggregate_receipt_count_validation_cannot_overflow() {
+        let mut batch = MemoryImportBatch {
+            manifest: valid_manifest(),
+            status: MemoryImportBatchStatus::InProgress,
+            completed_at_ms: None,
+            created_count: u32::MAX,
+            already_present_count: u32::MAX,
+            conflict_count: u32::MAX,
+            relationships_created_count: 0,
+            relationships_already_present_count: 0,
+            last_error_code: None,
+        };
+        assert!(batch.validate().is_err());
+
+        batch.created_count = 1;
+        batch.already_present_count = 1;
+        batch.conflict_count = 0;
+        batch.relationships_created_count = 1;
+        assert!(batch.validate().is_ok());
     }
 
     #[test]
