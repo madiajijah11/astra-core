@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+cap-primitives.workspace = true
+cap-std.workspace = true
 astra-core = { path = "../../crates/astra-core" }
 astra-storage-sqlite = { path = "../../crates/storage-sqlite" }
 clap.workspace = true
