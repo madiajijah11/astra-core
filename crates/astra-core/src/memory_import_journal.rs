@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 
 const MAX_IMPORT_SOURCE_KEY_CHARS: usize = 96;
-const MAX_IMPORT_RECEIPT_SOURCE_ID_CHARS: usize = 128;
 const MAX_IMPORT_BATCHES: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -359,6 +358,7 @@ impl MemoryImportBatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryImportItemReceipt {
     pub batch_id: MemoryImportBatchId,
+    /// SHA-256 fingerprint of the source memory ID; raw IDs and paths are not persisted.
     pub source_id: String,
     pub target_id: MemoryId,
     pub outcome: MemoryImportItemOutcome,
@@ -369,7 +369,7 @@ pub struct MemoryImportItemReceipt {
 impl MemoryImportItemReceipt {
     pub fn validate(&self) -> Result<()> {
         MemoryImportBatchId::new(self.batch_id.as_str())?;
-        validate_receipt_source_id(&self.source_id)?;
+        validate_receipt_fingerprint(&self.source_id, "srcm-")?;
         MemoryId::new(self.target_id.as_str())?;
         if self.recorded_at_ms < 0 {
             bail!("memory_import_item.recorded_at_ms must not be negative");
@@ -389,6 +389,7 @@ impl MemoryImportItemReceipt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryImportRelationshipReceipt {
     pub batch_id: MemoryImportBatchId,
+    /// SHA-256 fingerprint of the source relationship ID; raw IDs are not persisted.
     pub source_id: String,
     pub target_id: MemoryRelationId,
     pub outcome: MemoryImportRelationshipOutcome,
@@ -398,7 +399,7 @@ pub struct MemoryImportRelationshipReceipt {
 impl MemoryImportRelationshipReceipt {
     pub fn validate(&self) -> Result<()> {
         MemoryImportBatchId::new(self.batch_id.as_str())?;
-        validate_receipt_source_id(&self.source_id)?;
+        validate_receipt_fingerprint(&self.source_id, "srcr-")?;
         MemoryRelationId::new(self.target_id.as_str())?;
         if self.recorded_at_ms < 0 {
             bail!("memory_import_relationship.recorded_at_ms must not be negative");
@@ -494,8 +495,9 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > MAX_IMPORT_SOURCE_KEY_CHARS
         || value.chars().any(char::is_control)
+        || value.contains(['/', '\\', ':'])
     {
-        bail!("memory_import.source_key must be 1..={MAX_IMPORT_SOURCE_KEY_CHARS} safe characters");
+        bail!("memory_import.source_key must be a logical label, not a filesystem path");
     }
     Ok(())
 }
@@ -505,19 +507,21 @@ fn validate_agent_id(value: &str) -> Result<()> {
         || value != value.trim()
         || value.len() > 128
         || value.chars().any(char::is_control)
+        || value.contains(['/', '\\', ':'])
     {
-        bail!("memory_import.agent_id must be 1..=128 safe characters");
+        bail!("memory_import.agent_id must be 1..=128 safe identifier characters");
     }
     Ok(())
 }
 
-fn validate_receipt_source_id(value: &str) -> Result<()> {
-    if value.trim().is_empty()
-        || value != value.trim()
-        || value.chars().count() > MAX_IMPORT_RECEIPT_SOURCE_ID_CHARS
-        || value.chars().any(char::is_control)
+fn validate_receipt_fingerprint(value: &str, prefix: &str) -> Result<()> {
+    if value.len() != prefix.len() + 64
+        || !value.starts_with(prefix)
+        || !value[prefix.len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
-        bail!("memory import receipt source ID must be 1..=128 safe characters");
+        bail!("memory import receipt source fingerprint is invalid");
     }
     Ok(())
 }
@@ -600,7 +604,7 @@ mod tests {
         let manifest = valid_manifest();
         let good = MemoryImportItemReceipt {
             batch_id: manifest.id.clone(),
-            source_id: "source-1".into(),
+            source_id: "srcm-".to_owned() + &"a".repeat(64),
             target_id: MemoryId::new("target-1").unwrap(),
             outcome: MemoryImportItemOutcome::Created,
             conflict_code: None,
@@ -648,7 +652,7 @@ mod tests {
         let manifest = valid_manifest();
         let receipt = MemoryImportRelationshipReceipt {
             batch_id: manifest.id,
-            source_id: "relation-source-1".into(),
+            source_id: "srcr-".to_owned() + &"b".repeat(64),
             target_id: MemoryRelationId::new("relation-target-1").unwrap(),
             outcome: MemoryImportRelationshipOutcome::Created,
             recorded_at_ms: 1_001,
