@@ -17,22 +17,21 @@ use astra_core::{
     MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt, MemoryMaintenanceCheckpoint,
     MemoryMaintenanceFailureCode, MemoryMaintenanceLease, MemoryMaintenanceSchedule,
     MemoryMaintenanceScheduleId, MemoryMaintenanceStore, MemoryNamespace, MemoryOrigin,
-    MemoryProvenance, MemoryRecord, MemoryRelation,
-    MemoryRelationId, MemoryRelationKind, MemoryRelationStore, MemoryReviewCandidate,
-    MemoryReviewDecision, MemoryReviewId, MemoryReviewListQuery, MemoryReviewStatus,
-    MemoryReviewStore, MemoryScanQuery, MemoryScanStore, MemorySearchQuery, MemorySearchResult,
-    MemorySearchScope, MemoryStatus, MemoryStore, MemorySupersession, MemoryVectorSearchQuery,
-    MemoryVectorSearchResult, MemoryVectorStore, MessageId, MessageListQuery,
-    NewConversationMessage, NewMemory, NewMemoryRelation, NewSession, PendingTurnQuery,
-    RejectMemoryReviewRequest, Session, SessionId, SessionListQuery, SessionStatus, SessionStore,
-    SubmitMemoryReviewRequest, SupersedeMemoryRequest, ToolApprovalDecision,
-    ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord, ToolApprovalStatus,
-    ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode, ToolAuditEvent,
-    ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint, ToolBatchCheckpointState, ToolCallId,
-    ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger, ToolExecutionLedgerRecord,
-    ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId, ToolResultCheckpoint,
-    TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest, MAX_EMBEDDING_DIMENSIONS,
-    MAX_PAGE_SIZE,
+    MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind,
+    MemoryRelationStore, MemoryReviewCandidate, MemoryReviewDecision, MemoryReviewId,
+    MemoryReviewListQuery, MemoryReviewStatus, MemoryReviewStore, MemoryScanQuery, MemoryScanStore,
+    MemorySearchQuery, MemorySearchResult, MemorySearchScope, MemoryStatus, MemoryStore,
+    MemorySupersession, MemoryVectorSearchQuery, MemoryVectorSearchResult, MemoryVectorStore,
+    MessageId, MessageListQuery, NewConversationMessage, NewMemory, NewMemoryRelation, NewSession,
+    PendingTurnQuery, RejectMemoryReviewRequest, Session, SessionId, SessionListQuery,
+    SessionStatus, SessionStore, SubmitMemoryReviewRequest, SupersedeMemoryRequest,
+    ToolApprovalDecision, ToolApprovalDecisionRequest, ToolApprovalId, ToolApprovalRecord,
+    ToolApprovalStatus, ToolApprovalStore, ToolApprovalStoreError, ToolApprovalStoreErrorCode,
+    ToolAuditEvent, ToolAuditEventKind, ToolAuditSink, ToolBatchCheckpoint,
+    ToolBatchCheckpointState, ToolCallId, ToolCheckpointCall, ToolErrorCode, ToolExecutionLedger,
+    ToolExecutionLedgerRecord, ToolExecutionLedgerStatus, ToolExecutionResolution, ToolId,
+    ToolResultCheckpoint, TurnFailureCode, TurnId, TurnStatus, UpdateMemoryRequest,
+    MAX_EMBEDDING_DIMENSIONS, MAX_PAGE_SIZE,
 };
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow},
@@ -43,8 +42,8 @@ use std::{
     time::Duration,
 };
 
-mod maintenance;
 mod import_journal;
+mod maintenance;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
 const SCHEMA_VERSION: i64 = 13;
@@ -11039,12 +11038,11 @@ mod tests {
         .unwrap();
         assert!(import_tables_exist);
 
-        let preserved_session: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = 'legacy-session')",
-        )
-        .fetch_one(&store.pool)
-        .await
-        .unwrap();
+        let preserved_session: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id = 'legacy-session')")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
         let preserved_message: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM conversation_messages WHERE id = 'legacy-message')",
         )
@@ -11055,5 +11053,4 @@ mod tests {
         assert!(preserved_message);
         store.close().await;
     }
-
 }
