@@ -507,3 +507,234 @@ impl MemoryImportJournalStore for SqliteSessionStore {
         }))
     }
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astra_core::{
+        MemoryId, MemoryImportConflictCode, MemoryImportItemOutcome, MemoryImportRelationshipOutcome,
+        MemoryRelationId,
+    };
+    use tempfile::TempDir;
+
+    async fn open_test_store(directory: &TempDir) -> SqliteSessionStore {
+        SqliteSessionStore::open(crate::SqliteStoreOptions::new(
+            directory.path().join("import-journal.sqlite"),
+        ))
+        .await
+        .unwrap()
+    }
+
+    fn manifest(expected_memories: u32, expected_relationships: u32, started_at_ms: i64) -> MemoryImportManifest {
+        MemoryImportManifest::new(
+            "obsidian-main-vault".into(),
+            "assistant".into(),
+            MemoryNamespace::agent("assistant").unwrap(),
+            1,
+            "a".repeat(64),
+            expected_memories,
+            expected_relationships,
+            started_at_ms,
+        )
+        .unwrap()
+    }
+
+    fn memory_receipt(
+        batch_id: MemoryImportBatchId,
+        source_id: &str,
+        target_id: &str,
+        outcome: MemoryImportItemOutcome,
+        conflict_code: Option<MemoryImportConflictCode>,
+        recorded_at_ms: i64,
+    ) -> MemoryImportItemReceipt {
+        MemoryImportItemReceipt {
+            batch_id,
+            source_id: source_id.into(),
+            target_id: MemoryId::new(target_id).unwrap(),
+            outcome,
+            conflict_code,
+            recorded_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn import_batch_receipts_are_idempotent_and_completion_requires_all_items() {
+        let directory = TempDir::new().unwrap();
+        let store = open_test_store(&directory).await;
+        let initial = manifest(2, 1, 1_000);
+        let begun = store.begin_memory_import(initial.clone()).await.unwrap();
+
+        // A retry has the same identity but a later attempted start time. The
+        // durable manifest retains the first start timestamp.
+        let retried = store
+            .begin_memory_import(manifest(2, 1, 2_000))
+            .await
+            .unwrap();
+        assert_eq!(begun.manifest.id, retried.manifest.id);
+        assert_eq!(retried.manifest.started_at_ms, 1_000);
+
+        let first = memory_receipt(
+            begun.manifest.id.clone(),
+            "source-memory-1",
+            "target-memory-1",
+            MemoryImportItemOutcome::Created,
+            None,
+            1_001,
+        );
+        let stored_first = store.record_memory_import_item(first.clone()).await.unwrap();
+        let replay = store
+            .record_memory_import_item(memory_receipt(
+                begun.manifest.id.clone(),
+                "source-memory-1",
+                "target-memory-1",
+                MemoryImportItemOutcome::Created,
+                None,
+                1_050,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(replay, stored_first);
+        assert_eq!(replay.recorded_at_ms, first.recorded_at_ms);
+
+        assert!(store
+            .complete_memory_import(begun.manifest.id.clone(), 1_100)
+            .await
+            .is_err());
+
+        store
+            .record_memory_import_item(memory_receipt(
+                begun.manifest.id.clone(),
+                "source-memory-2",
+                "target-memory-2",
+                MemoryImportItemOutcome::AlreadyPresent,
+                None,
+                1_060,
+            ))
+            .await
+            .unwrap();
+        let relationship = MemoryImportRelationshipReceipt {
+            batch_id: begun.manifest.id.clone(),
+            source_id: "source-relation-1".into(),
+            target_id: MemoryRelationId::new("target-relation-1").unwrap(),
+            outcome: MemoryImportRelationshipOutcome::Created,
+            recorded_at_ms: 1_070,
+        };
+        let stored_relationship = store
+            .record_memory_import_relationship(relationship.clone())
+            .await
+            .unwrap();
+        let replayed_relationship = store
+            .record_memory_import_relationship(MemoryImportRelationshipReceipt {
+                recorded_at_ms: 1_080,
+                ..relationship
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed_relationship, stored_relationship);
+
+        let completed = store
+            .complete_memory_import(begun.manifest.id.clone(), 1_100)
+            .await
+            .unwrap();
+        assert_eq!(completed.status, MemoryImportBatchStatus::Completed);
+        assert_eq!(completed.created_count, 1);
+        assert_eq!(completed.already_present_count, 1);
+        assert_eq!(completed.relationships_created_count, 1);
+
+        // Reopening the database preserves the completed manifest and receipts.
+        store.close().await;
+        let reopened = open_test_store(&directory).await;
+        let detail = reopened
+            .get_memory_import_details(begun.manifest.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.batch.status, MemoryImportBatchStatus::Completed);
+        assert_eq!(detail.memory_items.len(), 2);
+        assert_eq!(detail.relationships.len(), 1);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn conflicting_receipt_blocks_batch_without_rewriting_the_receipt() {
+        let directory = TempDir::new().unwrap();
+        let store = open_test_store(&directory).await;
+        let begun = store.begin_memory_import(manifest(1, 0, 5_000)).await.unwrap();
+        let receipt = memory_receipt(
+            begun.manifest.id.clone(),
+            "source-memory-conflict",
+            "target-memory-conflict",
+            MemoryImportItemOutcome::Conflict,
+            Some(MemoryImportConflictCode::TargetIdCollision),
+            5_001,
+        );
+        let stored = store.record_memory_import_item(receipt.clone()).await.unwrap();
+        let blocked = store
+            .mark_memory_import_blocked(
+                begun.manifest.id.clone(),
+                5_002,
+                MemoryImportJournalErrorCode::TargetMismatch,
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status, MemoryImportBatchStatus::Blocked);
+        assert_eq!(blocked.conflict_count, 1);
+
+        let detail = store
+            .get_memory_import_details(begun.manifest.id.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.memory_items, vec![stored.clone()]);
+        assert!(store
+            .record_memory_import_item(memory_receipt(
+                begun.manifest.id,
+                "source-memory-conflict",
+                "target-memory-conflict",
+                MemoryImportItemOutcome::AlreadyPresent,
+                None,
+                5_003,
+            ))
+            .await
+            .is_err());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn import_batch_listing_is_bounded_and_filtered_by_source() {
+        let directory = TempDir::new().unwrap();
+        let store = open_test_store(&directory).await;
+        store.begin_memory_import(manifest(0, 0, 1_000)).await.unwrap();
+
+        let all = store
+            .list_memory_import_batches(MemoryImportListQuery {
+                source_key: None,
+                namespace: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 1);
+
+        let filtered = store
+            .list_memory_import_batches(MemoryImportListQuery {
+                source_key: Some("different-vault".into()),
+                namespace: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert!(filtered.is_empty());
+
+        assert!(store
+            .list_memory_import_batches(MemoryImportListQuery {
+                source_key: None,
+                namespace: None,
+                limit: 101,
+            })
+            .await
+            .is_err());
+        store.close().await;
+    }
+}
