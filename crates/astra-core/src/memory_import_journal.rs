@@ -45,7 +45,10 @@ impl MemoryImportBatchId {
             bail!("memory_import.format_version must be greater than zero");
         }
         namespace.validate()?;
-        if let MemoryNamespace::Agent { agent_id: target_agent } = namespace {
+        if let MemoryNamespace::Agent {
+            agent_id: target_agent,
+        } = namespace
+        {
             if target_agent != agent_id {
                 bail!("private import namespace must match the authorized agent_id");
             }
@@ -349,7 +352,10 @@ impl MemoryImportBatch {
                 }
             }
         }
-        if self.completed_at_ms.is_some_and(|at| at < self.manifest.started_at_ms) {
+        if self
+            .completed_at_ms
+            .is_some_and(|at| at < self.manifest.started_at_ms)
+        {
             bail!("memory import completion cannot precede its start");
         }
         Ok(())
@@ -442,7 +448,10 @@ pub struct MemoryImportDetails {
 /// receipt insertion idempotent and reject conflicting replay of an item key.
 #[async_trait]
 pub trait MemoryImportJournalStore: Send + Sync {
-    async fn begin_memory_import(&self, manifest: MemoryImportManifest) -> Result<MemoryImportBatch>;
+    async fn begin_memory_import(
+        &self,
+        manifest: MemoryImportManifest,
+    ) -> Result<MemoryImportBatch>;
 
     async fn get_memory_import_batch(
         &self,
@@ -496,7 +505,9 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > MAX_IMPORT_SOURCE_KEY_CHARS
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| character == '/' || character == char::from(92) || character == ':')
+        || value
+            .chars()
+            .any(|character| character == '/' || character == char::from(92) || character == ':')
     {
         bail!("memory_import.source_key must be a logical label, not a filesystem path");
     }
