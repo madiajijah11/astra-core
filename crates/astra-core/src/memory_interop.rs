@@ -9,14 +9,13 @@ use crate::{
     AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId,
     MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
     MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalErrorCode,
-    MemoryImportJournalStore,
-    MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
-    MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-    MemoryRecord, MemoryRelation, MemoryRelationId, MemoryRelationKind, MemoryRelationStore,
-    MemoryScanQuery, MemoryScanStore, MemorySourceGovernanceEngine, MemorySourceLineageEngine,
-    MemorySourceLineageOutcome, MemorySourceLineageRecord, MemorySourceLineageStore,
-    MemorySourceLineageTarget, MemoryStatus, NewMemory, NewMemoryRelation,
-    MAX_MEMORY_CONTENT_BYTES,
+    MemoryImportJournalStore, MemoryImportManifest, MemoryImportManifestInput,
+    MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
+    MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore,
+    MemorySourceGovernanceEngine, MemorySourceLineageEngine, MemorySourceLineageOutcome,
+    MemorySourceLineageRecord, MemorySourceLineageStore, MemorySourceLineageTarget, MemoryStatus,
+    NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -994,14 +993,19 @@ impl MemoryInteroperabilityEngine {
                     }
                     MemorySourceLineageOutcome::AlreadyPresent
                 } else {
-                    match relation_store.create_memory_relation(expected.clone()).await {
+                    match relation_store
+                        .create_memory_relation(expected.clone())
+                        .await
+                    {
                         Ok(_) => MemorySourceLineageOutcome::Created,
                         Err(error) => {
                             let retry = relation_store
                                 .list_memory_relations(expected.source_id.clone())
                                 .await?;
                             match retry.iter().find(|relation| relation.id == expected.id) {
-                                Some(existing) if imported_relation_matches(existing, &expected) => {
+                                Some(existing)
+                                    if imported_relation_matches(existing, &expected) =>
+                                {
                                     MemorySourceLineageOutcome::AlreadyPresent
                                 }
                                 _ => {
@@ -1014,8 +1018,7 @@ impl MemoryInteroperabilityEngine {
                         }
                     }
                 };
-                report.relationships_applied =
-                    report.relationships_applied.saturating_add(1);
+                report.relationships_applied = report.relationships_applied.saturating_add(1);
                 record_relationship_source_lineage(
                     lineage,
                     &plan.source_key,
@@ -1503,9 +1506,7 @@ impl MemoryInteroperabilityEngine {
                     bail!("relationship import receipt target does not match the lineage plan");
                 }
                 let outcome = match receipt.outcome {
-                    MemoryImportRelationshipOutcome::Created => {
-                        MemorySourceLineageOutcome::Created
-                    }
+                    MemoryImportRelationshipOutcome::Created => MemorySourceLineageOutcome::Created,
                     MemoryImportRelationshipOutcome::AlreadyPresent => {
                         MemorySourceLineageOutcome::AlreadyPresent
                     }
@@ -1642,8 +1643,7 @@ async fn record_memory_source_lineage(
     outcome: MemorySourceLineageOutcome,
     recorded_at_ms: i64,
 ) -> Result<()> {
-    let source_fingerprint =
-        memory_import_receipt_fingerprint("srcm-", source_key, source_id)?;
+    let source_fingerprint = memory_import_receipt_fingerprint("srcm-", source_key, source_id)?;
     lineage
         .record(MemorySourceLineageRecord {
             source_key: source_key.to_owned(),
@@ -1666,8 +1666,7 @@ async fn record_relationship_source_lineage(
     outcome: MemorySourceLineageOutcome,
     recorded_at_ms: i64,
 ) -> Result<()> {
-    let source_fingerprint =
-        memory_import_receipt_fingerprint("srcr-", source_key, source_id)?;
+    let source_fingerprint = memory_import_receipt_fingerprint("srcr-", source_key, source_id)?;
     lineage
         .record(MemorySourceLineageRecord {
             source_key: source_key.to_owned(),
@@ -1821,9 +1820,9 @@ mod tests {
     use crate::{
         InMemoryMemoryStore, MemorySourceEventListQuery, MemorySourceGovernanceStore,
         MemorySourceLineageQuery, MemorySourceLineageRecord, MemorySourceLineageStore,
-        MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceRecord,
-        MemorySourceTrust, MemorySourceTrustEvent, MemoryStore, MemoryWritePolicy,
-        RegisterMemorySourceRequest, SetMemorySourceTrustRequest,
+        MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceRecord, MemorySourceTrust,
+        MemorySourceTrustEvent, MemoryStore, MemoryWritePolicy, RegisterMemorySourceRequest,
+        SetMemorySourceTrustRequest,
     };
     use anyhow::{bail, Result};
     use std::sync::{Arc, Mutex};
@@ -1889,7 +1888,10 @@ mod tests {
             record: MemorySourceLineageRecord,
         ) -> Result<MemorySourceLineageRecord> {
             record.validate()?;
-            let mut records = self.records.lock().map_err(|_| anyhow::anyhow!("lineage test lock poisoned"))?;
+            let mut records = self
+                .records
+                .lock()
+                .map_err(|_| anyhow::anyhow!("lineage test lock poisoned"))?;
             if let Some(existing) = records.iter().find(|existing| {
                 existing.source_key == record.source_key
                     && existing.target.object_kind() == record.target.object_kind()
@@ -1916,13 +1918,25 @@ mod tests {
             query: MemorySourceLineageQuery,
         ) -> Result<Vec<MemorySourceLineageRecord>> {
             query.validate()?;
-            let records = self.records.lock().map_err(|_| anyhow::anyhow!("lineage test lock poisoned"))?;
+            let records = self
+                .records
+                .lock()
+                .map_err(|_| anyhow::anyhow!("lineage test lock poisoned"))?;
             Ok(records
                 .iter()
                 .filter(|record| {
-                    query.source_key.as_ref().is_none_or(|source| source == &record.source_key)
-                        && query.batch_id.as_ref().is_none_or(|batch| record.batch_id.as_ref() == Some(batch))
-                        && query.target.as_ref().is_none_or(|target| target == &record.target)
+                    query
+                        .source_key
+                        .as_ref()
+                        .is_none_or(|source| source == &record.source_key)
+                        && query
+                            .batch_id
+                            .as_ref()
+                            .is_none_or(|batch| record.batch_id.as_ref() == Some(batch))
+                        && query
+                            .target
+                            .as_ref()
+                            .is_none_or(|target| target == &record.target)
                 })
                 .take(query.limit as usize)
                 .cloned()
@@ -2002,10 +2016,9 @@ mod tests {
                 allowed_origins: vec![MemoryOrigin::Imported],
             },
         );
-        let source_store: Arc<dyn MemorySourceGovernanceStore> =
-            Arc::new(FixedTrustSourceStore {
-                trust: MemorySourceTrust::Trusted,
-            });
+        let source_store: Arc<dyn MemorySourceGovernanceStore> = Arc::new(FixedTrustSourceStore {
+            trust: MemorySourceTrust::Trusted,
+        });
         let engine = MemoryInteroperabilityEngine::new(memory, store.clone(), None, gate)
             .with_source_governance(MemorySourceGovernanceEngine::new(source_store));
         (store, engine)

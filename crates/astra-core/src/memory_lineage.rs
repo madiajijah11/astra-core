@@ -270,9 +270,7 @@ mod tests {
             source_key: "obsidian-main-vault".into(),
             batch_id: Some(MemoryImportBatchId::new(format!("imp-{}", "a".repeat(64))).unwrap()),
             source_fingerprint: format!("srcm-{}", "b".repeat(64)),
-            target: MemorySourceLineageTarget::Memory(
-                MemoryId::new("imported-memory-1").unwrap(),
-            ),
+            target: MemorySourceLineageTarget::Memory(MemoryId::new("imported-memory-1").unwrap()),
             outcome: MemorySourceLineageOutcome::Created,
             recorded_at_ms: 1_000,
         }

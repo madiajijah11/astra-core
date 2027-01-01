@@ -3,9 +3,9 @@
 use crate::SqliteSessionStore;
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    MemoryImportBatchId, MemorySourceLineageObjectKind,
-    MemorySourceLineageOutcome, MemorySourceLineageQuery, MemorySourceLineageRecord,
-    MemorySourceLineageStore, MemorySourceLineageTarget,
+    MemoryImportBatchId, MemorySourceLineageObjectKind, MemorySourceLineageOutcome,
+    MemorySourceLineageQuery, MemorySourceLineageRecord, MemorySourceLineageStore,
+    MemorySourceLineageTarget,
 };
 use sqlx::{sqlite::SqliteRow, Row};
 
@@ -151,15 +151,15 @@ impl MemorySourceLineageStore for SqliteSessionStore {
                     .bind(&record.source_fingerprint)
                     .fetch_optional(&mut *transaction)
                     .await?
-                    .context("memory source lineage requires a successful relationship import receipt")?;
+                    .context(
+                        "memory source lineage requires a successful relationship import receipt",
+                    )?;
                     let target: String = receipt.try_get("target_relation_id")?;
                     let outcome: String = receipt.try_get("outcome")?;
                     (target, outcome)
                 }
             };
-            if receipt_target != target_id
-                || receipt_outcome != record.outcome.as_db_str()
-            {
+            if receipt_target != target_id || receipt_outcome != record.outcome.as_db_str() {
                 bail!("memory source lineage does not match its successful import receipt");
             }
         }
@@ -225,12 +225,11 @@ impl MemorySourceLineageStore for SqliteSessionStore {
 mod tests {
     use super::*;
     use astra_core::{
-        MemoryImportItemOutcome, MemoryImportItemReceipt,
-        MemoryImportJournalStore, MemoryImportManifest, MemoryImportManifestInput,
-        MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt, MemoryKind,
-        MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRelationKind,
-        MemorySourceGovernanceStore, NewMemory, NewMemoryRelation, RegisterMemorySourceRequest,
-        MemoryStore, MemoryRelationStore,
+        MemoryImportItemOutcome, MemoryImportItemReceipt, MemoryImportJournalStore,
+        MemoryImportManifest, MemoryImportManifestInput, MemoryImportRelationshipOutcome,
+        MemoryImportRelationshipReceipt, MemoryKind, MemoryNamespace, MemoryOrigin,
+        MemoryProvenance, MemoryRelationKind, MemoryRelationStore, MemorySourceGovernanceStore,
+        MemoryStore, NewMemory, NewMemoryRelation, RegisterMemorySourceRequest,
     };
     use tempfile::TempDir;
 
@@ -486,7 +485,10 @@ mod tests {
             recorded_at_ms: 1_100,
         };
         let stored = store.record_memory_source_lineage(record).await.unwrap();
-        assert_eq!(stored.target.object_kind(), MemorySourceLineageObjectKind::Relationship);
+        assert_eq!(
+            stored.target.object_kind(),
+            MemorySourceLineageObjectKind::Relationship
+        );
         store.close().await;
     }
 
@@ -550,12 +552,10 @@ mod tests {
         .execute(&store.pool)
         .await;
         assert!(update.is_err());
-        let delete = sqlx::query(
-            "DELETE FROM memory_source_lineage WHERE source_key = ?1",
-        )
-        .bind("obsidian-main-vault")
-        .execute(&store.pool)
-        .await;
+        let delete = sqlx::query("DELETE FROM memory_source_lineage WHERE source_key = ?1")
+            .bind("obsidian-main-vault")
+            .execute(&store.pool)
+            .await;
         assert!(delete.is_err());
         store.close().await;
     }
@@ -606,8 +606,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, 15);
-        assert!(migrated.get_memory_source("obsidian-main-vault").await.unwrap().is_some());
-        assert!(migrated.get_memory_import_batch(batch.manifest.id).await.unwrap().is_some());
+        assert!(migrated
+            .get_memory_source("obsidian-main-vault")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(migrated
+            .get_memory_import_batch(batch.manifest.id)
+            .await
+            .unwrap()
+            .is_some());
         migrated.close().await;
     }
 }
