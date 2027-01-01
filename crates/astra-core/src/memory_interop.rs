@@ -1753,6 +1753,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_plan_rejects_mutation_after_preview() {
+        let (_, engine) = setup();
+        let bundle = test_bundle();
+        let mut plan = engine
+            .plan_import(&bundle, import_target())
+            .await
+            .unwrap();
+
+        plan.items[0]
+            .memory
+            .as_mut()
+            .unwrap()
+            .content
+            .push_str(" modified");
+        assert!(plan.validate().is_err());
+
+        let mut plan = engine
+            .plan_import(&bundle, import_target())
+            .await
+            .unwrap();
+        plan.source_key = "different-vault".into();
+        assert!(plan.validate().is_err());
+
+        let mut plan = engine
+            .plan_import(&bundle, import_target())
+            .await
+            .unwrap();
+        plan.bundle_sha256 = "b".repeat(64);
+        assert!(plan.validate().is_err());
+    }
+
+    #[tokio::test]
     async fn import_preview_is_read_only_and_apply_is_idempotent() {
         let (store, engine) = setup();
         let bundle = test_bundle();
