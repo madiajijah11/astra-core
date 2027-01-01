@@ -123,3 +123,4 @@ subject to the host policy gate.
 9. Relationship endpoints must exist in the bundle; Supersedes is rejected.
 10. CLI refuses overwrites, rejects symlinks, and requires --confirm.
 11. Formatting, workspace tests, and Clippy pass on Ubuntu and Windows.
+12. Obsidian export pins its destination directory handle and rejects a symlinked final component.
