@@ -1,6 +1,4 @@
 use anyhow::{bail, Context, Result};
-use cap_primitives::fs::open_dir_nofollow;
-use cap_std::{ambient_authority, fs::Dir as CapDir, fs::OpenOptions as CapOpenOptions};
 use astra_core::{
     AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
@@ -10,6 +8,8 @@ use astra_core::{
     MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
+use cap_primitives::fs::open_dir_nofollow;
+use cap_std::{ambient_authority, fs::Dir as CapDir, fs::OpenOptions as CapOpenOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     io::Write as _,
@@ -531,7 +531,10 @@ fn open_export_directory(output: &Path) -> Result<CapDir> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => {
             return Err(error).with_context(|| {
-                format!("failed to create Obsidian export directory '{}'", output.display())
+                format!(
+                    "failed to create Obsidian export directory '{}'",
+                    output.display()
+                )
             });
         }
     }
@@ -540,12 +543,13 @@ fn open_export_directory(output: &Path) -> Result<CapDir> {
     // directory handle and perform every note write relative to that handle.
     // A later rename or symlink replacement of the path cannot redirect writes.
     let parent_handle = parent.into_std_file();
-    let directory_handle = open_dir_nofollow(&parent_handle, directory_name).with_context(|| {
-        format!(
-            "refusing to export into a symlink or non-directory '{}'",
-            output.display()
-        )
-    })?;
+    let directory_handle =
+        open_dir_nofollow(&parent_handle, directory_name).with_context(|| {
+            format!(
+                "refusing to export into a symlink or non-directory '{}'",
+                output.display()
+            )
+        })?;
 
     Ok(CapDir::from_std_file(directory_handle))
 }
@@ -565,8 +569,7 @@ fn write_obsidian_notes(output: &Path, notes: Vec<ObsidianMemoryNote>) -> Result
     for note in notes {
         let path = Path::new(&note.filename);
         let mut components = path.components();
-        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some()
-        {
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some() {
             bail!("Obsidian export note filename must be a single path component");
         }
 
@@ -739,10 +742,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after Unix epoch")
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "astra-cli-{label}-{}-{nonce}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("astra-cli-{label}-{}-{nonce}", std::process::id()))
     }
 
     #[test]
@@ -779,7 +779,11 @@ mod tests {
         fs::rename(&output, &pinned)?;
         symlink(&redirected, &output)?;
 
-        write_new_file_in_dir(&directory, std::path::Path::new("private-memory.md"), b"private memory")?;
+        write_new_file_in_dir(
+            &directory,
+            std::path::Path::new("private-memory.md"),
+            b"private memory",
+        )?;
 
         assert_eq!(
             fs::read(pinned.join("private-memory.md"))?,
@@ -794,4 +798,3 @@ mod tests {
         Ok(())
     }
 }
-
