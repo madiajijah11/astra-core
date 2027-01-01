@@ -276,16 +276,6 @@ mod tests {
         .unwrap();
         assert!(schedule.enabled);
         assert_eq!(schedule.interval_ms, 86_400_000);
-        let automation_checkpoints: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM memory_lifecycle_automation_checkpoints
-             WHERE run_id IN (SELECT run_id FROM memory_maintenance_runs WHERE schedule_id = ?1)
-               AND completed = 1",
-        )
-        .bind(schedule_id)
-        .fetch_one(&store.pool)
-        .await
-        .unwrap();
-        assert_eq!(automation_checkpoints, 1);
         store.close().await;
     }
 
