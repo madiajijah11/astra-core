@@ -484,17 +484,16 @@ impl MemoryLifecycleAutomationScheduler {
                 .cases_opened
                 .checked_add(1)
                 .context("lifecycle case counter overflow")?;
-            if case.pending_count() > 0 {
-                if self
+            if case.pending_count() > 0
+                && self
                     .queue_reminder((*lease).clone(), &case, scheduled_for_ms, lease_now_ms)
                     .await?
                     .is_some()
-                {
-                    checkpoint.reminders_queued = checkpoint
-                        .reminders_queued
-                        .checked_add(1)
-                        .context("lifecycle reminder counter overflow")?;
-                }
+            {
+                checkpoint.reminders_queued = checkpoint
+                    .reminders_queued
+                    .checked_add(1)
+                    .context("lifecycle reminder counter overflow")?;
             }
         }
         Ok(())
