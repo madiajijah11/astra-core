@@ -540,6 +540,10 @@ mod tests {
         .unwrap()
     }
 
+    fn source_fingerprint(prefix: &str, suffix: char) -> String {
+        format!("{prefix}{}", suffix.to_string().repeat(64))
+    }
+
     fn memory_receipt(
         batch_id: MemoryImportBatchId,
         source_id: &str,
@@ -576,7 +580,7 @@ mod tests {
 
         let first = memory_receipt(
             begun.manifest.id.clone(),
-            "source-memory-1",
+            &source_fingerprint("srcm-", 'a'),
             "target-memory-1",
             MemoryImportItemOutcome::Created,
             None,
@@ -586,7 +590,7 @@ mod tests {
         let replay = store
             .record_memory_import_item(memory_receipt(
                 begun.manifest.id.clone(),
-                "source-memory-1",
+                &source_fingerprint("srcm-", 'a'),
                 "target-memory-1",
                 MemoryImportItemOutcome::Created,
                 None,
@@ -605,7 +609,7 @@ mod tests {
         store
             .record_memory_import_item(memory_receipt(
                 begun.manifest.id.clone(),
-                "source-memory-2",
+                &source_fingerprint("srcm-", 'b'),
                 "target-memory-2",
                 MemoryImportItemOutcome::AlreadyPresent,
                 None,
@@ -615,7 +619,7 @@ mod tests {
             .unwrap();
         let relationship = MemoryImportRelationshipReceipt {
             batch_id: begun.manifest.id.clone(),
-            source_id: "source-relation-1".into(),
+            source_id: source_fingerprint("srcr-", 'd').into(),
             target_id: MemoryRelationId::new("target-relation-1").unwrap(),
             outcome: MemoryImportRelationshipOutcome::Created,
             recorded_at_ms: 1_070,
@@ -663,7 +667,7 @@ mod tests {
         let begun = store.begin_memory_import(manifest(1, 0, 5_000)).await.unwrap();
         let receipt = memory_receipt(
             begun.manifest.id.clone(),
-            "source-memory-conflict",
+            &source_fingerprint("srcm-", 'c'),
             "target-memory-conflict",
             MemoryImportItemOutcome::Conflict,
             Some(MemoryImportConflictCode::TargetIdCollision),
@@ -690,7 +694,7 @@ mod tests {
         assert!(store
             .record_memory_import_item(memory_receipt(
                 begun.manifest.id,
-                "source-memory-conflict",
+                &source_fingerprint("srcm-", 'c'),
                 "target-memory-conflict",
                 MemoryImportItemOutcome::AlreadyPresent,
                 None,
