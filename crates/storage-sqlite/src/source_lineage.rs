@@ -336,22 +336,6 @@ mod tests {
         let store = open_test_store(&directory).await;
         let batch = setup_batch(&store).await;
         create_memory(&store, "lineage-memory").await;
-        store
-            .record_memory_import_item(MemoryImportItemReceipt {
-                batch_id: batch.manifest.id.clone(),
-                source_id: format!("srcm-{}", "b".repeat(64)),
-                target_id: astra_core::MemoryId::new("lineage-memory").unwrap(),
-                outcome: MemoryImportItemOutcome::Created,
-                conflict_code: None,
-                recorded_at_ms: 1_100,
-            })
-            .await
-            .unwrap();
-        store
-            .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
-            .await
-            .unwrap();
-        create_memory(&store, "lineage-memory").await;
         let fingerprint = format!("srcm-{}", "b".repeat(64));
         store
             .record_memory_import_item(MemoryImportItemReceipt {
@@ -584,6 +568,22 @@ mod tests {
             .await
             .unwrap();
         let batch = setup_batch(&store).await;
+        create_memory(&store, "lineage-memory").await;
+        store
+            .record_memory_import_item(MemoryImportItemReceipt {
+                batch_id: batch.manifest.id.clone(),
+                source_id: format!("srcm-{}", "b".repeat(64)),
+                target_id: astra_core::MemoryId::new("lineage-memory").unwrap(),
+                outcome: MemoryImportItemOutcome::Created,
+                conflict_code: None,
+                recorded_at_ms: 1_100,
+            })
+            .await
+            .unwrap();
+        store
+            .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
             .execute(&store.pool)
             .await
