@@ -2,8 +2,8 @@
 
 use crate::{
     MemoryConsolidationWorkflow, MemoryConsolidationWorkflowRequest, MemoryDeduplicationRequest,
-    MemoryId, MemoryRecord, MemoryScanQuery, MemoryScanStore, MAX_CONSOLIDATION_SOURCES,
-    MAX_MEMORY_SEARCH_RESULTS,
+    MemoryId, MemoryLifecycleAutomationScheduler, MemoryRecord, MemoryScanQuery, MemoryScanStore,
+    MAX_CONSOLIDATION_SOURCES, MAX_MEMORY_SEARCH_RESULTS,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -162,6 +162,7 @@ pub enum MemoryMaintenanceFailureCode {
     CandidateSourceFailed,
     ProposalSubmissionFailed,
     CheckpointFailed,
+    LifecycleAutomationFailed,
 }
 
 impl MemoryMaintenanceFailureCode {
@@ -171,6 +172,7 @@ impl MemoryMaintenanceFailureCode {
             Self::CandidateSourceFailed => "candidate_source_failed",
             Self::ProposalSubmissionFailed => "proposal_submission_failed",
             Self::CheckpointFailed => "checkpoint_failed",
+            Self::LifecycleAutomationFailed => "lifecycle_automation_failed",
         }
     }
 }
@@ -268,6 +270,7 @@ pub struct MemoryMaintenanceScheduler {
     candidate_source: Arc<dyn MemoryMaintenanceCandidateSource>,
     workflow: MemoryConsolidationWorkflow,
     clock: Arc<dyn MemoryMaintenanceClock>,
+    lifecycle_automation: Option<MemoryLifecycleAutomationScheduler>,
 }
 
 impl MemoryMaintenanceScheduler {
@@ -299,7 +302,18 @@ impl MemoryMaintenanceScheduler {
             candidate_source,
             workflow,
             clock,
+            lifecycle_automation: None,
         }
+    }
+
+    /// Enable source lifecycle review automation within the same fenced
+    /// maintenance run and runtime worker.
+    pub fn with_lifecycle_automation(
+        mut self,
+        scheduler: MemoryLifecycleAutomationScheduler,
+    ) -> Self {
+        self.lifecycle_automation = Some(scheduler);
+        self
     }
 
     /// Poll one schedule until the runtime requests shutdown. A long-running
@@ -545,6 +559,34 @@ impl MemoryMaintenanceScheduler {
                     .advance_checkpoint(checkpoint, checkpoint_now_ms)
                     .await
                     .context("failed to persist memory maintenance checkpoint")?;
+            }
+        }
+
+        if let Some(automation) = &self.lifecycle_automation {
+            let lifecycle_lease = checkpoint.lease.clone();
+            match automation.tick(lifecycle_lease, scan_as_of_ms).await {
+                Ok(report) => {
+                    checkpoint.lease = report.lease;
+                    info!(
+                        run_id = %report.run_id,
+                        sources_scanned = report.sources_scanned,
+                        cases_opened = report.cases_opened,
+                        reminders_queued = report.reminders_queued,
+                        "memory lifecycle automation phase completed"
+                    );
+                }
+                Err(error) => {
+                    let failed_at_ms = self.clock.now_ms()?;
+                    let _ = self
+                        .store
+                        .fail_run(
+                            checkpoint.lease.clone(),
+                            failed_at_ms,
+                            MemoryMaintenanceFailureCode::LifecycleAutomationFailed,
+                        )
+                        .await;
+                    return Err(error).context("memory lifecycle automation phase failed");
+                }
             }
         }
 

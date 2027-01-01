@@ -1,8 +1,12 @@
 use anyhow::{Context, Result};
 use astra_core::{
-    AstraConfig, AstraRuntime, MemoryConsolidationWorkflow, MemoryMaintenanceCandidateSource,
-    MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId, MemoryMaintenanceScheduler,
-    MemoryMaintenanceStore, MemoryReviewEngine, MemoryReviewStore, MemoryScanStore,
+    AstraConfig, AstraRuntime, MemoryConsolidationWorkflow, MemoryEngine,
+    MemoryLifecycleAutomationScheduler, MemoryLifecycleAutomationStore,
+    MemoryMaintenanceCandidateSource, MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId,
+    MemoryMaintenanceScheduler, MemoryMaintenanceStore, MemoryReviewEngine, MemoryReviewStore,
+    MemoryScanStore, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
+    MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
+    MemorySourceLineageStore, MemoryStore,
 };
 use astra_storage_sqlite::{
     SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions,
@@ -145,12 +149,38 @@ async fn start_memory_maintenance(
     let candidate_source: Arc<dyn MemoryMaintenanceCandidateSource> =
         Arc::new(SqliteMemoryMaintenanceCandidateSource::new(store.clone()));
     let workflow = MemoryConsolidationWorkflow::new(MemoryReviewEngine::new(review_store));
-    let scheduler = Arc::new(MemoryMaintenanceScheduler::new(
-        maintenance_store,
+    let mut scheduler = MemoryMaintenanceScheduler::new(
+        maintenance_store.clone(),
         scan_store,
         candidate_source,
         workflow,
-    ));
+    );
+
+    if config.lifecycle_automation_enabled {
+        let automation_store: Arc<dyn MemoryLifecycleAutomationStore> = store.clone();
+        let governance_store: Arc<dyn MemorySourceGovernanceStore> = store.clone();
+        let lineage_store: Arc<dyn MemorySourceLineageStore> = store.clone();
+        let lifecycle_store: Arc<dyn MemorySourceLifecycleStore> = store.clone();
+        let memory_store: Arc<dyn MemoryStore> = store.clone();
+        let governance = MemorySourceGovernanceEngine::new(governance_store);
+        let lifecycle = MemorySourceLifecycleEngine::new(
+            lifecycle_store,
+            governance.clone(),
+            MemorySourceLineageEngine::new(lineage_store),
+            MemoryEngine::new(memory_store),
+        );
+        let lifecycle_scheduler = MemoryLifecycleAutomationScheduler::new(
+            maintenance_store,
+            automation_store,
+            governance,
+            lifecycle,
+            i64::try_from(config.lifecycle_reminder_interval_ms)
+                .context("lifecycle reminder interval exceeds the supported range")?,
+            config.lifecycle_max_sources_per_run,
+        )?;
+        scheduler = scheduler.with_lifecycle_automation(lifecycle_scheduler);
+    }
+    let scheduler = Arc::new(scheduler);
 
     let schedule_id = schedule.id;
     let owner_id = format!("{}-{}", config.worker_id, std::process::id());
@@ -167,6 +197,7 @@ async fn start_memory_maintenance(
     info!(
         schedule_id = config.schedule_id.as_str(),
         database_path = %database_path.display(),
+        lifecycle_automation = config.lifecycle_automation_enabled,
         "native memory maintenance scheduler started"
     );
     Ok(())
@@ -214,6 +245,7 @@ mod tests {
             schedule_id: schedule_id.into(),
             worker_id: "api-test-worker".into(),
             poll_interval_ms: 100,
+            lifecycle_automation_enabled: true,
             ..Default::default()
         };
 

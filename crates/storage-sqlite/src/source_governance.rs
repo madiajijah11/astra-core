@@ -254,7 +254,8 @@ async fn insert_event(
 mod tests {
     use super::*;
     use astra_core::{
-        MemorySourceGovernanceEngine, MemorySourceTrust, RegisterMemorySourceRequest,
+        MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleStore,
+        MemorySourceTrust, RegisterMemorySourceRequest, SetMemorySourceRetentionPolicyRequest,
         SetMemorySourceTrustRequest,
     };
     use std::sync::Arc;
@@ -402,7 +403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v13_to_v16_migration_preserves_preexisting_session_data() {
+    async fn v13_to_v17_migration_preserves_preexisting_session_data() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-governance.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -416,6 +417,39 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_reminders_pending")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminder_acks")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminders")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_automation_checkpoints")
+            .execute(&store.pool)
+            .await
+            .unwrap();
 
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
             .execute(&store.pool)
@@ -540,7 +574,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         let session: Option<String> =
             sqlx::query_scalar("SELECT id FROM sessions WHERE id = 'existing-session'")
                 .fetch_optional(&migrated.pool)
@@ -551,27 +585,100 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v16_migrates_and_creates_lifecycle_tables() {
+    async fn schema_v17_migrates_from_v16_and_preserves_lifecycle_data() {
         let directory = TempDir::new().unwrap();
+        let database_path = directory.path().join("source-governance.sqlite");
         let store = open_test_store(&directory).await;
-        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&store.pool)
+        MemorySourceGovernanceStore::register_memory_source(&store, register_request())
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        MemorySourceLifecycleStore::set_source_retention_policy(
+            &store,
+            SetMemorySourceRetentionPolicyRequest {
+                source_key: "obsidian-main-vault".into(),
+                retention_ms: Some(30 * 24 * 60 * 60 * 1_000),
+                review_on_block: true,
+                expected_version: None,
+                actor_id: "operator-1".into(),
+                reason: "persist while upgrading lifecycle automation".into(),
+                updated_at_ms: 1_100,
+            },
+        )
+        .await
+        .unwrap();
+
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_reminders_pending")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminder_acks")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminders")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_automation_checkpoints")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA user_version = 16")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store.close().await;
+
+        let migrated = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
+            .await
+            .unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&migrated.pool)
+            .await
+            .unwrap();
+        assert_eq!(version, 17);
+        assert!(migrated
+            .get_memory_source("obsidian-main-vault")
+            .await
+            .unwrap()
+            .is_some());
+        let policy = MemorySourceLifecycleStore::get_source_retention_policy(
+            &migrated,
+            "obsidian-main-vault",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(policy.retention_ms, Some(30 * 24 * 60 * 60 * 1_000));
+
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
              WHERE type = 'table' AND name IN (
-                'memory_sources', 'memory_source_trust_events', 'memory_source_lineage',
-                'memory_source_retention_policies', 'memory_source_retention_events',
-                'memory_lifecycle_cases', 'memory_lifecycle_case_items',
-                'memory_lifecycle_decisions'
+                'memory_lifecycle_automation_checkpoints',
+                'memory_lifecycle_review_reminders',
+                'memory_lifecycle_review_reminder_acks'
              )",
         )
-        .fetch_one(&store.pool)
+        .fetch_one(&migrated.pool)
         .await
         .unwrap();
-        assert_eq!(tables, 8);
-        store.close().await;
+        assert_eq!(tables, 3);
+        migrated.close().await;
     }
 }

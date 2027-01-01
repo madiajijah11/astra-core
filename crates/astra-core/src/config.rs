@@ -40,6 +40,9 @@ pub struct MemoryMaintenanceConfig {
     pub max_sources_per_plan: u32,
     pub lease_ttl_ms: u64,
     pub max_attempts: u32,
+    pub lifecycle_automation_enabled: bool,
+    pub lifecycle_reminder_interval_ms: u64,
+    pub lifecycle_max_sources_per_run: u32,
 }
 
 impl Default for MemoryMaintenanceConfig {
@@ -56,6 +59,9 @@ impl Default for MemoryMaintenanceConfig {
             max_sources_per_plan: 5,
             lease_ttl_ms: 60_000,
             max_attempts: 3,
+            lifecycle_automation_enabled: false,
+            lifecycle_reminder_interval_ms: 604_800_000,
+            lifecycle_max_sources_per_run: 99,
         }
     }
 }
@@ -163,6 +169,19 @@ impl AstraConfig {
             if !(1..=10).contains(&maintenance.max_attempts) {
                 bail!("memory_maintenance.max_attempts must be between 1 and 10");
             }
+            if maintenance.lifecycle_automation_enabled {
+                if !(60_000..=31_536_000_000).contains(&maintenance.lifecycle_reminder_interval_ms)
+                {
+                    bail!("memory_maintenance.lifecycle_reminder_interval_ms is outside the supported range");
+                }
+                if !(1..=99).contains(&maintenance.lifecycle_max_sources_per_run) {
+                    bail!(
+                        "memory_maintenance.lifecycle_max_sources_per_run must be between 1 and 99"
+                    );
+                }
+            }
+        } else if self.memory_maintenance.lifecycle_automation_enabled {
+            bail!("memory lifecycle automation requires memory_maintenance.enabled = true");
         }
 
         Ok(())
@@ -242,6 +261,29 @@ mod tests {
         )
         .unwrap();
         assert!(enabled.validate().is_ok());
+
+        let automated: AstraConfig = toml::from_str(
+            r#"
+            [memory_maintenance]
+            enabled = true
+            lifecycle_automation_enabled = true
+            lifecycle_reminder_interval_ms = 604800000
+            lifecycle_max_sources_per_run = 99
+            "#,
+        )
+        .unwrap();
+        assert!(automated.validate().is_ok());
+
+        let invalid_automation = AstraConfig {
+            memory_maintenance: MemoryMaintenanceConfig {
+                enabled: true,
+                lifecycle_automation_enabled: true,
+                lifecycle_max_sources_per_run: 100,
+                ..MemoryMaintenanceConfig::default()
+            },
+            ..AstraConfig::default()
+        };
+        assert!(invalid_automation.validate().is_err());
 
         let invalid = AstraConfig {
             memory_maintenance: MemoryMaintenanceConfig {

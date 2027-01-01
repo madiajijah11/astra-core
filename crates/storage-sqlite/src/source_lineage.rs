@@ -561,7 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v15_to_v16_migration_preserves_source_registry_and_import_batch() {
+    async fn schema_v15_to_v17_migration_preserves_source_registry_and_import_batch() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-lineage.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -582,6 +582,38 @@ mod tests {
             .unwrap();
         store
             .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_memory_lifecycle_reminders_pending")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminder_acks")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_review_reminders")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE memory_lifecycle_automation_checkpoints")
+            .execute(&store.pool)
             .await
             .unwrap();
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
@@ -661,7 +693,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 16);
+        assert_eq!(version, 17);
         assert!(migrated
             .get_memory_source("obsidian-main-vault")
             .await

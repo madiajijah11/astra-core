@@ -488,6 +488,44 @@ impl MemorySourceLifecycleEngine {
         trigger: MemoryLifecycleTrigger,
         created_at_ms: i64,
     ) -> Result<MemoryLifecycleCase> {
+        self.open_review_internal(
+            source_key,
+            trigger,
+            created_at_ms,
+            &std::collections::BTreeSet::new(),
+            false,
+        )
+        .await?
+        .context("manual lifecycle review did not produce a case")
+    }
+
+    /// Open a case containing only source items not already covered by a
+    /// previous lifecycle case. Empty sets are skipped for recurring automation.
+    pub async fn open_review_excluding(
+        &self,
+        source_key: &str,
+        trigger: MemoryLifecycleTrigger,
+        created_at_ms: i64,
+        excluded_fingerprints: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<MemoryLifecycleCase>> {
+        self.open_review_internal(
+            source_key,
+            trigger,
+            created_at_ms,
+            excluded_fingerprints,
+            true,
+        )
+        .await
+    }
+
+    async fn open_review_internal(
+        &self,
+        source_key: &str,
+        trigger: MemoryLifecycleTrigger,
+        created_at_ms: i64,
+        excluded_fingerprints: &std::collections::BTreeSet<String>,
+        skip_empty: bool,
+    ) -> Result<Option<MemoryLifecycleCase>> {
         validate_source_key(source_key)?;
         validate_timestamp(created_at_ms, "memory_lifecycle.created_at_ms")?;
         let source = self
@@ -535,6 +573,9 @@ impl MemorySourceLifecycleEngine {
         }
         let mut items = Vec::new();
         for entry in lineage {
+            if excluded_fingerprints.contains(&entry.source_fingerprint) {
+                continue;
+            }
             let MemorySourceLineageTarget::Memory(memory_id) = entry.target else {
                 continue;
             };
@@ -578,6 +619,10 @@ impl MemorySourceLifecycleEngine {
             bail!("source lifecycle review exceeds the bounded item limit");
         }
 
+        if skip_empty && items.is_empty() {
+            return Ok(None);
+        }
+
         let manifest = MemoryLifecycleCaseManifest {
             id: derive_case_id(
                 source_key,
@@ -598,7 +643,7 @@ impl MemorySourceLifecycleEngine {
             .create_memory_lifecycle_case(manifest, items)
             .await?;
         case.validate()?;
-        Ok(case)
+        Ok(Some(case))
     }
 
     pub async fn get_case(&self, id: MemoryLifecycleCaseId) -> Result<Option<MemoryLifecycleCase>> {
