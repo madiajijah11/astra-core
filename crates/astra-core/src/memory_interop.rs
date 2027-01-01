@@ -799,7 +799,6 @@ impl MemoryInteroperabilityEngine {
             let memory =
                 imported_memory_from_record(record, &target.source_key, &target.namespace)?;
 
-
             let (status, conflict_reason) = match self.memory.get(target_id.clone()).await? {
                 None => (MemoryImportItemStatus::Create, None),
                 Some(existing) if imported_record_matches(&existing, &memory) => {
