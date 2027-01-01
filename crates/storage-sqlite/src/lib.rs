@@ -44,6 +44,7 @@ use std::{
 };
 
 mod maintenance;
+mod import_journal;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
 const SCHEMA_VERSION: i64 = 13;
