@@ -6,8 +6,8 @@ use astra_core::{
     MemoryId, MemoryLifecycleCase, MemoryLifecycleCaseId, MemoryLifecycleCaseItem,
     MemoryLifecycleCaseListQuery, MemoryLifecycleCaseManifest, MemoryLifecycleDecision,
     MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleTrigger,
-    MemorySourceLifecycleStore, MemorySourceRetentionPolicy,
-    MemorySourceRetentionPolicyEvent, SetMemorySourceRetentionPolicyRequest,
+    MemorySourceLifecycleStore, MemorySourceRetentionPolicy, MemorySourceRetentionPolicyEvent,
+    SetMemorySourceRetentionPolicyRequest,
 };
 use sqlx::{sqlite::SqliteRow, Row, SqlitePool};
 
@@ -134,12 +134,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
     ) -> Result<MemorySourceRetentionPolicy> {
         request.validate()?;
         let mut transaction = self.pool.begin().await?;
-        let source_exists: i64 = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM memory_sources WHERE source_key = ?1)",
-        )
-        .bind(&request.source_key)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let source_exists: i64 =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_sources WHERE source_key = ?1)")
+                .bind(&request.source_key)
+                .fetch_one(&mut *transaction)
+                .await?;
         if source_exists != 1 {
             bail!("memory source is not registered");
         }
@@ -181,7 +180,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         )
         .bind(&request.source_key)
         .bind(request.retention_ms)
-        .bind(if request.review_on_block { 1_i64 } else { 0_i64 })
+        .bind(if request.review_on_block {
+            1_i64
+        } else {
+            0_i64
+        })
         .bind(request.updated_at_ms)
         .bind(&request.actor_id)
         .bind(&request.reason)
@@ -199,7 +202,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         .bind(&request.source_key)
         .bind(version)
         .bind(request.retention_ms)
-        .bind(if request.review_on_block { 1_i64 } else { 0_i64 })
+        .bind(if request.review_on_block {
+            1_i64
+        } else {
+            0_i64
+        })
         .bind(&request.actor_id)
         .bind(&request.reason)
         .bind(request.updated_at_ms)
@@ -207,12 +214,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         .await
         .context("failed to append memory source retention event")?;
 
-        let row = sqlx::query(
-            "SELECT * FROM memory_source_retention_policies WHERE source_key = ?1",
-        )
-        .bind(&request.source_key)
-        .fetch_one(&mut *transaction)
-        .await?;
+        let row =
+            sqlx::query("SELECT * FROM memory_source_retention_policies WHERE source_key = ?1")
+                .bind(&request.source_key)
+                .fetch_one(&mut *transaction)
+                .await?;
         let policy = policy_from_row(&row)?;
         transaction.commit().await?;
         Ok(policy)
@@ -222,12 +228,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         &self,
         source_key: &str,
     ) -> Result<Option<MemorySourceRetentionPolicy>> {
-        let row = sqlx::query(
-            "SELECT * FROM memory_source_retention_policies WHERE source_key = ?1",
-        )
-        .bind(source_key)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row =
+            sqlx::query("SELECT * FROM memory_source_retention_policies WHERE source_key = ?1")
+                .bind(source_key)
+                .fetch_optional(&self.pool)
+                .await?;
         row.as_ref().map(policy_from_row).transpose()
     }
 
@@ -270,13 +275,11 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         }
 
         let mut transaction = self.pool.begin().await?;
-        let source = sqlx::query(
-            "SELECT trust, version FROM memory_sources WHERE source_key = ?1",
-        )
-        .bind(&manifest.source_key)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .context("memory lifecycle source is not registered")?;
+        let source = sqlx::query("SELECT trust, version FROM memory_sources WHERE source_key = ?1")
+            .bind(&manifest.source_key)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .context("memory lifecycle source is not registered")?;
         let trust = source.try_get::<String, _>("trust")?;
         let source_version = source.try_get::<i64, _>("version")?;
         if source_version != i64::try_from(manifest.source_trust_version)?
@@ -349,9 +352,12 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
         .await?;
         if stored_manifest_row.try_get::<String, _>("source_key")? != manifest.source_key
             || stored_manifest_row.try_get::<String, _>("trigger")? != manifest.trigger.as_db_str()
-            || stored_manifest_row.try_get::<String, _>("source_trust")? != manifest.source_trust.as_db_str()
-            || stored_manifest_row.try_get::<i64, _>("source_trust_version")? != i64::try_from(manifest.source_trust_version)?
-            || stored_manifest_row.try_get::<i64, _>("policy_version")? != i64::try_from(manifest.policy_version)?
+            || stored_manifest_row.try_get::<String, _>("source_trust")?
+                != manifest.source_trust.as_db_str()
+            || stored_manifest_row.try_get::<i64, _>("source_trust_version")?
+                != i64::try_from(manifest.source_trust_version)?
+            || stored_manifest_row.try_get::<i64, _>("policy_version")?
+                != i64::try_from(manifest.policy_version)?
             || stored_manifest_row.try_get::<i64, _>("created_at_ms")? != manifest.created_at_ms
         {
             bail!("memory lifecycle case ID is already bound to a different snapshot");
@@ -385,10 +391,13 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
             let provenance_reference: Option<String> = memory.try_get("provenance_reference")?;
             let expected_prefix = format!("astra-import:{}:", manifest.source_key);
             if memory.try_get::<String, _>("status")? != "active"
-                || memory.try_get::<i64, _>("version")? != i64::try_from(item.expected_memory_version)?
+                || memory.try_get::<i64, _>("version")?
+                    != i64::try_from(item.expected_memory_version)?
                 || memory.try_get::<String, _>("provenance_origin")? != "imported"
                 || !provenance_reference.as_deref().is_some_and(|value| {
-                    value.strip_prefix(&expected_prefix).is_some_and(|source_id| !source_id.is_empty())
+                    value
+                        .strip_prefix(&expected_prefix)
+                        .is_some_and(|source_id| !source_id.is_empty())
                 })
             {
                 bail!("memory lifecycle target changed or has mismatched imported provenance");
@@ -420,7 +429,8 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
             .fetch_one(&mut *transaction)
             .await?;
             if stored.try_get::<String, _>("target_memory_id")? != item.memory_id.as_str()
-                || stored.try_get::<i64, _>("expected_memory_version")? != i64::try_from(item.expected_memory_version)?
+                || stored.try_get::<i64, _>("expected_memory_version")?
+                    != i64::try_from(item.expected_memory_version)?
                 || stored.try_get::<i64, _>("source_recorded_at_ms")? != item.source_recorded_at_ms
             {
                 bail!("memory lifecycle case retry contains a different item snapshot");
@@ -530,7 +540,9 @@ impl MemorySourceLifecycleStore for SqliteSessionStore {
             || current_version != expected_version
             || provenance_origin != "imported"
             || !provenance_reference.as_deref().is_some_and(|value| {
-                value.strip_prefix(&expected_prefix).is_some_and(|source_id| !source_id.is_empty())
+                value
+                    .strip_prefix(&expected_prefix)
+                    .is_some_and(|source_id| !source_id.is_empty())
             })
         {
             bail!("memory lifecycle target changed since the review snapshot");
@@ -607,10 +619,9 @@ mod tests {
     use astra_core::{
         MemoryEngine, MemoryKind, MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest,
         MemoryLifecycleTrigger, MemoryNamespace, MemoryOrigin, MemoryProvenance,
-        MemorySourceGovernanceEngine,
-        MemorySourceGovernanceStore, MemorySourceLineageEngine, MemorySourceLineageStore,
-        MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemoryStore, NewMemory,
-        RegisterMemorySourceRequest, SetMemorySourceTrustRequest,
+        MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleEngine,
+        MemorySourceLifecycleStore, MemorySourceLineageEngine, MemorySourceLineageStore,
+        MemoryStore, NewMemory, RegisterMemorySourceRequest, SetMemorySourceTrustRequest,
     };
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -624,55 +635,69 @@ mod tests {
     }
 
     async fn register_source(store: &SqliteSessionStore) {
-        store.register_memory_source(RegisterMemorySourceRequest {
-            source_key: "obsidian-primary".into(),
-            label: "Primary vault".into(),
-            actor_id: "operator".into(),
-            reason: "lifecycle integration test".into(),
-            registered_at_ms: 1_000,
-        }).await.unwrap();
+        store
+            .register_memory_source(RegisterMemorySourceRequest {
+                source_key: "obsidian-primary".into(),
+                label: "Primary vault".into(),
+                actor_id: "operator".into(),
+                reason: "lifecycle integration test".into(),
+                registered_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
     }
 
     async fn policy(store: &SqliteSessionStore) -> MemorySourceRetentionPolicy {
-        store.set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
-            source_key: "obsidian-primary".into(),
-            retention_ms: Some(30 * 24 * 60 * 60 * 1_000),
-            review_on_block: true,
-            expected_version: None,
-            actor_id: "operator".into(),
-            reason: "test retention window".into(),
-            updated_at_ms: 1_100,
-        }).await.unwrap()
+        store
+            .set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
+                source_key: "obsidian-primary".into(),
+                retention_ms: Some(30 * 24 * 60 * 60 * 1_000),
+                review_on_block: true,
+                expected_version: None,
+                actor_id: "operator".into(),
+                reason: "test retention window".into(),
+                updated_at_ms: 1_100,
+            })
+            .await
+            .unwrap()
     }
 
     async fn create_imported_memory(store: &SqliteSessionStore, id: &str) {
-        store.create_memory(NewMemory {
-            id: MemoryId::new(id).unwrap(),
-            namespace: MemoryNamespace::agent("assistant").unwrap(),
-            kind: MemoryKind::Fact,
-            title: Some("Imported fact".into()),
-            content: "A source-controlled fact.".into(),
-            tags: vec!["imported".into()],
-            provenance: MemoryProvenance {
-                origin: MemoryOrigin::Imported,
-                reference: Some("astra-import:obsidian-primary:note-1".into()),
-            },
-            confidence: 90,
-            importance: 3,
-            created_at_ms: 1_000,
-            expires_at_ms: None,
-        }).await.unwrap();
+        store
+            .create_memory(NewMemory {
+                id: MemoryId::new(id).unwrap(),
+                namespace: MemoryNamespace::agent("assistant").unwrap(),
+                kind: MemoryKind::Fact,
+                title: Some("Imported fact".into()),
+                content: "A source-controlled fact.".into(),
+                tags: vec!["imported".into()],
+                provenance: MemoryProvenance {
+                    origin: MemoryOrigin::Imported,
+                    reference: Some("astra-import:obsidian-primary:note-1".into()),
+                },
+                confidence: 90,
+                importance: 3,
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .await
+            .unwrap();
     }
 
     async fn record_lineage(store: &SqliteSessionStore, memory_id: &str) {
-        store.record_memory_source_lineage(astra_core::MemorySourceLineageRecord {
-            source_key: "obsidian-primary".into(),
-            batch_id: None,
-            source_fingerprint: format!("srcm-{}", "b".repeat(64)),
-            target: astra_core::MemorySourceLineageTarget::Memory(MemoryId::new(memory_id).unwrap()),
-            outcome: astra_core::MemorySourceLineageOutcome::Created,
-            recorded_at_ms: 1_200,
-        }).await.unwrap();
+        store
+            .record_memory_source_lineage(astra_core::MemorySourceLineageRecord {
+                source_key: "obsidian-primary".into(),
+                batch_id: None,
+                source_fingerprint: format!("srcm-{}", "b".repeat(64)),
+                target: astra_core::MemorySourceLineageTarget::Memory(
+                    MemoryId::new(memory_id).unwrap(),
+                ),
+                outcome: astra_core::MemorySourceLineageOutcome::Created,
+                recorded_at_ms: 1_200,
+            })
+            .await
+            .unwrap();
     }
 
     fn case_manifest(policy: &MemorySourceRetentionPolicy) -> MemoryLifecycleCaseManifest {
@@ -704,26 +729,35 @@ mod tests {
         register_source(&store).await;
         let first = policy(&store).await;
         assert_eq!(first.version, 1);
-        let second = store.set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
-            source_key: "obsidian-primary".into(),
-            retention_ms: None,
-            review_on_block: false,
-            expected_version: Some(1),
-            actor_id: "operator".into(),
-            reason: "disable age-based review".into(),
-            updated_at_ms: 1_300,
-        }).await.unwrap();
+        let second = store
+            .set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
+                source_key: "obsidian-primary".into(),
+                retention_ms: None,
+                review_on_block: false,
+                expected_version: Some(1),
+                actor_id: "operator".into(),
+                reason: "disable age-based review".into(),
+                updated_at_ms: 1_300,
+            })
+            .await
+            .unwrap();
         assert_eq!(second.version, 2);
-        assert!(store.set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
-            source_key: "obsidian-primary".into(),
-            retention_ms: Some(60_000),
-            review_on_block: true,
-            expected_version: Some(1),
-            actor_id: "operator".into(),
-            reason: "stale update".into(),
-            updated_at_ms: 1_400,
-        }).await.is_err());
-        let events = store.list_source_retention_events("obsidian-primary", 10).await.unwrap();
+        assert!(store
+            .set_source_retention_policy(SetMemorySourceRetentionPolicyRequest {
+                source_key: "obsidian-primary".into(),
+                retention_ms: Some(60_000),
+                review_on_block: true,
+                expected_version: Some(1),
+                actor_id: "operator".into(),
+                reason: "stale update".into(),
+                updated_at_ms: 1_400,
+            })
+            .await
+            .is_err());
+        let events = store
+            .list_source_retention_events("obsidian-primary", 10)
+            .await
+            .unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].version, 2);
         assert_eq!(events[1].version, 1);
@@ -740,7 +774,10 @@ mod tests {
         record_lineage(&store, "lifecycle-memory").await;
         let manifest = case_manifest(&policy);
         let item = case_item("lifecycle-memory");
-        store.create_memory_lifecycle_case(manifest.clone(), vec![item.clone()]).await.unwrap();
+        store
+            .create_memory_lifecycle_case(manifest.clone(), vec![item.clone()])
+            .await
+            .unwrap();
         let request = MemoryLifecycleDecisionRequest {
             case_id: manifest.id.clone(),
             source_fingerprint: item.source_fingerprint.clone(),
@@ -750,14 +787,25 @@ mod tests {
             reason: "source retention review approved archive".into(),
             decided_at_ms: 2_100,
         };
-        let decision = store.decide_memory_lifecycle_item(request.clone()).await.unwrap();
+        let decision = store
+            .decide_memory_lifecycle_item(request.clone())
+            .await
+            .unwrap();
         assert_eq!(decision.resulting_memory_version, 2);
         let retry = store.decide_memory_lifecycle_item(request).await.unwrap();
         assert_eq!(retry, decision);
-        let memory = store.get_memory(MemoryId::new("lifecycle-memory").unwrap()).await.unwrap().unwrap();
+        let memory = store
+            .get_memory(MemoryId::new("lifecycle-memory").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(memory.status, astra_core::MemoryStatus::Archived);
         assert_eq!(memory.version, 2);
-        let case = store.get_memory_lifecycle_case(manifest.id).await.unwrap().unwrap();
+        let case = store
+            .get_memory_lifecycle_case(manifest.id)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(case.pending_count(), 0);
         assert_eq!(case.items[0].decision, Some(decision));
         store.close().await;
@@ -772,27 +820,40 @@ mod tests {
         create_imported_memory(&store, "lifecycle-memory").await;
         record_lineage(&store, "lifecycle-memory").await;
         let manifest = case_manifest(&policy);
-        store.create_memory_lifecycle_case(manifest.clone(), vec![case_item("lifecycle-memory")]).await.unwrap();
-        store.update_memory(astra_core::UpdateMemoryRequest {
-            id: MemoryId::new("lifecycle-memory").unwrap(),
-            expected_version: 1,
-            title: Some("Changed after preview".into()),
-            content: Some("Changed after preview.".into()),
-            tags: None,
-            confidence: None,
-            importance: None,
-            updated_at_ms: 1_500,
-        }).await.unwrap();
-        assert!(store.decide_memory_lifecycle_item(MemoryLifecycleDecisionRequest {
-            case_id: manifest.id,
-            source_fingerprint: format!("srcm-{}", "b".repeat(64)),
-            expected_memory_version: 1,
-            decision: MemoryLifecycleDecisionKind::Archive,
-            actor_id: "reviewer".into(),
-            reason: "stale snapshot".into(),
-            decided_at_ms: 2_100,
-        }).await.is_err());
-        let memory = store.get_memory(MemoryId::new("lifecycle-memory").unwrap()).await.unwrap().unwrap();
+        store
+            .create_memory_lifecycle_case(manifest.clone(), vec![case_item("lifecycle-memory")])
+            .await
+            .unwrap();
+        store
+            .update_memory(astra_core::UpdateMemoryRequest {
+                id: MemoryId::new("lifecycle-memory").unwrap(),
+                expected_version: 1,
+                title: Some("Changed after preview".into()),
+                content: Some("Changed after preview.".into()),
+                tags: None,
+                confidence: None,
+                importance: None,
+                updated_at_ms: 1_500,
+            })
+            .await
+            .unwrap();
+        assert!(store
+            .decide_memory_lifecycle_item(MemoryLifecycleDecisionRequest {
+                case_id: manifest.id,
+                source_fingerprint: format!("srcm-{}", "b".repeat(64)),
+                expected_memory_version: 1,
+                decision: MemoryLifecycleDecisionKind::Archive,
+                actor_id: "reviewer".into(),
+                reason: "stale snapshot".into(),
+                decided_at_ms: 2_100,
+            })
+            .await
+            .is_err());
+        let memory = store
+            .get_memory(MemoryId::new("lifecycle-memory").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(memory.status, astra_core::MemoryStatus::Active);
         assert_eq!(memory.version, 2);
         store.close().await;
@@ -870,11 +931,7 @@ mod tests {
             .unwrap();
         assert_eq!(after.status, astra_core::MemoryStatus::Archived);
         assert_eq!(after.version, 2);
-        let resolved = lifecycle
-            .get_case(case.manifest.id)
-            .await
-            .unwrap()
-            .unwrap();
+        let resolved = lifecycle.get_case(case.manifest.id).await.unwrap().unwrap();
         assert_eq!(resolved.pending_count(), 0);
         store.close().await;
     }
@@ -889,20 +946,32 @@ mod tests {
         record_lineage(&store, "lifecycle-memory").await;
         let manifest = case_manifest(&policy);
         let item = case_item("lifecycle-memory");
-        store.create_memory_lifecycle_case(manifest.clone(), vec![item.clone()]).await.unwrap();
-        store.decide_memory_lifecycle_item(MemoryLifecycleDecisionRequest {
-            case_id: manifest.id,
-            source_fingerprint: item.source_fingerprint,
-            expected_memory_version: 1,
-            decision: MemoryLifecycleDecisionKind::Retain,
-            actor_id: "reviewer".into(),
-            reason: "retain after review".into(),
-            decided_at_ms: 2_100,
-        }).await.unwrap();
-        assert!(sqlx::query("UPDATE memory_lifecycle_decisions SET reason = 'rewritten'")
-            .execute(&store.pool).await.is_err());
+        store
+            .create_memory_lifecycle_case(manifest.clone(), vec![item.clone()])
+            .await
+            .unwrap();
+        store
+            .decide_memory_lifecycle_item(MemoryLifecycleDecisionRequest {
+                case_id: manifest.id,
+                source_fingerprint: item.source_fingerprint,
+                expected_memory_version: 1,
+                decision: MemoryLifecycleDecisionKind::Retain,
+                actor_id: "reviewer".into(),
+                reason: "retain after review".into(),
+                decided_at_ms: 2_100,
+            })
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query("UPDATE memory_lifecycle_decisions SET reason = 'rewritten'")
+                .execute(&store.pool)
+                .await
+                .is_err()
+        );
         assert!(sqlx::query("DELETE FROM memory_lifecycle_decisions")
-            .execute(&store.pool).await.is_err());
+            .execute(&store.pool)
+            .await
+            .is_err());
         store.close().await;
     }
 }

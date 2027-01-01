@@ -6,9 +6,8 @@
 //! persists its decision in one transaction.
 
 use crate::{
-    MemoryEngine, MemoryId, MemoryOrigin, MemorySourceLineageEngine,
-    MemorySourceLineageQuery, MemorySourceLineageTarget, MemorySourceTrust,
-    MemorySourceGovernanceEngine, MemoryStatus,
+    MemoryEngine, MemoryId, MemoryOrigin, MemorySourceGovernanceEngine, MemorySourceLineageEngine,
+    MemorySourceLineageQuery, MemorySourceLineageTarget, MemorySourceTrust, MemoryStatus,
 };
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -40,7 +39,11 @@ impl MemorySourceRetentionPolicy {
         validate_source_key(&self.source_key)?;
         validate_retention(self.retention_ms)?;
         validate_timestamp(self.updated_at_ms, "retention_policy.updated_at_ms")?;
-        validate_text(&self.updated_by, "retention_policy.updated_by", MAX_ACTOR_CHARS)?;
+        validate_text(
+            &self.updated_by,
+            "retention_policy.updated_by",
+            MAX_ACTOR_CHARS,
+        )?;
         validate_text(&self.reason, "retention_policy.reason", MAX_REASON_CHARS)?;
         if self.version == 0 {
             bail!("retention_policy.version must be greater than zero");
@@ -92,8 +95,16 @@ impl MemorySourceRetentionPolicyEvent {
         if self.version == 0 {
             bail!("retention_policy_event.version must be greater than zero");
         }
-        validate_text(&self.actor_id, "retention_policy_event.actor_id", MAX_ACTOR_CHARS)?;
-        validate_text(&self.reason, "retention_policy_event.reason", MAX_REASON_CHARS)?;
+        validate_text(
+            &self.actor_id,
+            "retention_policy_event.actor_id",
+            MAX_ACTOR_CHARS,
+        )?;
+        validate_text(
+            &self.reason,
+            "retention_policy_event.reason",
+            MAX_REASON_CHARS,
+        )?;
         validate_timestamp(self.changed_at_ms, "retention_policy_event.changed_at_ms")
     }
 }
@@ -107,7 +118,9 @@ impl MemoryLifecycleCaseId {
         let value = value.into();
         if value.len() != 68
             || !value.starts_with("lcs-")
-            || !value[4..].bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || !value[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             bail!("memory_lifecycle.case_id is invalid");
         }
@@ -217,7 +230,10 @@ impl MemoryLifecycleCaseItem {
         if self.expected_memory_version == 0 {
             bail!("memory_lifecycle.expected_memory_version must be greater than zero");
         }
-        validate_timestamp(self.source_recorded_at_ms, "memory_lifecycle.source_recorded_at_ms")?;
+        validate_timestamp(
+            self.source_recorded_at_ms,
+            "memory_lifecycle.source_recorded_at_ms",
+        )?;
         if let Some(decision) = &self.decision {
             decision.validate()?;
             if decision.case_id != *case_id
@@ -268,7 +284,10 @@ impl MemoryLifecycleCase {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.items.iter().filter(|item| item.decision.is_none()).count()
+        self.items
+            .iter()
+            .filter(|item| item.decision.is_none())
+            .count()
     }
 
     pub fn resolved_count(&self) -> usize {
@@ -402,7 +421,12 @@ impl MemorySourceLifecycleEngine {
         lineage: MemorySourceLineageEngine,
         memory: MemoryEngine,
     ) -> Self {
-        Self { store, governance, lineage, memory }
+        Self {
+            store,
+            governance,
+            lineage,
+            memory,
+        }
     }
 
     pub async fn set_policy(
@@ -440,7 +464,10 @@ impl MemorySourceLifecycleEngine {
         if !(1..=MAX_MEMORY_SOURCE_LIFECYCLE_CASES).contains(&limit) {
             bail!("memory_lifecycle.event_limit is invalid");
         }
-        let events = self.store.list_source_retention_events(source_key, limit).await?;
+        let events = self
+            .store
+            .list_source_retention_events(source_key, limit)
+            .await?;
         if events.len() > limit as usize {
             bail!("retention policy store exceeded the requested event limit");
         }
@@ -512,7 +539,9 @@ impl MemorySourceLifecycleEngine {
                 continue;
             };
             if trigger == MemoryLifecycleTrigger::RetentionDue {
-                let retention_ms = policy.retention_ms.context("retention period disappeared")?;
+                let retention_ms = policy
+                    .retention_ms
+                    .context("retention period disappeared")?;
                 let due_at = entry
                     .recorded_at_ms
                     .checked_add(retention_ms)
@@ -526,9 +555,13 @@ impl MemorySourceLifecycleEngine {
             };
             if memory.status != MemoryStatus::Active
                 || memory.provenance.origin != MemoryOrigin::Imported
-                || !memory.provenance.reference.as_deref().is_some_and(|reference| {
-                    reference.starts_with(&format!("astra-import:{source_key}:"))
-                })
+                || !memory
+                    .provenance
+                    .reference
+                    .as_deref()
+                    .is_some_and(|reference| {
+                        reference.starts_with(&format!("astra-import:{source_key}:"))
+                    })
             {
                 continue;
             }
@@ -568,10 +601,7 @@ impl MemorySourceLifecycleEngine {
         Ok(case)
     }
 
-    pub async fn get_case(
-        &self,
-        id: MemoryLifecycleCaseId,
-    ) -> Result<Option<MemoryLifecycleCase>> {
+    pub async fn get_case(&self, id: MemoryLifecycleCaseId) -> Result<Option<MemoryLifecycleCase>> {
         let case = self.store.get_memory_lifecycle_case(id).await?;
         if let Some(case) = &case {
             case.validate()?;
@@ -584,7 +614,10 @@ impl MemorySourceLifecycleEngine {
         query: MemoryLifecycleCaseListQuery,
     ) -> Result<Vec<MemoryLifecycleCase>> {
         query.validate()?;
-        let cases = self.store.list_memory_lifecycle_cases(query.clone()).await?;
+        let cases = self
+            .store
+            .list_memory_lifecycle_cases(query.clone())
+            .await?;
         if cases.len() > query.limit as usize {
             bail!("memory lifecycle store exceeded the requested case limit");
         }
@@ -664,7 +697,9 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > 96
         || value.chars().any(char::is_control)
-        || value.chars().any(|character| matches!(character, '/' | '\\' | ':'))
+        || value
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | ':'))
     {
         bail!("memory_lifecycle.source_key must be a logical source key");
     }

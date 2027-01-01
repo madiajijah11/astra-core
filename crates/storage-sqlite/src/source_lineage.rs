@@ -585,37 +585,69 @@ mod tests {
             .unwrap();
         let batch = setup_batch(&store).await;
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_source_retention_events_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_cases_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_items_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_items_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_update")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_decisions_no_delete")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP INDEX idx_memory_lifecycle_cases_source")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP INDEX idx_memory_lifecycle_items_target")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP INDEX idx_memory_lifecycle_decisions_time")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_decisions")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_case_items")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_lifecycle_cases")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_source_retention_events")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("DROP TABLE memory_source_retention_policies")
-            .execute(&store.pool).await.unwrap();
+            .execute(&store.pool)
+            .await
+            .unwrap();
         sqlx::query("PRAGMA user_version = 15")
             .execute(&store.pool)
             .await

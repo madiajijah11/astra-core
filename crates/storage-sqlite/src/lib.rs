@@ -42,8 +42,9 @@ use std::{
 mod import_journal;
 mod maintenance;
 mod source_governance;
-mod source_lineage;
+
 mod source_lifecycle;
+mod source_lineage;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
 const SCHEMA_VERSION: i64 = 16;
@@ -1582,16 +1583,38 @@ async fn create_schema_v16(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
     .context("failed to create memory lifecycle decision index")?;
 
     for (name, table) in [
-        ("memory_source_retention_events_no_update", "memory_source_retention_events"),
-        ("memory_source_retention_events_no_delete", "memory_source_retention_events"),
+        (
+            "memory_source_retention_events_no_update",
+            "memory_source_retention_events",
+        ),
+        (
+            "memory_source_retention_events_no_delete",
+            "memory_source_retention_events",
+        ),
         ("memory_lifecycle_cases_no_update", "memory_lifecycle_cases"),
         ("memory_lifecycle_cases_no_delete", "memory_lifecycle_cases"),
-        ("memory_lifecycle_items_no_update", "memory_lifecycle_case_items"),
-        ("memory_lifecycle_items_no_delete", "memory_lifecycle_case_items"),
-        ("memory_lifecycle_decisions_no_update", "memory_lifecycle_decisions"),
-        ("memory_lifecycle_decisions_no_delete", "memory_lifecycle_decisions"),
+        (
+            "memory_lifecycle_items_no_update",
+            "memory_lifecycle_case_items",
+        ),
+        (
+            "memory_lifecycle_items_no_delete",
+            "memory_lifecycle_case_items",
+        ),
+        (
+            "memory_lifecycle_decisions_no_update",
+            "memory_lifecycle_decisions",
+        ),
+        (
+            "memory_lifecycle_decisions_no_delete",
+            "memory_lifecycle_decisions",
+        ),
     ] {
-        let operation = if name.ends_with("no_update") { "UPDATE" } else { "DELETE" };
+        let operation = if name.ends_with("no_update") {
+            "UPDATE"
+        } else {
+            "DELETE"
+        };
         let sql = format!(
             "CREATE TRIGGER {name} BEFORE {operation} ON {table}
              BEGIN SELECT RAISE(ABORT, 'memory lifecycle audit data is immutable'); END"
