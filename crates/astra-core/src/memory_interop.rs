@@ -7,7 +7,11 @@
 
 use crate::{
     AgentId, HostMemoryWriteGate, HostMemoryWriteRequest, MemoryEngine, MemoryId, MemoryKind,
-    MemoryNamespace, MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelationId,
+    MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus,
+    MemoryImportConflictCode, MemoryImportItemOutcome, MemoryImportItemReceipt,
+    MemoryImportJournalErrorCode, MemoryImportJournalStore, MemoryImportManifest,
+    MemoryImportRelationshipOutcome, MemoryImportRelationshipReceipt, MemoryNamespace,
+    MemoryOrigin, MemoryProvenance, MemoryRecord, MemoryRelation, MemoryRelationId,
     MemoryRelationKind, MemoryRelationStore, MemoryScanQuery, MemoryScanStore, MemoryStatus,
     NewMemory, NewMemoryRelation, MAX_MEMORY_CONTENT_BYTES,
 };
@@ -335,6 +339,8 @@ pub struct MemoryImportPlan {
     pub source_key: String,
     pub agent_id: AgentId,
     pub namespace: MemoryNamespace,
+    pub format_version: u32,
+    pub bundle_sha256: String,
     pub items: Vec<MemoryImportPlanItem>,
     pub relationships: Vec<MemoryImportPlanRelation>,
     pub skipped_relationships: u32,
@@ -380,6 +386,7 @@ pub struct MemoryInteroperabilityEngine {
     scan_store: std::sync::Arc<dyn MemoryScanStore>,
     relation_store: Option<std::sync::Arc<dyn MemoryRelationStore>>,
     write_gate: HostMemoryWriteGate,
+    import_journal: Option<std::sync::Arc<dyn MemoryImportJournalStore>>,
 }
 
 impl MemoryInteroperabilityEngine {
@@ -394,7 +401,17 @@ impl MemoryInteroperabilityEngine {
             scan_store,
             relation_store,
             write_gate,
+            import_journal: None,
         }
+    }
+
+    /// Enable durable, metadata-only journaling for import batches.
+    pub fn with_import_journal(
+        mut self,
+        journal: std::sync::Arc<dyn MemoryImportJournalStore>,
+    ) -> Self {
+        self.import_journal = Some(journal);
+        self
     }
 
     /// Export active, unexpired records in stable ID order. The scan has a
@@ -683,10 +700,13 @@ impl MemoryInteroperabilityEngine {
             });
         }
 
+        let bundle_sha256 = canonical_bundle_sha256(bundle)?;
         Ok(MemoryImportPlan {
             source_key: target.source_key,
             agent_id: target.agent_id,
             namespace: target.namespace,
+            format_version: bundle.format_version,
+            bundle_sha256,
             items,
             relationships,
             skipped_relationships,
@@ -789,6 +809,35 @@ impl MemoryInteroperabilityEngine {
 
         Ok(report)
     }
+}
+
+fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
+    let json = bundle.to_json()?;
+    let digest = Sha256::digest(json.as_bytes());
+    let mut output = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut output, "{byte:02x}")?;
+    }
+    Ok(output)
+}
+
+fn memory_import_now_ms() -> Result<i64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .context("system clock is before Unix epoch")?;
+    i64::try_from(elapsed.as_millis()).context("system timestamp exceeds signed 64-bit range")
+}
+
+fn imported_relation_matches(existing: &MemoryRelation, expected: &NewMemoryRelation) -> bool {
+    let Ok(expected) = expected.clone().normalized() else {
+        return false;
+    };
+    existing.id == expected.id
+        && existing.source_id == expected.source_id
+        && existing.target_id == expected.target_id
+        && existing.kind == expected.kind
+        && existing.created_at_ms == expected.created_at_ms
 }
 
 fn imported_record_matches(existing: &MemoryRecord, expected: &NewMemory) -> bool {
