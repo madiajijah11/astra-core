@@ -34,7 +34,8 @@ import history.
   version, bundle digest, expected record/relationship counts, start/completion
   timestamps, status, aggregate outcome counts, and a bounded safe error code.
 - The manifest contains no memory content, titles, tags, raw paths, or
-  credentials.
+  credentials. Source keys and agent IDs are validated as logical labels and
+  identifiers, not filesystem paths.
 - Identical attempts resolve to the same batch. An already completed batch is
   returned as completed without replaying writes.
 - A changed bundle has a different digest and a separate batch. Insert-only
@@ -44,7 +45,9 @@ import history.
 ### Per-item receipts
 
 - Persist one receipt for each source memory ID and one for each source
-  relationship ID.
+  relationship ID. The receipt stores a domain-separated SHA-256 fingerprint
+  of the source ID, not the raw ID, so a source ID that resembles a filename or
+  path is not copied into the journal.
 - Memory outcomes are Created, AlreadyPresent, or Conflict.
 - Relationship outcomes are Created or AlreadyPresent.
 - Receipt keys are unique within a batch and immutable after insertion.
