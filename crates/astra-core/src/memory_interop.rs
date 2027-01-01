@@ -302,6 +302,9 @@ impl MemoryImportTarget {
             MAX_SOURCE_KEY_CHARS,
         )?;
         validate_interchange_key(&self.agent_id, "memory_import.agent_id", 128)?;
+        if self.agent_id.chars().any(|character| matches!(character, '/' | '\\\\' | ':')) {
+            bail!("memory_import.agent_id must be a logical identifier, not a filesystem path");
+        }
         self.namespace.validate()?;
         if let MemoryNamespace::Agent { agent_id } = &self.namespace {
             if agent_id != &self.agent_id {
@@ -430,7 +433,7 @@ impl MemoryImportPlan {
                 bail!("memory import plan contains duplicate source relationship IDs");
             }
             let expected_id = imported_relation_id(&self.source_key, &item.source_id)?;
-            if item.relation.id.as_str() != expected_id {
+            if item.relation.id.as_str() != expected_id.as_str() {
                 bail!("memory import plan contains a non-deterministic target relationship ID");
             }
             if !relation_targets.insert(item.relation.id.as_str().to_owned()) {
