@@ -1220,7 +1220,17 @@ impl MemoryInteroperabilityEngine {
 }
 
 fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
-    let json = bundle.to_json()?;
+    // Export timestamps, exporter labels, and source array order do not change
+    // the imported records. Normalize them so re-reading the same Obsidian
+    // directory yields the same batch identity across separate CLI invocations.
+    let mut canonical = bundle.clone();
+    canonical.exporter = "astra-memory-interchange".to_owned();
+    canonical.exported_at_ms = 0;
+    canonical.records.sort_by(|left, right| left.id.cmp(&right.id));
+    canonical
+        .relationships
+        .sort_by(|left, right| left.id.cmp(&right.id));
+    let json = canonical.to_json()?;
     let digest = Sha256::digest(json.as_bytes());
     let mut output = String::with_capacity(64);
     for byte in digest {
