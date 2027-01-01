@@ -495,7 +495,7 @@ fn validate_source_key(value: &str) -> Result<()> {
         || value != value.trim()
         || value.chars().count() > MAX_IMPORT_SOURCE_KEY_CHARS
         || value.chars().any(char::is_control)
-        || value.contains(['/', '\\', ':'])
+        || value.chars().any(|character| matches!(character, '/' | '\\\\' | ':'))
     {
         bail!("memory_import.source_key must be a logical label, not a filesystem path");
     }
