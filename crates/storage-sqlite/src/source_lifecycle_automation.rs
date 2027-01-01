@@ -36,7 +36,7 @@ async fn ensure_active_maintenance_lease(
             != Some(lease.owner_id.as_str())
         || row
             .try_get::<Option<i64>, _>("lease_expires_at_ms")?
-            .is_none_or(|expires_at| expires_at <= now_ms)
+            .map_or(true, |expires_at| expires_at <= now_ms)
     {
         bail!("memory lifecycle automation lost the parent maintenance fencing token");
     }
@@ -414,7 +414,7 @@ mod tests {
         MemorySourceGovernanceEngine, MemorySourceGovernanceStore, MemorySourceLifecycleEngine,
         MemorySourceLifecycleStore, MemorySourceLineageEngine, MemorySourceLineageStore,
         MemorySourceTrust, MemoryStore, NewMemory, RegisterMemorySourceRequest,
-        SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest,
+        SetMemorySourceTrustRequest,
     };
     use std::sync::Arc;
     use tempfile::TempDir;
