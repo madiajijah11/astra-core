@@ -293,13 +293,12 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
         11 => {
             create_schema_v12(&mut transaction).await?;
             create_schema_v13(&mut transaction).await?;
-            create_schema_v13(&mut transaction).await?;
         }
         12 => create_schema_v13(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
-                "SQLite session database schema version {version} is unsupported; expected 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, or {SCHEMA_VERSION}"
+                "SQLite session database schema version {version} is unsupported; expected a version from 0 through {SCHEMA_VERSION}"
             );
         }
     }
