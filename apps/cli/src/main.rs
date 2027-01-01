@@ -1,4 +1,6 @@
 use anyhow::{bail, Context, Result};
+use cap_primitives::fs::open_dir_nofollow;
+use cap_std::{ambient_authority, fs::Dir as CapDir, fs::OpenOptions as CapOpenOptions};
 use astra_core::{
     AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportTarget,
@@ -10,7 +12,8 @@ use astra_core::{
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
-    path::{Path, PathBuf},
+    io::Write as _,
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -500,25 +503,75 @@ async fn write_export(
             write_new_file(output, content.as_bytes()).await?;
         }
         MemoryFormatArg::Obsidian => {
-            match tokio::fs::symlink_metadata(output).await {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("refusing to export into a symlinked Obsidian directory");
-                }
-                Ok(metadata) if !metadata.is_dir() => {
-                    bail!("Obsidian export destination must be a directory");
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            tokio::fs::create_dir_all(output).await?;
             let notes = MemoryInteroperabilityEngine::to_obsidian_notes(bundle)?;
-            for note in notes {
-                let path = output.join(note.filename);
-                write_new_file(&path, note.markdown.as_bytes()).await?;
-            }
+            let output = output.to_path_buf();
+            tokio::task::spawn_blocking(move || write_obsidian_notes(&output, notes))
+                .await
+                .context("Obsidian export worker failed")??;
         }
     }
+    Ok(())
+}
+
+fn open_export_directory(output: &Path) -> Result<CapDir> {
+    let directory_name = output
+        .file_name()
+        .context("Obsidian export destination must name a directory")?;
+    let directory_name = Path::new(directory_name);
+    let parent_path = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let parent = CapDir::open_ambient_dir(parent_path, ambient_authority())
+        .with_context(|| format!("failed to open export parent '{}'", parent_path.display()))?;
+
+    match parent.create_dir(directory_name) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to create Obsidian export directory '{}'", output.display())
+            });
+        }
+    }
+
+    // Open the final component without following symlinks. Keep the returned
+    // directory handle and perform every note write relative to that handle.
+    // A later rename or symlink replacement of the path cannot redirect writes.
+    let parent_handle = parent.into_std_file();
+    let directory_handle = open_dir_nofollow(&parent_handle, directory_name).with_context(|| {
+        format!(
+            "refusing to export into a symlink or non-directory '{}'",
+            output.display()
+        )
+    })?;
+
+    Ok(CapDir::from_std_file(directory_handle))
+}
+
+fn write_obsidian_notes(output: &Path, notes: Vec<ObsidianMemoryNote>) -> Result<()> {
+    let directory = open_export_directory(output)?;
+
+    for note in notes {
+        let path = Path::new(&note.filename);
+        let mut components = path.components();
+        if !matches!(components.next(), Some(Component::Normal(_))) || components.next().is_some()
+        {
+            bail!("Obsidian export note filename must be a single path component");
+        }
+
+        let mut options = CapOpenOptions::new();
+        options.write(true).create_new(true);
+        let mut file = directory
+            .open_with(path, &options)
+            .with_context(|| format!("refusing to overwrite or create Obsidian note '{}'", note.filename))?;
+        file.write_all(note.markdown.as_bytes())
+            .with_context(|| format!("failed to write Obsidian note '{}'", note.filename))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync Obsidian note '{}'", note.filename))?;
+    }
+
     Ok(())
 }
 
@@ -668,4 +721,91 @@ fn load_config(path: Option<&Path>) -> Result<AstraConfig> {
 fn init_logging(filter: &str) {
     let filter = EnvFilter::try_new(filter).unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{open_export_directory, write_new_file_in_dir};
+    use anyhow::Result;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    #[cfg(unix)]
+    fn test_root(label: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after Unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "astra-cli-{label}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obsidian_export_rejects_a_symlinked_destination() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = test_root("symlink-root");
+        fs::create_dir_all(&root)?;
+        let target = root.join("target");
+        let output = root.join("export");
+        fs::create_dir(&target)?;
+        symlink(&target, &output)?;
+
+        let result = open_export_directory(&output);
+        assert!(result.is_err(), "a symlinked export root must be rejected");
+        assert!(fs::read_dir(&target)?.next().is_none());
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn obsidian_export_writes_to_the_pinned_directory_after_path_replacement() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = test_root("pinned-root");
+        fs::create_dir_all(&root)?;
+        let output = root.join("export");
+        let pinned = root.join("pinned");
+        let redirected = root.join("redirected");
+        fs::create_dir(&redirected)?;
+
+        let directory = open_export_directory(&output)?;
+        fs::rename(&output, &pinned)?;
+        symlink(&redirected, &output)?;
+
+        write_new_file_in_dir(&directory, "private-memory.md", b"private memory")?;
+
+        assert_eq!(
+            fs::read(pinned.join("private-memory.md"))?,
+            b"private memory"
+        );
+        assert!(
+            !redirected.join("private-memory.md").exists(),
+            "replacing the path must not redirect the export"
+        );
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn write_new_file_in_dir(
+    directory: &cap_std::fs::Dir,
+    filename: &str,
+    content: &[u8],
+) -> Result<()> {
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = directory.open_with(filename, &options)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    Ok(())
 }
