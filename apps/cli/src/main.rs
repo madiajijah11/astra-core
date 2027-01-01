@@ -779,7 +779,7 @@ mod tests {
         fs::rename(&output, &pinned)?;
         symlink(&redirected, &output)?;
 
-        write_new_file_in_dir(&directory, Path::new("private-memory.md"), b"private memory")?;
+        write_new_file_in_dir(&directory, std::path::Path::new("private-memory.md"), b"private memory")?;
 
         assert_eq!(
             fs::read(pinned.join("private-memory.md"))?,
