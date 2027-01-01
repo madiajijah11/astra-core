@@ -3,13 +3,17 @@ use astra_core::{
     AstraConfig, ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate,
     MemoryEngine, MemoryExportRequest, MemoryExportScope, MemoryImportBatchId,
     MemoryImportJournalStore, MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
-    MemoryInteroperabilityEngine, MemoryNamespace, MemoryOrigin, MemoryRelationStore,
-    MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
-    MemorySourceGovernanceStore, MemorySourceLineageEngine, MemorySourceLineageQuery,
-    MemorySourceLineageStore, MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceTrust,
-    MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
-    RegisterMemorySourceRequest, SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger,
-    ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
+    MemoryInteroperabilityEngine, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
+    MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleTrigger,
+    MemoryNamespace, MemoryOrigin, MemoryRelationStore, MemoryScanStore,
+    MemorySourceEventListQuery, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
+    MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
+    MemorySourceLineageQuery, MemorySourceLineageStore, MemorySourceLineageTarget,
+    MemorySourceListQuery, MemorySourceRetentionPolicy, MemorySourceTrust, MemoryStore,
+    MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
+    SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest, ToolCallId,
+    ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
+    MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
 use cap_primitives::fs::open_dir_nofollow;
@@ -250,6 +254,107 @@ enum MemoryCommands {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
+    /// Create or update a source retention policy using optimistic concurrency.
+    SetSourceRetentionPolicy {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        /// Age-based review window in days; omit to disable age-based review.
+        #[arg(long)]
+        retention_days: Option<u32>,
+        /// Whether a Blocked source may open a review case (not an archive action).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        review_on_block: bool,
+        /// Omit for first creation; required when updating an existing policy.
+        #[arg(long)]
+        expected_version: Option<u64>,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Inspect a source retention policy and its immutable change history.
+    SourceRetentionPolicy {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, default_value_t = 50)]
+        event_limit: u32,
+    },
+    /// Open a read-only lifecycle review for a Blocked source or retention-due memories.
+    OpenSourceLifecycleReview {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, value_enum)]
+        trigger: LifecycleTriggerArg,
+    },
+    /// List lifecycle review cases for one source.
+    SourceLifecycleCases {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Inspect one lifecycle review case without displaying memory content.
+    SourceLifecycleCase {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        case_id: String,
+    },
+    /// Explicitly retain or archive one item from a lifecycle review case.
+    DecideSourceLifecycleItem {
+        #[arg(long)]
+        database_path: PathBuf,
+        #[arg(long)]
+        case_id: String,
+        #[arg(long)]
+        source_fingerprint: String,
+        #[arg(long)]
+        expected_memory_version: u64,
+        #[arg(long, value_enum)]
+        decision: LifecycleDecisionArg,
+        #[arg(long)]
+        actor_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LifecycleTriggerArg {
+    SourceBlocked,
+    RetentionDue,
+}
+
+impl From<LifecycleTriggerArg> for MemoryLifecycleTrigger {
+    fn from(value: LifecycleTriggerArg) -> Self {
+        match value {
+            LifecycleTriggerArg::SourceBlocked => Self::SourceBlocked,
+            LifecycleTriggerArg::RetentionDue => Self::RetentionDue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LifecycleDecisionArg {
+    Retain,
+    Archive,
+}
+
+impl From<LifecycleDecisionArg> for MemoryLifecycleDecisionKind {
+    fn from(value: LifecycleDecisionArg) -> Self {
+        match value {
+            LifecycleDecisionArg::Retain => Self::Retain,
+            LifecycleDecisionArg::Archive => Self::Archive,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -809,6 +914,136 @@ async fn run_memory(command: MemoryCommands) -> Result<()> {
             print_source_lineage(&records);
             store.close().await;
         }
+        MemoryCommands::SetSourceRetentionPolicy {
+            database_path,
+            source_key,
+            retention_days,
+            review_on_block,
+            expected_version,
+            actor_id,
+            reason,
+        } => {
+            let retention_ms = match retention_days {
+                Some(days) => Some(
+                    i64::from(days)
+                        .checked_mul(24 * 60 * 60 * 1_000)
+                        .context("retention days exceed the supported range")?,
+                ),
+                None => None,
+            };
+            if retention_days == Some(0) {
+                bail!("--retention-days must be greater than zero; omit it to disable age-based review");
+            }
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            let policy = lifecycle
+                .set_policy(SetMemorySourceRetentionPolicyRequest {
+                    source_key,
+                    retention_ms,
+                    review_on_block,
+                    expected_version,
+                    actor_id,
+                    reason,
+                    updated_at_ms: unix_now_ms()?,
+                })
+                .await?;
+            print_source_retention_policy(&policy);
+            store.close().await;
+        }
+        MemoryCommands::SourceRetentionPolicy {
+            database_path,
+            source_key,
+            event_limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            match lifecycle.get_policy(&source_key).await? {
+                Some(policy) => print_source_retention_policy(&policy),
+                None => println!("No retention policy configured for source={source_key}"),
+            }
+            let events = lifecycle.policy_events(&source_key, event_limit).await?;
+            for event in events {
+                println!(
+                    "  event version={} retention_ms={:?} review_on_block={} at={} actor={} reason={}",
+                    event.version, event.retention_ms, event.review_on_block,
+                    event.changed_at_ms, event.actor_id, event.reason
+                );
+            }
+            store.close().await;
+        }
+        MemoryCommands::OpenSourceLifecycleReview {
+            database_path,
+            source_key,
+            trigger,
+        } => {
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            let case = lifecycle
+                .open_review(&source_key, trigger.into(), unix_now_ms()?)
+                .await?;
+            print_memory_lifecycle_case(&case);
+            println!("Review snapshot created. No memory was changed.");
+            store.close().await;
+        }
+        MemoryCommands::SourceLifecycleCases {
+            database_path,
+            source_key,
+            limit,
+        } => {
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            let cases = lifecycle
+                .list_cases(MemoryLifecycleCaseListQuery { source_key, limit })
+                .await?;
+            for case in cases {
+                print_memory_lifecycle_case(&case);
+            }
+            store.close().await;
+        }
+        MemoryCommands::SourceLifecycleCase {
+            database_path,
+            case_id,
+        } => {
+            let id = MemoryLifecycleCaseId::new(case_id)?;
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            let case = lifecycle
+                .get_case(id.clone())
+                .await?
+                .with_context(|| format!("memory lifecycle case '{id}' does not exist"))?;
+            print_memory_lifecycle_case(&case);
+            store.close().await;
+        }
+        MemoryCommands::DecideSourceLifecycleItem {
+            database_path,
+            case_id,
+            source_fingerprint,
+            expected_memory_version,
+            decision,
+            actor_id,
+            reason,
+        } => {
+            let id = MemoryLifecycleCaseId::new(case_id)?;
+            let store = open_store(&database_path).await?;
+            let lifecycle = memory_source_lifecycle_engine(store.clone());
+            let result = lifecycle
+                .decide(MemoryLifecycleDecisionRequest {
+                    case_id: id,
+                    source_fingerprint,
+                    expected_memory_version,
+                    decision: decision.into(),
+                    actor_id,
+                    reason,
+                    decided_at_ms: unix_now_ms()?,
+                })
+                .await?;
+            println!(
+                "Lifecycle decision recorded: case={} memory={} decision={:?} resulting_version={} actor={} at={}",
+                result.case_id, result.target_memory_id, result.decision,
+                result.resulting_memory_version, result.actor_id, result.decided_at_ms
+            );
+            store.close().await;
+        }
     }
     Ok(())
 }
@@ -821,6 +1056,49 @@ fn memory_source_governance(store: Arc<SqliteSessionStore>) -> MemorySourceGover
 fn memory_source_lineage_engine(store: Arc<SqliteSessionStore>) -> MemorySourceLineageEngine {
     let lineage_store: Arc<dyn MemorySourceLineageStore> = store;
     MemorySourceLineageEngine::new(lineage_store)
+}
+
+fn memory_source_lifecycle_engine(store: Arc<SqliteSessionStore>) -> MemorySourceLifecycleEngine {
+    let lifecycle_store: Arc<dyn MemorySourceLifecycleStore> = store.clone();
+    let memory_store: Arc<dyn MemoryStore> = store.clone();
+    MemorySourceLifecycleEngine::new(
+        lifecycle_store,
+        memory_source_governance(store.clone()),
+        memory_source_lineage_engine(store),
+        MemoryEngine::new(memory_store),
+    )
+}
+
+fn print_source_retention_policy(policy: &MemorySourceRetentionPolicy) {
+    println!(
+        "source={} retention_ms={:?} review_on_block={} version={} updated_at_ms={} updated_by={} reason={}",
+        policy.source_key, policy.retention_ms, policy.review_on_block,
+        policy.version, policy.updated_at_ms, policy.updated_by, policy.reason
+    );
+}
+
+fn print_memory_lifecycle_case(case: &astra_core::MemoryLifecycleCase) {
+    println!(
+        "case={} source={} trigger={:?} trust={:?} trust_version={} policy_version={} created_at_ms={} items={} pending={} resolved={}",
+        case.manifest.id, case.manifest.source_key, case.manifest.trigger,
+        case.manifest.source_trust, case.manifest.source_trust_version,
+        case.manifest.policy_version, case.manifest.created_at_ms, case.items.len(),
+        case.pending_count(), case.resolved_count()
+    );
+    for item in &case.items {
+        match &item.decision {
+            Some(decision) => println!(
+                "  memory={} source_fingerprint={} expected_version={} decision={:?} resulting_version={} actor={} at={}",
+                item.memory_id, item.source_fingerprint, item.expected_memory_version,
+                decision.decision, decision.resulting_memory_version, decision.actor_id,
+                decision.decided_at_ms
+            ),
+            None => println!(
+                "  memory={} source_fingerprint={} expected_version={} decision=pending",
+                item.memory_id, item.source_fingerprint, item.expected_memory_version
+            ),
+        }
+    }
 }
 
 fn print_source_lineage(records: &[astra_core::MemorySourceLineageRecord]) {

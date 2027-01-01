@@ -589,3 +589,24 @@ cargo run -p astra-cli -- memory batch-lineage --database-path .\\data\\astra.sq
 Blocking a source stops future imports but does not automatically delete or
 archive its existing memories. SQLite schema v15 adds the durable lineage
 ledger. See docs/specification/milestone-2d10-memory-source-lineage.md.
+
+
+### Memory Lifecycle Governance — Milestone 2D.11
+
+Source retention is configured as a versioned, auditable policy. A Blocked
+source or a retention-due source can open a read-only review case; this does not
+change active memories. Each memory requires an explicit `retain` or
+`archive` decision. Archive checks the snapshot memory version and imported
+source provenance, then updates the memory and appends the decision in one
+SQLite transaction. No memory content is deleted automatically.
+
+```powershell
+cargo run -p astra-cli -- memory set-source-retention-policy --database-path .\data\astra.sqlite --source-key obsidian-main-vault --retention-days 365 --review-on-block true --actor-id operator --reason "Annual source review"
+cargo run -p astra-cli -- memory open-source-lifecycle-review --database-path .\data\astra.sqlite --source-key obsidian-main-vault --trigger retention-due
+cargo run -p astra-cli -- memory source-lifecycle-case --database-path .\data\astra.sqlite --case-id lcs-<64-hex-digest>
+cargo run -p astra-cli -- memory decide-source-lifecycle-item --database-path .\data\astra.sqlite --case-id lcs-<64-hex-digest> --source-fingerprint srcm-<64-hex-digest> --expected-memory-version 1 --decision retain --actor-id operator --reason "Keep after review"
+```
+
+SQLite schema v16 adds source retention policies, audit events, immutable
+lifecycle case snapshots, and per-memory lifecycle decisions. See
+docs/specification/milestone-2d11-memory-lifecycle-governance.md.

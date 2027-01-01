@@ -517,3 +517,24 @@ A source becoming Blocked prevents future imports but never triggers automatic
 archive or deletion of its prior targets. Operators inspect the bounded
 source/target/batch lineage query and then make any lifecycle decision through
 the separate explicit memory review or lifecycle APIs.
+
+
+## Memory lifecycle governance — Milestone 2D.11
+
+Retention policy is metadata attached to a registered source, separate from a
+memory's own expiry timestamp. The policy may enable an age-based review window
+and source-block review. Changes are optimistic-versioned and append an
+immutable event.
+
+A lifecycle case snapshots one source trust version, one policy version, and
+the source-lineage mappings for active imported memories. It includes no
+memory body. Source-block and retention-due triggers only open cases; they do
+not mutate memories.
+
+Each case item requires an explicit Retain or Archive decision. Retain appends
+a decision without changing the record. Archive validates the snapshot version
+and source provenance, then archives the memory and writes the decision in the
+same SQLite transaction. Stale memories are rejected. Archived content is not
+purged, and relationships are not deleted. Schema v16 holds current retention
+policies, append-only policy events, immutable case snapshots, and immutable
+per-item decisions.
