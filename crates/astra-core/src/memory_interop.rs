@@ -308,6 +308,9 @@ impl MemoryImportTarget {
                 bail!("private import namespace must match the host-authorized agent_id");
             }
         }
+        if self.source_key.contains('/') || self.source_key.contains('\\\\') || self.source_key.contains(':') {
+            bail!("memory_import.source_key must be a logical label, not a filesystem path");
+        }
         Ok(())
     }
 }
@@ -895,14 +898,20 @@ impl MemoryInteroperabilityEngine {
         // rewritten to manufacture a conflict outcome.
         if plan.conflict_count() > 0 {
             for item in &plan.items {
-                if item.status != MemoryImportItemStatus::Conflict
-                    || memory_receipts.contains_key(&item.source_id)
-                {
+                if item.status != MemoryImportItemStatus::Conflict {
+                    continue;
+                }
+                let receipt_source_id = memory_import_receipt_fingerprint(
+                    "srcm-",
+                    &plan.source_key,
+                    &item.source_id,
+                )?;
+                if memory_receipts.contains_key(&receipt_source_id) {
                     continue;
                 }
                 let receipt = MemoryImportItemReceipt {
                     batch_id: batch_id.clone(),
-                    source_id: item.source_id.clone(),
+                    source_id: receipt_source_id.clone(),
                     target_id: item.target_id.clone(),
                     outcome: MemoryImportItemOutcome::Conflict,
                     conflict_code: Some(MemoryImportConflictCode::TargetIdCollision),
@@ -925,11 +934,16 @@ impl MemoryInteroperabilityEngine {
         }
 
         for item in &plan.items {
+            let receipt_source_id = memory_import_receipt_fingerprint(
+                "srcm-",
+                &plan.source_key,
+                &item.source_id,
+            )?;
             let expected = item
                 .memory
                 .as_ref()
                 .context("memory import plan is missing its expected memory payload")?;
-            let prior_receipt = memory_receipts.get(&item.source_id).cloned();
+            let prior_receipt = memory_receipts.get(&receipt_source_id).cloned();
             let current = self.memory.get(item.target_id.clone()).await?;
 
             if let Some(receipt) = prior_receipt {
@@ -965,7 +979,7 @@ impl MemoryInteroperabilityEngine {
                 Some(existing) if imported_record_matches(&existing, expected) => {
                     let receipt = MemoryImportItemReceipt {
                         batch_id: batch_id.clone(),
-                        source_id: item.source_id.clone(),
+                        source_id: receipt_source_id.clone(),
                         target_id: item.target_id.clone(),
                         outcome: MemoryImportItemOutcome::AlreadyPresent,
                         conflict_code: None,
@@ -982,7 +996,7 @@ impl MemoryInteroperabilityEngine {
                     };
                     let receipt = MemoryImportItemReceipt {
                         batch_id: batch_id.clone(),
-                        source_id: item.source_id.clone(),
+                        source_id: receipt_source_id.clone(),
                         target_id: item.target_id.clone(),
                         outcome: MemoryImportItemOutcome::Conflict,
                         conflict_code: Some(conflict_code),
@@ -1027,7 +1041,7 @@ impl MemoryInteroperabilityEngine {
                         Ok(_) => {
                             let receipt = MemoryImportItemReceipt {
                                 batch_id: batch_id.clone(),
-                                source_id: item.source_id.clone(),
+                                source_id: receipt_source_id.clone(),
                                 target_id: item.target_id.clone(),
                                 outcome: MemoryImportItemOutcome::Created,
                                 conflict_code: None,
@@ -1040,7 +1054,7 @@ impl MemoryInteroperabilityEngine {
                             Some(existing) if imported_record_matches(&existing, expected) => {
                                 let receipt = MemoryImportItemReceipt {
                                     batch_id: batch_id.clone(),
-                                    source_id: item.source_id.clone(),
+                                    source_id: receipt_source_id.clone(),
                                     target_id: item.target_id.clone(),
                                     outcome: MemoryImportItemOutcome::AlreadyPresent,
                                     conflict_code: None,
@@ -1052,7 +1066,7 @@ impl MemoryInteroperabilityEngine {
                             Some(_) => {
                                 let receipt = MemoryImportItemReceipt {
                                     batch_id: batch_id.clone(),
-                                    source_id: item.source_id.clone(),
+                                    source_id: receipt_source_id.clone(),
                                     target_id: item.target_id.clone(),
                                     outcome: MemoryImportItemOutcome::Conflict,
                                     conflict_code: Some(MemoryImportConflictCode::TargetIdCollision),
@@ -1088,8 +1102,13 @@ impl MemoryInteroperabilityEngine {
 
         if let Some(relation_store) = &self.relation_store {
             for item in &plan.relationships {
-            let expected = item.relation.clone().normalized()?;
-            let prior_receipt = relationship_receipts.get(&item.source_id).cloned();
+                let receipt_source_id = memory_import_receipt_fingerprint(
+                    "srcr-",
+                    &plan.source_key,
+                    &item.source_id,
+                )?;
+                let expected = item.relation.clone().normalized()?;
+            let prior_receipt = relationship_receipts.get(&receipt_source_id).cloned();
             let existing_relations = relation_store
                 .list_memory_relations(expected.source_id.clone())
                 .await
@@ -1126,7 +1145,7 @@ impl MemoryInteroperabilityEngine {
                 if imported_relation_matches(existing, &expected) {
                     let receipt = MemoryImportRelationshipReceipt {
                         batch_id: batch_id.clone(),
-                        source_id: item.source_id.clone(),
+                        source_id: receipt_source_id.clone(),
                         target_id: expected.id.clone(),
                         outcome: MemoryImportRelationshipOutcome::AlreadyPresent,
                         recorded_at_ms: memory_import_now_ms()?,
@@ -1153,7 +1172,7 @@ impl MemoryInteroperabilityEngine {
                 Ok(_) => {
                     let receipt = MemoryImportRelationshipReceipt {
                         batch_id: batch_id.clone(),
-                        source_id: item.source_id.clone(),
+                        source_id: receipt_source_id.clone(),
                         target_id: expected.id.clone(),
                         outcome: MemoryImportRelationshipOutcome::Created,
                         recorded_at_ms: memory_import_now_ms()?,
@@ -1170,7 +1189,7 @@ impl MemoryInteroperabilityEngine {
                     }) {
                         let receipt = MemoryImportRelationshipReceipt {
                             batch_id: batch_id.clone(),
-                            source_id: item.source_id.clone(),
+                            source_id: receipt_source_id.clone(),
                             target_id: expected.id.clone(),
                             outcome: MemoryImportRelationshipOutcome::AlreadyPresent,
                             recorded_at_ms: memory_import_now_ms()?,
@@ -1216,6 +1235,28 @@ impl MemoryInteroperabilityEngine {
             relationships_skipped: plan.skipped_relationships,
         })
     }
+}
+
+fn memory_import_receipt_fingerprint(
+    prefix: &str,
+    source_key: &str,
+    source_id: &str,
+) -> Result<String> {
+    validate_interchange_key(source_key, "memory_import.source_key", MAX_SOURCE_KEY_CHARS)?;
+    validate_interchange_key(source_id, "memory_import.source_id", 128)?;
+    let identity = serde_json::to_vec(&(
+        "astra-memory-import-receipt-v1",
+        prefix,
+        source_key,
+        source_id,
+    ))?;
+    let digest = Sha256::digest(identity);
+    let mut suffix = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut suffix, "{byte:02x}")?;
+    }
+    Ok(format!("{prefix}{suffix}"))
 }
 
 fn canonical_bundle_sha256(bundle: &MemoryInterchangeBundle) -> Result<String> {
