@@ -216,6 +216,19 @@ impl MemoryImportJournalErrorCode {
     }
 }
 
+/// Trusted inputs used to construct one immutable import manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryImportManifestInput {
+    pub source_key: String,
+    pub agent_id: AgentId,
+    pub namespace: MemoryNamespace,
+    pub format_version: u32,
+    pub bundle_sha256: String,
+    pub expected_memory_count: u32,
+    pub expected_relationship_count: u32,
+    pub started_at_ms: i64,
+}
+
 /// Immutable identity and scope of one explicit import attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryImportManifest {
@@ -231,16 +244,17 @@ pub struct MemoryImportManifest {
 }
 
 impl MemoryImportManifest {
-    pub fn new(
-        source_key: String,
-        agent_id: AgentId,
-        namespace: MemoryNamespace,
-        format_version: u32,
-        bundle_sha256: String,
-        expected_memory_count: u32,
-        expected_relationship_count: u32,
-        started_at_ms: i64,
-    ) -> Result<Self> {
+    pub fn new(input: MemoryImportManifestInput) -> Result<Self> {
+        let MemoryImportManifestInput {
+            source_key,
+            agent_id,
+            namespace,
+            format_version,
+            bundle_sha256,
+            expected_memory_count,
+            expected_relationship_count,
+            started_at_ms,
+        } = input;
         let id = MemoryImportBatchId::derive(
             &source_key,
             &agent_id,
@@ -557,16 +571,16 @@ mod tests {
     use crate::MemoryNamespace;
 
     fn valid_manifest() -> MemoryImportManifest {
-        MemoryImportManifest::new(
-            "obsidian-main-vault".into(),
-            "assistant".into(),
-            MemoryNamespace::agent("assistant").unwrap(),
-            1,
-            "a".repeat(64),
-            2,
-            1,
-            1_000,
-        )
+        MemoryImportManifest::new(MemoryImportManifestInput {
+            source_key: "obsidian-main-vault".into(),
+            agent_id: "assistant".into(),
+            namespace: MemoryNamespace::agent("assistant").unwrap(),
+            format_version: 1,
+            bundle_sha256: "a".repeat(64),
+            expected_memory_count: 2,
+            expected_relationship_count: 1,
+            started_at_ms: 1_000,
+        })
         .unwrap()
     }
 
@@ -686,16 +700,16 @@ mod tests {
 
     #[test]
     fn source_key_rejects_filesystem_paths() {
-        assert!(MemoryImportManifest::new(
-            "../private-vault".into(),
-            "assistant".into(),
-            MemoryNamespace::agent("assistant").unwrap(),
-            1,
-            "a".repeat(64),
-            0,
-            0,
-            1_000,
-        )
+        assert!(MemoryImportManifest::new(MemoryImportManifestInput {
+            source_key: "../private-vault".into(),
+            agent_id: "assistant".into(),
+            namespace: MemoryNamespace::agent("assistant").unwrap(),
+            format_version: 1,
+            bundle_sha256: "a".repeat(64),
+            expected_memory_count: 0,
+            expected_relationship_count: 0,
+            started_at_ms: 1_000,
+        })
         .is_err());
     }
 
