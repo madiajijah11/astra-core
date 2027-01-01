@@ -1270,7 +1270,6 @@ impl MemoryInteroperabilityEngine {
             relationships_skipped: plan.skipped_relationships,
         })
     }
-    }
 }
 
 fn memory_import_receipt_fingerprint(
