@@ -9,6 +9,7 @@ pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod memory_context;
+pub mod memory_interop;
 pub mod memory_maintenance;
 pub mod memory_relations;
 pub mod memory_review;
@@ -113,6 +114,14 @@ pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_context::{
     HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContext, MemoryContextConfig,
     MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS, MAX_MEMORY_CONTEXT_TOKENS,
+};
+pub use memory_interop::{
+    MemoryExportRequest, MemoryExportScope, MemoryImportItemStatus, MemoryImportPlan,
+    MemoryImportPlanItem, MemoryImportPlanRelation, MemoryImportReport, MemoryImportTarget,
+    MemoryInterchangeBundle, MemoryInterchangeRecord, MemoryInterchangeRelation,
+    MemoryInteroperabilityEngine, ObsidianMemoryNote, MAX_MEMORY_INTERCHANGE_BYTES,
+    MAX_MEMORY_INTERCHANGE_RECORDS, MAX_MEMORY_INTERCHANGE_RELATIONS,
+    MEMORY_INTERCHANGE_FORMAT_VERSION,
 };
 pub use memory_maintenance::{
     MemoryMaintenanceCandidateSource, MemoryMaintenanceCheckpoint, MemoryMaintenanceClock,

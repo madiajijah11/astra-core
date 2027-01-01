@@ -449,3 +449,27 @@ The token count is currently a provider-neutral estimate based on UTF-8 byte
 length, not an exact model tokenizer count. Pending-turn retries retrieve
 memory again rather than restoring a prompt-time snapshot; deterministic memory
 snapshot replay is deferred.
+
+
+## Memory interoperability — Milestone 2D.7
+
+Interoperability is an explicit host operation, not a second live memory
+backend. The core defines a versioned JSON bundle and a strict Obsidian
+Markdown formatter/parser. Both formats carry supported record metadata;
+the imported namespace is omitted from the DTO and selected by the trusted
+host. Imported provenance is normalized to Imported with a stable source
+reference.
+
+Export requires an explicit Shared or Agent scope and scans active,
+unexpired records only. It is bounded and fails rather than silently producing
+a partial bundle. Relationships are carried only when both endpoints are in
+the export set; Supersedes is excluded because replaying it would mutate
+lifecycle state.
+
+Import is two-phase: preview builds a no-write plan, then the host separately
+applies that plan through HostMemoryWriteGate. Source IDs map to deterministic
+Astra IDs scoped by a host-defined source key. Exact retries are idempotent;
+mismatched existing rows are conflicts and abort before writes. Shared import
+requires explicit gate authorization. The CLI rejects filesystem symlinks,
+uses safe generated note names, refuses file overwrites, and requires an
+explicit confirmation flag for import.

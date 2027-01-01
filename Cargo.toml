@@ -20,6 +20,8 @@ async-stream = "0.3"
 async-trait = "0.1"
 axum = "0.7"
 boon = "0.6.1"
+cap-primitives = "3.4.6"
+cap-std = "3.4.6"
 clap = { version = "4", features = ["derive"] }
 futures-core = "0.3"
 futures-util = "0.3"
