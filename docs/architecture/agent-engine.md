@@ -760,3 +760,44 @@ Durable turn IDs remain the correlation key for execution/recovery inspection.
 
 The SQLite adapter exposes a lightweight `ping` query used by readiness.
 This adds no schema migration and uses the existing SQLite v18 database.
+
+## SQLite data operations and deployment — Milestone 2D.18
+
+The storage crate exposes explicit backup, restore, and verification operations
+without opening the application store or invoking schema migrations.
+
+- `verify_database` opens an existing file read-only, reads
+  `PRAGMA user_version`, validates the supported 0–18 range, runs
+  `PRAGMA integrity_check`, and rejects any `PRAGMA foreign_key_check` rows.
+  For an offline file without committed WAL frames it uses SQLite's immutable
+  read-only mode; with a non-empty WAL it uses a normal read-only WAL-aware
+  connection. It never changes journal mode or schema.
+- `backup_database` first verifies the source, then runs SQLite
+  `VACUUM INTO` against the live WAL database. This snapshots committed WAL
+  content into a standalone SQLite file instead of copying only the main
+  .sqlite file. The staged output is verified, flushed, and published through
+  a no-overwrite hard link. Unix backup files use mode 0600.
+- `restore_database` accepts only a self-contained verified backup. It
+  refuses a non-empty WAL sidecar and refuses any existing destination. The
+  staged copy is re-verified before publication. Restore preserves the source
+  `user_version`; the normal application startup performs additive migration.
+
+The CLI commands are `astra database backup`,
+`astra database verify`, and `astra database restore --confirm`. Backup
+and verify do not migrate. Restore does not migrate and never overwrites.
+The operator stops the service before restore, preserves the current database
+plus WAL/SHM sidecars, and restores to a new/empty path.
+
+The first-run `astra check-config` path now performs the provider-boundary
+checks required for V1: the configured conversation agent/provider profiles
+must load, the model ID cannot be an example placeholder, agent provider ID
+must match provider config ID, API and provider secret environment variables
+must exist, the API token must be at least 32 bytes, and the API bind address
+must be loopback. Remote access is through a TLS reverse proxy. This is a
+single-host single-operator deployment model; the API still does not trust
+forwarded client-IP headers.
+
+The deployment runbook documents Linux systemd with pre-start config
+validation, Nginx TLS/SSE proxying, Windows PowerShell start/stop and
+backup/restore, file/secret permissions, the non-encryption-at-rest boundary,
+retention, schema 0–18 upgrades, and backup-based rollback.

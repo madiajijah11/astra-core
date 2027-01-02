@@ -1,8 +1,8 @@
 # Astra Core V1 — Scope, Gap Audit, and Release Checklist
 
-**Audit baseline:** `main` at `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a`
+**Audit baseline:** `main` at `2ab2e9645c2bf6ab1c32f08afcdc810b088117d663f0f51b083e73733194e789`
 **Audit date:** 2027-01-02
-**Status:** 2D.16 is merged with post-merge Ubuntu/Windows CI green; 2D.17 implementation and Ubuntu/Windows CI are green on PR #13, with a P1 cross-agent cursor finding fixed and its review thread resolved; refreshed security review and merge are pending.
+**Status:** 2D.16 and 2D.17 are merged with post-merge Ubuntu/Windows CI green; 2D.18 is in progress on its independent main-based branch.
 
 ## 1. V1 finish line
 
@@ -53,8 +53,8 @@ Any item outside this list requires an explicit post-V1 scope decision. It must 
 | Runtime/maintenance | Optional durable memory-maintenance worker with lifecycle automation; config validation requires the conversation and maintenance paths to resolve to the same SQLite file when both are enabled. | Implemented in 2D.16 |
 | CLI | Status/config validation, turn recovery/reconciliation, memory interchange and source/lifecycle commands. | Implemented; no CLI session chat surface |
 | Operations | Graceful API shutdown, tracing filter, bounded request/turn/rate limits, schema migration through SQLite v18. | Partial |
-| Deployment | No Dockerfile, compose file, systemd unit, Windows service wrapper, deployment runbook, or backup/restore command/script is present in the repository. | **Gap — V1 blocker** |
-| Readiness/diagnostics | 2D.17 adds public dependency-aware `/ready`, authenticated session/turn/recovery inspection, private memory search, stable safe error codes, and `X-Request-Id`. | Implemented on PR #13 branch; Ubuntu/Windows CI green; security re-review pending |
+| Deployment | 2D.18 provides SQLite WAL-safe backup/verify/restore CLI, Linux systemd + TLS reverse-proxy instructions, Windows local operating instructions, secret/permission guidance, and schema rollback boundaries. | Implemented on 2D.18 branch; pending PR/CI |
+| Readiness/diagnostics | 2D.17 adds public dependency-aware `/ready`, authenticated session/turn/recovery inspection, private memory search, stable safe error codes, and `X-Request-Id`. | **Complete — PR #13 merged; post-merge CI #53307932677 green** |
 | Release verification | GitHub Actions runs formatting, full workspace tests, and Clippy on Ubuntu/Windows. PR #10 passed GitGuardian and Greptile Security; post-merge run #53289555186 passed both OS jobs. | Baseline green |
 
 ### Verified limitations to address
@@ -93,7 +93,7 @@ Acceptance criteria:
 
 **Goal:** Give the single trusted operator enough visibility to diagnose and control a running V1 instance without direct database inspection.
 
-**Implementation status:** In progress on branch `feat/2d17-operator-readiness-surface`; count it complete only after merge and post-merge CI passes.
+**Implementation status:** **Complete.** PR #13 merged directly to `main`; post-merge CI run #53307932677 passed on Ubuntu and Windows, after Greptile Security and GitGuardian passed.
 
 Acceptance criteria:
 
@@ -110,6 +110,8 @@ Acceptance criteria:
 ### 2D.18 — Data Operations and Deployment Runbook
 
 **Goal:** Make an existing installation recoverable and repeatably deployable.
+
+**Implementation status:** In progress on branch `feat/2d18-data-operations-deployment-runbook`; count it complete only after merge and post-merge CI passes.
 
 Acceptance criteria:
 
@@ -184,19 +186,18 @@ Acceptance criteria:
 
 ## 5. Estimate and confidence
 
-**Remaining planning estimate: approximately 1.5–3 weeks of part-time implementation** for 2D.17–2D.19, assuming each PR stays within the defined scope and does not uncover a major backup/restore or recovery redesign. The original 2–4 week range for 2D.16–2D.19 was the baseline estimate; 2D.16 is now merged.
+**Remaining planning estimate: approximately 1–2.5 weeks of part-time implementation** for 2D.18–2D.19, assuming backup/restore tests do not uncover a storage redesign and the process-level acceptance suite stays within scope. The original 2–4 week range for 2D.16–2D.19 was the baseline estimate; 2D.16 and 2D.17 are now merged.
 
-Confidence remains medium-low until backup/restore and process-level recovery are exercised. This is a planning range, not a delivery commitment. See `docs/roadmap/astra-core-v1-progress.md` for the milestone timeline.
+Confidence remains medium-low until a realistic backup/restore drill and process-level recovery are exercised. This is a planning range, not a delivery commitment. See `docs/roadmap/astra-core-v1-progress.md` for the milestone timeline.
 
 A milestone is complete only when its PR is merged to `main` and the post-merge Ubuntu/Windows CI run passes. Do not count work on an open branch as completed V1 scope.
 
 ## 6. Current repository state
 
-- Main: `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a` (2D.16 merge commit).
-- Last merged feature: PR #12, API Tool Runtime Integration (2D.16), merged 2027-01-02.
-- Post-merge CI: run #53299262755 — completed successfully on Ubuntu and Windows.
-- Open PR: #13 — Operator Surface and Readiness (2D.17), base `main`, branch `feat/2d17-operator-readiness-surface`.
-- 2D.17 CI run #53306078460 passed on Ubuntu and Windows; GitGuardian passed. A P1 cross-agent cursor finding was fixed, regression-tested, replied to, and its review thread resolved; refreshed Greptile security review is pending.
+- Main: `2ab2e9645c2bf6ab1c32f08afcdc810b088117d663f0f51b083e73733194e789` (2D.17 merge commit).
+- Last merged feature: PR #13, Operator Surface and Readiness (2D.17), merged 2027-01-02.
+- Post-merge CI: run #53307932677 — completed successfully on Ubuntu and Windows.
+- GitGuardian and Greptile Security passed for PR #13. The cross-agent recoverable-turn cursor finding was fixed in storage, regression-tested, and its review thread resolved.
 - SQLite schema version: 18.
-- Current implementation milestone: 2D.17 — Operator Surface and Readiness (implementation and CI green on PR #13; security refresh/merge pending).
-- Current timeline: `docs/roadmap/astra-core-v1-progress.md` (1 of 4 final V1 milestones complete; 2D.17 in progress).
+- Current implementation milestone: 2D.18 — Data Operations and Deployment Runbook (branch `feat/2d18-data-operations-deployment-runbook`).
+- Current timeline: `docs/roadmap/astra-core-v1-progress.md` (2 of 4 final V1 milestones complete; 50%; 2D.18 in progress).

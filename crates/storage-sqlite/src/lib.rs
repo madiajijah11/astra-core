@@ -42,14 +42,21 @@ use std::{
 mod conversation_memory_context;
 mod import_journal;
 mod maintenance;
+mod operations;
 mod source_governance;
 
 mod source_lifecycle;
 mod source_lifecycle_automation;
 mod source_lineage;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
+pub use operations::{
+    backup_database, restore_database, verify_database, BackupReport, DatabaseVerification,
+    RestoreReport,
+};
 
 const SCHEMA_VERSION: i64 = 18;
+/// Latest schema version understood by Astra Core; older versions 0 through 18 are migratable.
+pub const CURRENT_SCHEMA_VERSION: i64 = SCHEMA_VERSION;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
