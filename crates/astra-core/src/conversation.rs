@@ -182,7 +182,7 @@ impl ConversationService {
     /// Construct a conversation service with bounded, read-only model tool use.
     ///
     /// The tool-use service only advertises policy-approved read-only tools.
-    /// Streaming conversations remain text-only in this milestone.
+    /// Both run() and run_stream() use the same governed, checkpoint-aware tool service.
     pub fn with_tool_engine(
         engine: Arc<AgentEngine>,
         store: Arc<dyn ConversationTurnStore>,

@@ -18,6 +18,13 @@ provider_config_path = "config/providers/openai-compatible.example.toml"
 api_token_env = "ASTRA_API_TOKEN"
 history_turn_limit = 20
 
+[conversation.tools]
+# Empty by default. Explicitly opt in to host-implemented read-only tools only.
+# Enable the first V1 tool with ["memory.search"].
+allowed_read_only_tools = []
+max_tool_rounds = 2
+max_tool_calls = 4
+max_tool_calls_per_round = 2
 
 [memory_maintenance]
 # Maintenance is opt-in. Enable only after setting the intended SQLite path.

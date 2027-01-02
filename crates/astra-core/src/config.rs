@@ -26,6 +26,51 @@ pub struct ApiConfig {
     pub bind_addr: String,
 }
 
+/// Explicit API-host tool capabilities. Empty allowlist disables model tool use.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConversationToolConfig {
+    /// Exact registered read-only tool IDs exposed to the configured agent.
+    /// V1 currently supports only "memory.search".
+    pub allowed_read_only_tools: Vec<String>,
+    pub max_tool_rounds: u32,
+    pub max_tool_calls: u32,
+    pub max_tool_calls_per_round: u32,
+}
+
+impl Default for ConversationToolConfig {
+    fn default() -> Self {
+        Self {
+            allowed_read_only_tools: Vec::new(),
+            max_tool_rounds: 2,
+            max_tool_calls: 4,
+            max_tool_calls_per_round: 2,
+        }
+    }
+}
+
+impl ConversationToolConfig {
+    pub fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        for tool_id in &self.allowed_read_only_tools {
+            if tool_id != "memory.search" {
+                bail!("conversation.tools only supports the host-implemented read-only tool 'memory.search'");
+            }
+            if !seen.insert(tool_id) {
+                bail!("conversation.tools.allowed_read_only_tools contains a duplicate ID");
+            }
+        }
+
+        crate::AgentToolUseConfig {
+            max_tool_rounds: self.max_tool_rounds,
+            max_tool_calls: self.max_tool_calls,
+            max_tool_calls_per_round: self.max_tool_calls_per_round,
+        }
+        .validate()?;
+        Ok(())
+    }
+}
+
 /// Optional authenticated HTTP conversation API backed by durable SQLite sessions.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +84,7 @@ pub struct ConversationApiConfig {
     pub api_token_env: String,
     /// Maximum completed turns loaded into one model request.
     pub history_turn_limit: u32,
+    pub tools: ConversationToolConfig,
 }
 
 impl Default for ConversationApiConfig {
@@ -50,6 +96,7 @@ impl Default for ConversationApiConfig {
             provider_config_path: "config/providers/openai-compatible.example.toml".into(),
             api_token_env: "ASTRA_API_TOKEN".into(),
             history_turn_limit: 20,
+            tools: ConversationToolConfig::default(),
         }
     }
 }
@@ -194,6 +241,7 @@ impl AstraConfig {
             if !(1..=100).contains(&self.conversation.history_turn_limit) {
                 bail!("conversation.history_turn_limit must be between 1 and 100");
             }
+            self.conversation.tools.validate()?;
         }
 
         if self.memory_maintenance.enabled {
@@ -248,8 +296,36 @@ impl AstraConfig {
             bail!("memory lifecycle automation requires memory_maintenance.enabled = true");
         }
 
+        if self.conversation.enabled
+            && self.memory_maintenance.enabled
+            && normalize_database_path(&self.conversation.database_path)
+                != normalize_database_path(&self.memory_maintenance.database_path)
+        {
+            bail!(
+                "conversation.database_path and memory_maintenance.database_path must resolve to the same SQLite file when both services are enabled"
+            );
+        }
+
         Ok(())
     }
+}
+
+fn normalize_database_path(value: &str) -> std::path::PathBuf {
+    use std::path::{Component, Path, PathBuf};
+
+    let mut normalized = PathBuf::new();
+    for component in Path::new(value).components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -399,6 +475,78 @@ mod tests {
             ..AstraConfig::default()
         };
         assert!(invalid_history.validate().is_err());
+    }
+
+    #[test]
+    fn conversation_tools_are_disabled_by_default_and_require_explicit_read_only_allowlist() {
+        let defaults = ConversationToolConfig::default();
+        assert!(defaults.allowed_read_only_tools.is_empty());
+        assert!(defaults.validate().is_ok());
+
+        let enabled: AstraConfig = toml::from_str(
+            r#"
+            [conversation]
+            enabled = true
+
+            [conversation.tools]
+            allowed_read_only_tools = ["memory.search"]
+            max_tool_rounds = 2
+            max_tool_calls = 4
+            max_tool_calls_per_round = 2
+            "#,
+        )
+        .unwrap();
+        assert!(enabled.validate().is_ok());
+
+        let unknown = ConversationToolConfig {
+            allowed_read_only_tools: vec!["shell.exec".into()],
+            ..ConversationToolConfig::default()
+        };
+        assert!(unknown.validate().is_err());
+
+        let duplicate = ConversationToolConfig {
+            allowed_read_only_tools: vec!["memory.search".into(), "memory.search".into()],
+            ..ConversationToolConfig::default()
+        };
+        assert!(duplicate.validate().is_err());
+
+        let invalid_bounds = ConversationToolConfig {
+            max_tool_calls: 1,
+            max_tool_calls_per_round: 2,
+            ..ConversationToolConfig::default()
+        };
+        assert!(invalid_bounds.validate().is_err());
+    }
+
+    #[test]
+    fn conversation_and_maintenance_must_share_one_sqlite_path() {
+        let config: AstraConfig = toml::from_str(
+            r#"
+            [conversation]
+            enabled = true
+            database_path = "data/astra.sqlite"
+
+            [memory_maintenance]
+            enabled = true
+            database_path = "data/maintenance.sqlite"
+            "#,
+        )
+        .unwrap();
+        assert!(config.validate().is_err());
+
+        let equivalent: AstraConfig = toml::from_str(
+            r#"
+            [conversation]
+            enabled = true
+            database_path = "./data/../data/astra.sqlite"
+
+            [memory_maintenance]
+            enabled = true
+            database_path = "data/astra.sqlite"
+            "#,
+        )
+        .unwrap();
+        assert!(equivalent.validate().is_ok());
     }
 
     #[test]

@@ -676,3 +676,46 @@ the existing fail-closed replay policy.
 This design gives deterministic turn recovery, not byte-for-byte replay of
 partial SSE frames. Clients must clear the partial text accumulated from a
 disconnected attempt before reading a retried stream.
+
+## API native read-only tool runtime — Milestone 2D.16
+
+When `conversation.tools.allowed_read_only_tools` is empty, the API constructs
+a normal text-only ConversationService. Otherwise it creates a ToolRegistry,
+registers only host-implemented read-only native handlers, and creates an
+immutable ToolAllowlistPolicy bound to the configured agent ID. Tool IDs are
+validated against the set implemented by the host; the model cannot register
+tools, request a different agent, or expand the allowlist.
+
+The first and only V1 API-native tool is `memory.search`. Its handler derives
+the MemorySearchScope from the trusted ToolExecutionContext agent ID and uses
+`include_shared = false`. There is no request field through which a client or
+model can select a different namespace. Returned records are capped to five,
+content is truncated, and provenance/content are labelled as untrusted
+reference data. The JSON schema disallows extra input properties and bounds
+the query and result count.
+
+The tool engine uses the same SQLiteSessionStore as conversation turns for
+ToolAuditSink and checkpoint persistence. ToolEngine discovery filters by
+read-only execution class and explicit agent allowlist; execution authorizes
+again. The registry enforces the handler schema, bounded input/output,
+concurrency, and deadline. Tool execution IDs are bound to the durable turn
+and fencing token.
+
+For non-streaming tool use, execution lifecycle is durably audited. If a call
+may have crossed the execution boundary and its result is uncertain, retry
+fails closed; it is never invoked a second time automatically. For streaming
+tool use, the complete model batch is persisted before dispatch. Each
+successful result is committed atomically with its Completed ledger event.
+Recovery verifies the batch, current definitions, execution ledger, and result
+checkpoints, reuses completed results, and only dispatches calls proven not to
+have started.
+
+Tool discovery is disabled by default. The current allowlist accepts only
+`memory.search`; shell, arbitrary file, unrestricted network, dynamic code,
+and side-effecting handlers are not registered. This is a V1 host integration,
+not a general plugin or MCP runtime.
+
+When conversation and memory-maintenance workers are both enabled, config
+validation requires their effective SQLite paths to resolve to the same
+database file, so memory retrieval and maintenance cannot silently operate on
+different stores.
