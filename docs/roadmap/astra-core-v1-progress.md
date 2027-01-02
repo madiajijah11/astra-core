@@ -1,6 +1,6 @@
 # Astra Core V1 — Delivery Timeline and Progress
 
-**Last updated:** 2027-01-02  
+**Last updated:** 2027-01-02 (Asia/Jakarta)  
 **Planning baseline:** V1 scope and release checklist merged as PR #11.  
 **Current main:** `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a`
 
@@ -31,7 +31,7 @@ V1 final-mile milestones
 | Milestone | Planned focus | Status | Evidence |
 |---|---|---|---|
 | 2D.16 | API Tool Runtime Integration | **Complete** | PR #12 merged; post-merge CI #53299262755 green |
-| 2D.17 | Operator Surface and Readiness | **In progress** | Branch `feat/2d17-operator-readiness-surface`; PR/CI pending |
+| 2D.17 | Operator Surface and Readiness | **In progress — implementation/CI green** | PR #13 open; Ubuntu + Windows format/tests/Clippy passed in run #53306078460; GitGuardian passed; Greptile P1 fixed and thread resolved; security re-review pending |
 | 2D.18 | Data Operations and Deployment Runbook | Planned | Not started |
 | 2D.19 | V1 End-to-End Acceptance and Release Hardening | Planned | Not started |
 
@@ -65,6 +65,8 @@ A milestone is counted complete only when:
 4. The PR is merged to `main`.
 5. The post-merge Ubuntu/Windows workflow passes on the merge commit.
 
+Current 2D.17 evidence snapshot: branch head `d0c4d91b6b36ea737a4080ec758e16d8e0e149c12f4143be685c0557e1a84bf4`; CI run #53306078460 passed Ubuntu/Windows format, workspace tests, and Clippy; GitGuardian scanned eight commits without secrets. The prior Greptile P1 finding was fixed by applying agent filtering before SQL ordering/limit/cursor construction and adding a regression test; the review thread is resolved, with refreshed security review still pending.
+
 Work on an open branch is shown as **in progress**, never complete. All
 milestones update this document and
 `docs/specification/astra-core-v1-scope-and-release-checklist.md`.
@@ -78,5 +80,4 @@ milestones update this document and
 | 2027-01-02 | V1 scope and release checklist | PR #11 |
 | 2027-01-02 | 2D.16 — API Tool Runtime Integration | PR #12 |
 
-**Current blocker:** no known blocker is recorded on main. 2D.17 remains in
-progress until its PR and post-merge CI pass.
+**Current blocker:** no code or CI blocker is known on the 2D.17 branch. PR #13 remains open while security re-review is refreshed after fixing the P1 cross-agent recoverable-turn cursor finding. Its review thread is resolved. 2D.17 remains in progress until security review passes, PR #13 is merged, and post-merge CI passes.
