@@ -8,15 +8,22 @@ research, but they are not runtime dependencies.
 
 ## Current foundation
 
-- `crates/astra-core`: runtime lifecycle, configuration validation, typed events,
-  native Agent Engine, and provider-neutral model contracts.
-- `crates/provider-openai-compatible`: separate HTTP adapter implementing the
-  core ModelProvider contract for Chat Completions-compatible endpoints.
-- `crates/storage-sqlite`: SQLx-backed durable SQLite adapter for the core
-  SessionStore contract.
-- `apps/cli`: runtime status and configuration validation.
-- `apps/api`: HTTP health endpoint backed by the core runtime.
-- `.github/workflows/ci.yml`: Linux and Windows format, test, and Clippy checks.
+- `crates/astra-core`: runtime lifecycle, provider-neutral Agent Engine,
+  conversation orchestration, governed Tool Engine, durable recovery, and native
+  memory contracts.
+- `crates/provider-openai-compatible`: separate HTTP adapter for Chat
+  Completions-compatible generation, streaming, and normalized tool calls.
+- `crates/storage-sqlite`: SQLx-backed durable sessions, turns, memory,
+  governance/lifecycle records, tool audit/checkpoints, and memory snapshots.
+- `apps/cli`: configuration checks, conversation recovery, memory
+  interoperability, source governance, and lifecycle operations.
+- `apps/api`: opt-in authenticated single-agent conversation REST/SSE API with
+  durable SQLite sessions and memory-context replay. The API host does not yet
+  wire the native Tool Engine; that is the next V1 milestone.
+- `.github/workflows/ci.yml`: Ubuntu and Windows formatting, workspace tests,
+  and Clippy with warnings denied.
+
+**V1 finish line:** [scope, verified gaps, remaining milestones, and release checklist](docs/specification/astra-core-v1-scope-and-release-checklist.md).
 
 ## Native Agent Engine — Milestone 2A
 
@@ -49,13 +56,14 @@ The key is read at adapter construction and is never stored in TOML or source
 control. Use HTTPS for remote providers. Local HTTP endpoints are useful for
 development and mock testing, but must not carry production credentials.
 
-The adapter supports both non-streaming and streaming Chat Completions requests.
-Streaming emits normalized text deltas followed by completion metadata. The Agent
-Engine enforces one deadline across connection setup and stream consumption. The
-SSE parser handles split transport chunks and CRLF/LF framing, with a 1 MiB limit
-per event. Milestone 2C.5 adds non-streaming function tool calls through the
-provider-neutral model contract. Streaming tool calls, retries, persistent memory,
-and multi-agent orchestration remain separate milestones.
+The adapter supports non-streaming and streaming Chat Completions requests,
+including normalized function tool-call fragments. The Agent Engine enforces one
+deadline across connection setup and stream consumption. The SSE parser handles
+split transport chunks and CRLF/LF framing, with a 1 MiB limit per event. Core
+milestones 2C.5–2C.10 add governed tool orchestration, durable checkpoints, and
+worker recovery; 2D.13–2D.15 add durable memory-context replay and HTTP SSE.
+The remaining V1 gap is wiring the governed Tool Engine into the API host.
+Multi-agent orchestration remains outside V1.
 
 ## Requirements
 
@@ -82,7 +90,19 @@ cargo run -p astra-cli -- check-config config/astra.example.toml
 
 ## Run the API
 
-~~~bash
+The default example configuration keeps the conversation API disabled. In that
+mode only the public health endpoint is available. To enable conversations:
+
+1. Copy `config/astra.example.toml` to a private local config file.
+2. Set `[conversation].enabled = true`.
+3. Replace `YOUR_MODEL_ID` in the configured agent profile.
+4. Supply `ASTRA_API_TOKEN` and the provider key environment variable named by
+   `config/providers/openai-compatible.example.toml` through your environment
+   or secret manager.
+5. Start Astra using the private config path:
+
+~~~powershell
+$env:ASTRA_CONFIG_PATH = ".\config\astra.local.toml"
 cargo run -p astra-api
 ~~~
 
@@ -91,6 +111,18 @@ The API listens on `127.0.0.1:8787` by default. Health check:
 ~~~text
 GET http://127.0.0.1:8787/health
 ~~~
+
+When conversation is enabled, all `/v1/sessions` endpoints require
+`Authorization: Bearer <ASTRA_API_TOKEN>`. Available routes:
+
+- `POST /v1/sessions`
+- `POST /v1/sessions/{session_id}/turns`
+- `POST /v1/sessions/{session_id}/turns/stream`
+- `GET /v1/sessions/{session_id}/messages`
+
+This initial API is single-agent and single-operator, not multi-tenant.
+Do not expose the service to an untrusted network without a trusted TLS
+reverse proxy and secure token handling.
 
 Optional environment variables:
 
