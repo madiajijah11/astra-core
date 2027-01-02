@@ -1321,9 +1321,14 @@ mod tests {
 
         let snapshots: Arc<dyn ConversationMemoryContextSnapshotStore> = store.clone();
         let audit: Arc<dyn ToolAuditSink> = store.clone();
-        let mut conversation_config = ConversationApiConfig::default();
-        conversation_config.enabled = true;
-        conversation_config.tools.allowed_read_only_tools = allowed_tools;
+        let conversation_config = ConversationApiConfig {
+            enabled: true,
+            tools: astra_core::ConversationToolConfig {
+                allowed_read_only_tools: allowed_tools,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let service = build_conversation_service(
             Arc::clone(&engine),
             turns.clone(),
