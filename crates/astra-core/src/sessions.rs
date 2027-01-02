@@ -2762,7 +2762,7 @@ mod tests {
             "turn-memory-snapshot-replay",
             "user-memory-snapshot-replay",
             "assistant-memory-snapshot-replay",
-            "What is the Astra Core architecture?",
+            "Astra Core architecture",
         );
 
         let mut interrupted = service.run_stream(request.clone()).await.unwrap();
