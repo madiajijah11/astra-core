@@ -9867,8 +9867,12 @@ mod tests {
             })
             .await
             .unwrap();
-        let mut foreign_turn =
-            begin_turn_request("aaa-foreign-turn", "session-foreign", "foreign-user", "Foreign");
+        let mut foreign_turn = begin_turn_request(
+            "aaa-foreign-turn",
+            "session-foreign",
+            "foreign-user",
+            "Foreign",
+        );
         foreign_turn.agent_id = "another-agent".into();
         store.begin_turn(foreign_turn).await.unwrap();
 
