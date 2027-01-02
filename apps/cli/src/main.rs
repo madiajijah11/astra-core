@@ -470,6 +470,7 @@ async fn run_recovery(command: RecoveryCommands) -> Result<()> {
             let candidates = coordinator
                 .list_recoverable(
                     PendingTurnQuery {
+                        agent_id: None,
                         after_created_at_ms: None,
                         after_turn_id: None,
                         limit,

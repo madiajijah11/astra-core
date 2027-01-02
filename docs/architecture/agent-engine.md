@@ -742,8 +742,9 @@ per-peer request/authentication quotas:
   does not return lease owner IDs or fencing tokens.
 - Recoverable-turn listing uses the store's lease-aware
   `list_recoverable_pending_turns` query with a bounded page and an exclusive
-  (created timestamp, turn ID) cursor. Results are filtered to the
-  host-selected agent.
+  (created timestamp, turn ID) cursor. `PendingTurnQuery.agent_id` is applied
+  inside storage before ordering, LIMIT, and cursor construction, so
+  foreign-agent IDs and timestamps cannot enter results or page cursors.
 - Memory inspection uses the native bounded retrieval contract with a
   host-created private-agent scope and `include_shared = false`. Query length
   is capped at 512 bytes; results are capped at 20; content is truncated to

@@ -76,9 +76,11 @@ currently recoverable. It never returns lease owner IDs or fencing tokens.
 Recoverable listing calls `list_recoverable_pending_turns` so only Pending
 turns whose lease is absent or expired are returned. The page uses the
 exclusive cursor pair `after_created_at_ms` and `after_turn_id`, and limit
-is 1–100. Storage results are filtered to the host-selected agent. The cursor
-advances over raw storage rows so pages do not loop when another agent's
-records are present in the shared SQLite file.
+is 1–100. The host-selected agent ID is included in `PendingTurnQuery` and
+applied by the SQLite/in-memory storage adapter before ordering, LIMIT, and
+cursor selection. A page cursor therefore contains only turn IDs/timestamps
+from the authorized agent; foreign-agent rows cannot influence page contents
+or cursor metadata.
 
 ### Private memory search
 

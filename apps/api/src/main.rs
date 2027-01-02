@@ -971,6 +971,7 @@ async fn list_recoverable_turns(
         .transpose()
         .map_err(|_| ApiError::bad_request("invalid after_turn_id"))?;
     let pending_query = PendingTurnQuery {
+        agent_id: Some(api.agent_id.clone()),
         after_created_at_ms: query.after_created_at_ms,
         after_turn_id: cursor_turn_id,
         limit,
@@ -994,10 +995,7 @@ async fn list_recoverable_turns(
     } else {
         None
     };
-    let turns = raw_turns
-        .into_iter()
-        .filter(|turn| turn.agent_id == api.agent_id)
-        .collect();
+    let turns = raw_turns;
     Ok(Json(RecoverableTurnPageResponse {
         turns,
         next_after_created_at_ms: next_cursor.as_ref().and_then(|cursor| cursor.0),
@@ -1904,6 +1902,32 @@ mod tests {
             .unwrap();
         assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
 
+        store
+            .create_session(NewSession {
+                id: SessionId::new("foreign-pending-session").unwrap(),
+                agent_id: "another-agent".into(),
+                title: Some("Foreign pending session".into()),
+                created_at_ms: created_at_ms - 1,
+            })
+            .await
+            .unwrap();
+        store
+            .begin_turn(BeginTurnRequest {
+                id: TurnId::new("aaa-foreign-pending-turn").unwrap(),
+                session_id: SessionId::new("foreign-pending-session").unwrap(),
+                agent_id: "another-agent".into(),
+                user_message: NewConversationMessage {
+                    id: MessageId::new("aaa-foreign-pending-user").unwrap(),
+                    session_id: SessionId::new("foreign-pending-session").unwrap(),
+                    role: ConversationRole::User,
+                    content: "Foreign pending turn must not affect operator cursor.".into(),
+                    created_at_ms,
+                    execution: None,
+                },
+            })
+            .await
+            .unwrap();
+
         let pending_turn_id = TurnId::new("operator-pending-turn").unwrap();
         let session_id = SessionId::new("operator-session-a").unwrap();
         conversation
@@ -1948,7 +1972,7 @@ mod tests {
         let recoverable = app
             .oneshot(
                 Request::builder()
-                    .uri("/v1/turns/recoverable?limit=10")
+                    .uri("/v1/turns/recoverable?limit=1")
                     .header("authorization", format!("Bearer {token}"))
                     .body(Body::empty())
                     .unwrap(),
@@ -1960,11 +1984,17 @@ mod tests {
             .await
             .unwrap();
         let pending: RecoverableTurnPageResponse = serde_json::from_slice(&body).unwrap();
-        assert!(pending.turns.iter().any(|turn| turn.id == pending_turn_id));
-        assert!(pending
-            .turns
-            .iter()
-            .all(|turn| turn.agent_id == "api-assistant"));
+        assert_eq!(pending.turns.len(), 1);
+        assert_eq!(pending.turns[0].id, pending_turn_id);
+        assert_eq!(pending.turns[0].agent_id, "api-assistant");
+        assert_eq!(
+            pending.next_after_turn_id.as_deref(),
+            Some("operator-pending-turn")
+        );
+        assert_ne!(
+            pending.next_after_turn_id.as_deref(),
+            Some("aaa-foreign-pending-turn")
+        );
 
         runtime
             .shutdown_and_wait(Duration::from_secs(1))
