@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
-    AcknowledgeMemoryLifecycleReminderRequest, AstraConfig, ConversationRecoveryCoordinator,
-    ConversationTurnStore, HostMemoryWriteGate, MemoryEngine, MemoryExportRequest,
+    AcknowledgeMemoryLifecycleReminderRequest, AgentProfile, AstraConfig,
+    ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate, MemoryEngine, MemoryExportRequest,
     MemoryExportScope, MemoryImportBatchId, MemoryImportJournalStore, MemoryImportListQuery,
     MemoryImportTarget, MemoryInterchangeBundle, MemoryInteroperabilityEngine,
     MemoryLifecycleAutomationStore, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
@@ -16,13 +16,18 @@ use astra_core::{
     SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
     MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
 };
-use astra_storage_sqlite::{SqliteSessionStore, SqliteStoreOptions};
+use astra_provider_openai_compatible::OpenAiCompatibleConfig;
+use astra_storage_sqlite::{
+    backup_database, restore_database, verify_database, SqliteSessionStore, SqliteStoreOptions,
+    CURRENT_SCHEMA_VERSION,
+};
 use cap_primitives::fs::open_dir_nofollow;
 use cap_std::{ambient_authority, fs::Dir as CapDir, fs::OpenOptions as CapOpenOptions};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     io::Write as _,
     path::{Component, Path, PathBuf},
+    net::SocketAddr,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -58,6 +63,43 @@ enum Commands {
     Memory {
         #[command(subcommand)]
         command: MemoryCommands,
+    },
+    /// Verify, back up, and restore Astra SQLite databases.
+    #[command(alias = "db")]
+    Database {
+        #[command(subcommand)]
+        command: DatabaseCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum DatabaseCommands {
+    /// Create a WAL-consistent, integrity-checked backup without running migrations.
+    Backup {
+        /// Existing SQLite database path.
+        #[arg(long)]
+        database_path: PathBuf,
+        /// New output file path; existing files are never overwritten.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Check SQLite integrity, foreign keys, and supported schema version without migrating.
+    Verify {
+        /// SQLite database or self-contained Astra backup path.
+        #[arg(long)]
+        database_path: PathBuf,
+    },
+    /// Restore a verified self-contained backup into a new path; never overwrites.
+    Restore {
+        /// Self-contained backup produced by the Astra database backup command.
+        #[arg(long)]
+        backup_path: PathBuf,
+        /// New destination path; the application must be stopped.
+        #[arg(long)]
+        database_path: PathBuf,
+        /// Required explicit confirmation.
+        #[arg(long, required = true, action = clap::ArgAction::SetTrue)]
+        confirm: bool,
     },
 }
 
@@ -446,16 +488,143 @@ async fn main() -> Result<()> {
         Commands::CheckConfig { path } => {
             let loaded = AstraConfig::load(&path)?;
             init_logging(&loaded.observability.log_filter);
+            validate_first_run_config(&loaded)?;
             let runtime_name = &loaded.runtime.name;
             let bind_addr = &loaded.api.bind_addr;
             println!("Configuration OK: {runtime_name}");
             println!("API bind address: {bind_addr}");
+            if loaded.conversation.enabled {
+                println!("Conversation agent/provider configuration: valid");
+                println!("Secret environment variables: present (values redacted)");
+            }
         }
         Commands::Recovery { command } => run_recovery(command).await?,
         Commands::Memory { command } => run_memory(command).await?,
+        Commands::Database { command } => run_database(command).await?,
     }
 
     Ok(())
+}
+
+async fn run_database(command: DatabaseCommands) -> Result<()> {
+    match command {
+        DatabaseCommands::Backup {
+            database_path,
+            output,
+        } => {
+            let report = backup_database(&database_path, &output)
+                .await
+                .context("SQLite backup failed")?;
+            println!("Backup complete.");
+            println!("Source: {}", report.source_path.display());
+            println!("Backup: {}", report.backup_path.display());
+            println!("Schema version: {}", report.schema_version);
+            println!("Size: {} bytes", report.file_size_bytes);
+            println!("Integrity: ok; foreign-key violations: 0");
+        }
+        DatabaseCommands::Verify { database_path } => {
+            let report = verify_database(&database_path)
+                .await
+                .context("SQLite verification failed")?;
+            println!("Database verification passed.");
+            println!("Path: {}", database_path.display());
+            println!("Schema version: {}", report.schema_version);
+            println!("Supported schema versions: 0..={CURRENT_SCHEMA_VERSION}");
+            println!("Integrity: {}", report.integrity_check);
+            println!("Foreign-key violations: {}", report.foreign_key_violations);
+            println!("Size: {} bytes", report.file_size_bytes);
+        }
+        DatabaseCommands::Restore {
+            backup_path,
+            database_path,
+            confirm,
+        } => {
+            if !confirm {
+                bail!("database restore requires explicit --confirm");
+            }
+            let report = restore_database(&backup_path, &database_path)
+                .await
+                .context("SQLite restore failed")?;
+            println!("Restore complete. The backup was not modified.");
+            println!("Restored database: {}", report.database_path.display());
+            println!("Source backup: {}", report.backup_path.display());
+            println!("Schema version preserved: {}", report.schema_version);
+            println!("Size: {} bytes", report.file_size_bytes);
+            println!("The next Astra startup will validate and apply any additive schema migrations.");
+        }
+    }
+    Ok(())
+}
+
+fn validate_first_run_config(config: &AstraConfig) -> Result<()> {
+    validate_first_run_config_with(config, |name| std::env::var(name).ok())
+}
+
+fn validate_first_run_config_with(
+    config: &AstraConfig,
+    mut read_environment: impl FnMut(&str) -> Option<String>,
+) -> Result<()> {
+    config.validate()?;
+    if !config.conversation.enabled {
+        return Ok(());
+    }
+
+    let bind_addr: SocketAddr = config.api.bind_addr.parse()?;
+    if !bind_addr.ip().is_loopback() {
+        bail!(
+            "V1 conversation API must bind to a loopback address; expose it remotely through a TLS reverse proxy"
+        );
+    }
+
+    let profile = AgentProfile::load(&config.conversation.agent_profile_path)?;
+    if is_placeholder_model_id(&profile.model.model) {
+        bail!(
+            "agent profile contains a placeholder model ID; replace it with the exact model ID supported by the configured endpoint"
+        );
+    }
+
+    let provider = OpenAiCompatibleConfig::load(&config.conversation.provider_config_path)?;
+    if profile.model.provider != provider.provider_id {
+        bail!(
+            "agent model provider '{}' does not match provider config ID '{}'",
+            profile.model.provider,
+            provider.provider_id
+        );
+    }
+
+    let api_token = read_environment(&config.conversation.api_token_env).with_context(|| {
+        format!(
+            "required environment variable '{}' is not set",
+            config.conversation.api_token_env
+        )
+    })?;
+    if api_token.as_bytes().len() < 32 {
+        bail!("conversation API token must contain at least 32 bytes");
+    }
+
+    let provider_key = read_environment(&provider.api_key_env).with_context(|| {
+        format!(
+            "required provider secret environment variable '{}' is not set",
+            provider.api_key_env
+        )
+    })?;
+    if provider_key.trim().is_empty() {
+        bail!("provider secret environment variable is empty");
+    }
+
+    Ok(())
+}
+
+fn is_placeholder_model_id(value: &str) -> bool {
+    let model = value.trim().to_ascii_lowercase();
+    model.is_empty()
+        || model.starts_with("your_")
+        || model.starts_with("your-")
+        || model.contains("placeholder")
+        || model == "changeme"
+        || model == "replace_me"
+        || model.starts_with('<')
+        || model.ends_with('>')
 }
 
 async fn run_recovery(command: RecoveryCommands) -> Result<()> {
@@ -1569,5 +1738,160 @@ mod tests {
 
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod database_operation_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    struct FirstRunFixture {
+        _directory: TempDir,
+        config: AstraConfig,
+        token_env: String,
+        provider_key_env: String,
+    }
+
+    fn first_run_fixture(
+        model_id: &str,
+        model_provider: &str,
+        bind_addr: &str,
+    ) -> FirstRunFixture {
+        let directory = tempfile::tempdir().unwrap();
+        let sequence = directory.path().file_name().unwrap().to_string_lossy();
+        let safe_sequence = sequence
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect::<String>();
+        let prefix = format!("ASTRA_TEST_{safe_sequence}");
+        let token_env = format!("{prefix}_API_TOKEN");
+        let provider_key_env = format!("{prefix}_PROVIDER_KEY");
+
+        let agent_path = directory.path().join("agent.toml");
+        std::fs::write(
+            &agent_path,
+            format!(
+                "id = 'assistant'\nname = 'Assistant'\nsystem_prompt = 'Test prompt'\n[model]\nprovider = '{model_provider}'\nmodel = '{model_id}'\n"
+            ),
+        )
+        .unwrap();
+
+        let provider_path = directory.path().join("provider.toml");
+        std::fs::write(
+            &provider_path,
+            format!(
+                "provider_id = 'openai-compatible'\nbase_url = 'https://api.example.com/v1'\napi_key_env = '{provider_key_env}'\nrequest_timeout_seconds = 30\n"
+            ),
+        )
+        .unwrap();
+
+        let database_path = directory.path().join("astra.sqlite");
+        let config_raw = format!(
+            "[api]\nbind_addr = '{bind_addr}'\n[conversation]\nenabled = true\ndatabase_path = '{}'\nagent_profile_path = '{}'\nprovider_config_path = '{}'\napi_token_env = '{token_env}'\n",
+            database_path.display(),
+            agent_path.display(),
+            provider_path.display()
+        );
+        let config = toml::from_str(&config_raw).unwrap();
+
+        FirstRunFixture {
+            _directory: directory,
+            config,
+            token_env,
+            provider_key_env,
+        }
+    }
+
+    fn validate_with_secrets(
+        fixture: &FirstRunFixture,
+        api_token: Option<&str>,
+        provider_key: Option<&str>,
+    ) -> Result<()> {
+        validate_first_run_config_with(&fixture.config, |name| match name {
+            value if value == fixture.token_env => api_token.map(str::to_owned),
+            value if value == fixture.provider_key_env => provider_key.map(str::to_owned),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn placeholder_model_ids_are_rejected() {
+        for value in [
+            "",
+            "YOUR_MODEL_ID",
+            "your-model-name",
+            "placeholder-model",
+            "replace_me",
+            "<model-id>",
+        ] {
+            assert!(is_placeholder_model_id(value), "expected placeholder: {value}");
+        }
+        assert!(!is_placeholder_model_id("gpt-4.1-mini"));
+        assert!(!is_placeholder_model_id("deepseek-chat"));
+    }
+
+    #[test]
+    fn first_run_config_accepts_matching_profiles_and_present_secrets() {
+        let fixture =
+            first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
+        validate_with_secrets(
+            &fixture,
+            Some("test-api-token-value-that-is-at-least-32-bytes"),
+            Some("test-provider-key"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn first_run_config_rejects_placeholder_model_and_provider_mismatch() {
+        let placeholder =
+            first_run_fixture("YOUR_MODEL_ID", "openai-compatible", "127.0.0.1:8787");
+        assert!(validate_with_secrets(
+            &placeholder,
+            Some("test-api-token-value-that-is-at-least-32-bytes"),
+            Some("test-provider-key"),
+        )
+        .is_err());
+
+        let mismatch =
+            first_run_fixture("deepseek-chat", "another-provider", "127.0.0.1:8787");
+        assert!(validate_with_secrets(
+            &mismatch,
+            Some("test-api-token-value-that-is-at-least-32-bytes"),
+            Some("test-provider-key"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn first_run_config_rejects_missing_secrets_and_non_loopback_bind() {
+        let missing_secrets =
+            first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
+        assert!(validate_with_secrets(&missing_secrets, None, None).is_err());
+
+        let non_loopback =
+            first_run_fixture("deepseek-chat", "openai-compatible", "0.0.0.0:8787");
+        assert!(validate_with_secrets(
+            &non_loopback,
+            Some("test-api-token-value-that-is-at-least-32-bytes"),
+            Some("test-provider-key"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn first_run_config_rejects_short_api_token() {
+        let fixture =
+            first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
+        assert!(validate_with_secrets(&fixture, Some("too-short"), Some("test-provider-key"))
+            .is_err());
+    }
+
+    #[test]
+    fn first_run_binding_requires_a_loopback_address() {
+        assert!("127.0.0.1:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
+        assert!("[::1]:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
+        assert!(!"0.0.0.0:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
     }
 }

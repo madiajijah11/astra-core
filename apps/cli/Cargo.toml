@@ -9,7 +9,12 @@ anyhow.workspace = true
 cap-primitives.workspace = true
 cap-std.workspace = true
 astra-core = { path = "../../crates/astra-core" }
+astra-provider-openai-compatible = { path = "../../crates/provider-openai-compatible" }
 astra-storage-sqlite = { path = "../../crates/storage-sqlite" }
 clap.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+toml.workspace = true

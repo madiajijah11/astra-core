@@ -867,3 +867,23 @@ Every response includes a server-generated `X-Request-Id` header.
 JSON errors expose stable `code` values alongside the existing safe message.
 Use the request ID when correlating an HTTP failure with server logs; use the
 durable turn ID when inspecting conversation execution or recovery.
+
+### Data operations and deployment — Milestone 2D.18
+
+The CLI exposes three explicit SQLite commands:
+
+- `astra database backup --database-path data/astra.sqlite --output backups/astra.sqlite` — creates a transactionally consistent WAL snapshot using SQLite `VACUUM INTO`. Existing backups are never overwritten.
+- `astra database verify --database-path backups/astra.sqlite` — checks integrity, foreign keys, and schema version without running migrations.
+- `astra database restore --backup-path backups/astra.sqlite --database-path data/restored.sqlite --confirm` — restores to a new path, verifies the staged result, and refuses overwrite or a live non-empty WAL sidecar.
+
+When conversation is enabled, `astra check-config` additionally loads the agent
+and provider profiles, rejects placeholder model IDs and provider mismatch,
+requires the configured secret environment variables, requires a 32-byte API
+token, and enforces loopback binding for the V1 TLS-reverse-proxy deployment.
+
+The supported Linux recipe uses systemd and Nginx TLS termination. Windows
+PowerShell instructions cover local operation and data recovery. SQLite data
+and backups are not encrypted by Astra; protect them with OS permissions or
+volume encryption.
+
+See [the V1 Data Operations and Deployment Runbook](docs/runbooks/v1-deployment-and-data-operations.md).
