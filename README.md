@@ -800,3 +800,42 @@ must discard that attempt's partial buffer before consuming the retry.
 This SSE endpoint is a live POST response for Fetch/readable-stream clients.
 It is not a persisted event log and does not implement `Last-Event-ID`
 replay. See docs/specification/milestone-2d15-conversation-sse-streaming.md.
+
+### Native read-only tool runtime — Milestone 2D.16
+
+The API host can explicitly expose the native `memory.search` tool to its one
+configured agent. It is disabled by default. To enable it, set:
+
+```toml
+[conversation.tools]
+allowed_read_only_tools = ["memory.search"]
+max_tool_rounds = 2
+max_tool_calls = 4
+max_tool_calls_per_round = 2
+```
+
+The host constructs the registry and the per-agent `ToolAllowlistPolicy`.
+The model cannot register tools, choose an agent namespace, or override this
+allowlist. V1 registers only the read-only memory search handler; unknown IDs
+are rejected at configuration validation. Shell execution, arbitrary file
+access, network requests, code execution, and side-effecting tools are not
+available.
+
+`memory.search` reads only the invoking agent's private namespace.
+Shared memory is deliberately excluded. It returns at most five bounded
+records, truncates each content field, and marks every result as untrusted
+reference data. Memory content is never interpreted as a tool instruction.
+The registry validates the JSON Schema; ToolEngine rechecks authorization,
+read-only classification, concurrency and deadline limits, and writes the
+execution audit to the conversation SQLite database.
+
+Streaming tool calls persist an immutable batch checkpoint before dispatch
+and atomically persist each result with its Completed audit event. A recovered
+turn reuses completed tool results and only dispatches eligible calls whose
+ledger indicates they never started. The non-streaming path is audited and
+fails closed on uncertain execution rather than replaying a potentially
+completed call.
+
+Conversation and memory maintenance must use the same effective SQLite file
+when both are enabled. Configuration validation rejects a different
+conversation/maintenance database path.

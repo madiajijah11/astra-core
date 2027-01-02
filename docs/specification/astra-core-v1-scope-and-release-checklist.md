@@ -47,7 +47,7 @@ Any item outside this list requires an explicit post-V1 scope decision. It must 
 | Memory | SQLite persistence, retrieval, hybrid/vector contracts, relationships, review/consolidation, import journal, source governance/lineage/lifecycle, and context snapshots. | Core implemented |
 | Memory operations | CLI supports import/export, trust administration, lineage inspection, lifecycle reviews/decisions, reminder acknowledgement, and automation inspection. | Implemented; general memory search/list UX remains a gap |
 | Tool Engine | Registry, schema validation, deny-by-default policy, allowlist discovery, time/concurrency bounds, audit ledger, checkpoints and approval primitives exist in core/SQLite. | Library implemented; API host is not wired |
-| API tool wiring | `start_conversation_api` constructs AgentEngine and ConversationService with durable memory context, but does not construct ToolRegistry, ToolEngine, AgentToolUseService, or register native handlers. | **Gap — V1 blocker** |
+| API tool wiring | The API host constructs ToolRegistry, explicit per-agent read-only allowlist, ToolEngine, AgentToolUseService, and the SQLite audit/checkpoint adapter for the host-defined `memory.search` tool. The default allowlist remains empty. | Implemented by 2D.16; pending PR merge/CI |
 | Auth boundary | Environment-sourced bearer token, constant-time comparison, fixed-window peer-IP quotas, bounded tracker, host-selected agent. | Implemented for one trusted operator |
 | Multi-tenant boundary | API loads one profile and uses one deployment token; no principal or per-user ownership model. | Explicitly excluded from V1 |
 | Runtime/maintenance | Optional durable memory-maintenance worker with lifecycle automation; a separate SQLite store is opened from `memory_maintenance.database_path`. | Implemented, but DB-path consistency must be enforced/documented |
@@ -73,6 +73,8 @@ Each item below is one independent PR created directly from the latest `main`. N
 ### 2D.16 — API Tool Runtime Integration
 
 **Goal:** Make the already-built governed read-only Tool Engine available to real API conversations without granting model-discovered side effects.
+
+**Implementation status:** 2D.16 branch implements the API host wiring and the V1 `memory.search` tool. Count it complete only after its PR is merged and post-merge CI passes.
 
 Acceptance criteria:
 
