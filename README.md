@@ -686,3 +686,51 @@ SQLite schema v18 adds `conversation_memory_context_snapshots`, with immutable
 update/delete triggers and a session index. Migration from v17 preserves
 existing sessions, pending turns, memories, source lineage, and lifecycle data.
 See docs/specification/milestone-2d13-durable-memory-context-snapshots.md.
+
+
+### Authenticated Conversation HTTP API — Milestone 2D.14
+
+The API can opt into one host-selected agent profile and an authenticated,
+durable conversation service. The session store, memory context engine, and
+2D.13 snapshot adapter share the same SQLite database. A pending turn reuses
+its original memory snapshot after interruption.
+
+Enable `[conversation]` in `config/astra.example.toml`, configure the agent
+model/provider IDs to match, and supply both credentials through environment
+variables. The API token must contain at least 32 printable ASCII bytes:
+
+Configure `ASTRA_API_TOKEN` and `ASTRA_OPENAI_API_KEY` in the process
+environment or a secret manager before starting the API:
+
+```powershell
+cargo run -p astra-api
+```
+
+The example agent profile uses `YOUR_MODEL_ID`; replace it with the model
+served by the configured OpenAI-compatible endpoint. Never put API keys or
+bearer tokens in TOML, source control, request logs, or command history.
+
+Conversation routes require `Authorization: Bearer $ASTRA_API_TOKEN`:
+
+- `POST /v1/sessions` — create a session. The host selects the configured
+  agent; clients cannot choose another agent namespace.
+- `POST /v1/sessions/{session_id}/turns` — execute a durable non-streaming
+  turn using caller-supplied stable turn/message IDs.
+- `GET /v1/sessions/{session_id}/messages?limit=50&after_sequence=0` —
+  retrieve a bounded message page.
+
+`/health` remains public. The API binds to loopback by default. When exposing
+it beyond a trusted local machine, terminate TLS at a trusted reverse proxy
+and protect the deployment token as a high-privilege credential. The API
+applies fixed-window limits per TCP peer IP: 120 requests/minute, 10 failed
+authentication attempts/minute, and 20 model turns/minute. The tracker is
+bounded to 4,096 peer IPs and fails closed if exhausted. Behind a reverse
+proxy, the app sees the proxy's peer address; configure equivalent per-client
+limits at the trusted proxy rather than trusting arbitrary forwarding headers.
+This initial API is single-agent and deployment-token scoped; it does not yet
+provide user/principal isolation, per-user authorization, or streaming/SSE.
+
+The service always configures `with_durable_memory_context`, so memory
+snapshots are stored before model execution and replayed on pending-turn
+recovery. See
+docs/specification/milestone-2d14-conversation-http-api.md.

@@ -34,7 +34,8 @@ pub use agent::{
     ModelToolDefinition, ModelToolExchange, ModelToolResult, TokenUsage,
 };
 pub use config::{
-    ApiConfig, AstraConfig, MemoryMaintenanceConfig, ObservabilityConfig, RuntimeConfig,
+    ApiConfig, AstraConfig, ConversationApiConfig, MemoryMaintenanceConfig, ObservabilityConfig,
+    RuntimeConfig,
 };
 pub use conversation::{
     ConversationEventStream, ConversationRequest, ConversationResponse, ConversationService,

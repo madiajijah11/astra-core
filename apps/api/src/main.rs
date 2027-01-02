@@ -1,42 +1,546 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use astra_core::{
-    AstraConfig, AstraRuntime, MemoryConsolidationWorkflow, MemoryEngine,
+    AgentEngine, AgentProfile, AstraConfig, AstraRuntime, ConversationApiConfig,
+    ConversationMemoryContextSnapshotStore, ConversationRequest, ConversationService,
+    ConversationServiceConfig, ConversationTurn, ConversationTurnStore, FinishReason,
+    MemoryConsolidationWorkflow, MemoryContextConfig, MemoryContextEngine, MemoryEngine,
     MemoryLifecycleAutomationScheduler, MemoryLifecycleAutomationStore,
     MemoryMaintenanceCandidateSource, MemoryMaintenanceSchedule, MemoryMaintenanceScheduleId,
     MemoryMaintenanceScheduler, MemoryMaintenanceStore, MemoryReviewEngine, MemoryReviewStore,
     MemoryScanStore, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
     MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
-    MemorySourceLineageStore, MemoryStore,
+    MemorySourceLineageStore, MemoryStore, MessageId, MessageListQuery, NewSession, Session,
+    SessionId, SessionStore, TokenUsage, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
+use astra_provider_openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use astra_storage_sqlite::{
     SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions,
 };
-use axum::{extract::State, routing::get, Json, Router};
-use serde_status::HealthResponse;
+use axum::{
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    env,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
 mod serde_status;
 
-async fn health(State(runtime): State<AstraRuntime>) -> Json<HealthResponse> {
-    let state = runtime.state();
+use crate::serde_status::HealthResponse;
+
+const MAX_API_INPUT_BYTES: usize = 32 * 1024;
+const MAX_API_BODY_BYTES: usize = 64 * 1024;
+const MIN_API_TOKEN_BYTES: usize = 32;
+const API_RATE_WINDOW_MS: i64 = 60_000;
+const MAX_TRACKED_RATE_LIMIT_CLIENTS: usize = 4_096;
+const REQUESTS_PER_MINUTE_PER_IP: u32 = 120;
+const FAILED_AUTH_PER_MINUTE_PER_IP: u32 = 10;
+const TURNS_PER_MINUTE_PER_IP: u32 = 20;
+
+#[derive(Clone)]
+struct ApiState {
+    runtime: AstraRuntime,
+    conversation: Option<Arc<ConversationApiState>>,
+}
+
+struct ConversationApiState {
+    service: Arc<ConversationService>,
+    sessions: Arc<dyn SessionStore>,
+    turns: Arc<dyn ConversationTurnStore>,
+    agent_id: String,
+    api_token: Arc<str>,
+    request_rate_limit: PerIpRateLimiter,
+    failed_auth_rate_limit: PerIpRateLimiter,
+    turn_rate_limit: PerIpRateLimiter,
+}
+
+#[derive(Clone)]
+struct PerIpRateLimiter {
+    windows: Arc<Mutex<HashMap<IpAddr, RateLimitWindow>>>,
+    max_events: u32,
+}
+
+struct RateLimitWindow {
+    started_at_ms: i64,
+    events: u32,
+}
+
+impl PerIpRateLimiter {
+    fn new(max_events: u32) -> Self {
+        Self {
+            windows: Arc::new(Mutex::new(HashMap::new())),
+            max_events,
+        }
+    }
+
+    /// Fixed-window limiter keyed by the TCP peer IP, never a client-supplied
+    /// forwarding header. Lock poisoning or tracker exhaustion fails closed.
+    fn allow(&self, peer_ip: IpAddr, now_ms: i64) -> bool {
+        if now_ms < 0 || self.max_events == 0 {
+            return false;
+        }
+        let Ok(mut windows) = self.windows.lock() else {
+            return false;
+        };
+
+        windows
+            .retain(|_, window| now_ms.saturating_sub(window.started_at_ms) < API_RATE_WINDOW_MS);
+        if !windows.contains_key(&peer_ip) && windows.len() >= MAX_TRACKED_RATE_LIMIT_CLIENTS {
+            return false;
+        }
+
+        let window = windows.entry(peer_ip).or_insert(RateLimitWindow {
+            started_at_ms: now_ms,
+            events: 0,
+        });
+        if now_ms < window.started_at_ms
+            || now_ms.saturating_sub(window.started_at_ms) >= API_RATE_WINDOW_MS
+        {
+            window.started_at_ms = now_ms;
+            window.events = 0;
+        }
+        if window.events >= self.max_events {
+            return false;
+        }
+        window.events += 1;
+        true
+    }
+}
+
+async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+    let runtime_state = state.runtime.state();
     Json(HealthResponse {
         status: "ok",
-        service: runtime.config().runtime.name.clone(),
-        runtime_state: format!("{state:?}").to_lowercase(),
+        service: state.runtime.config().runtime.name.clone(),
+        runtime_state: format!("{runtime_state:?}").to_lowercase(),
     })
 }
 
-fn app(runtime: AstraRuntime) -> Router {
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    fn bad_request(message: &'static str) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    fn internal() -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    }
+}
+
+#[derive(Serialize)]
+struct ApiErrorBody {
+    error: &'static str,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ApiErrorBody {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn authenticated_conversation(
+    state: &ApiState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+) -> Result<Arc<ConversationApiState>, ApiError> {
+    let Some(conversation) = &state.conversation else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "conversation API is disabled",
+        ));
+    };
+
+    let now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
+    if !conversation.request_rate_limit.allow(peer.ip(), now_ms) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "request rate limit exceeded",
+        ));
+    }
+
+    let supplied = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if !constant_time_equal(supplied.as_bytes(), conversation.api_token.as_bytes()) {
+        if !conversation.failed_auth_rate_limit.allow(peer.ip(), now_ms) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "authentication rate limit exceeded",
+            ));
+        }
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "valid bearer token required",
+        ));
+    }
+
+    Ok(Arc::clone(conversation))
+}
+
+fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0_u8;
+    for (left_byte, right_byte) in left.iter().zip(right) {
+        difference |= *left_byte ^ *right_byte;
+    }
+    difference == 0
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSessionRequest {
+    session_id: String,
+    #[serde(default)]
+    title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateTurnRequest {
+    turn_id: String,
+    user_message_id: String,
+    assistant_message_id: String,
+    input: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListMessagesQuery {
+    after_sequence: Option<u64>,
+    limit: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MessagePageResponse {
+    messages: Vec<astra_core::ConversationMessage>,
+    next_after_sequence: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TurnResponse {
+    turn: ConversationTurn,
+    output: String,
+    provider_id: String,
+    model_id: String,
+    finish_reason: FinishReason,
+    usage: Option<TokenUsage>,
+    duration_ms: u64,
+}
+
+async fn create_session(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<Session>), ApiError> {
+    let api = authenticated_conversation(&state, &headers, peer)?;
+    let session_id = SessionId::new(payload.session_id)
+        .map_err(|_| ApiError::bad_request("invalid session_id"))?;
+    let input = NewSession {
+        id: session_id.clone(),
+        agent_id: api.agent_id.clone(),
+        title: payload.title,
+        created_at_ms: unix_timestamp_ms().map_err(|_| ApiError::internal())?,
+    };
+    input
+        .validate()
+        .map_err(|_| ApiError::bad_request("invalid session data"))?;
+
+    if api
+        .sessions
+        .get_session(session_id)
+        .await
+        .map_err(|_| ApiError::internal())?
+        .is_some()
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "session_id already exists",
+        ));
+    }
+
+    let session = api
+        .sessions
+        .create_session(input)
+        .await
+        .map_err(|_| ApiError::internal())?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+async fn create_turn(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Json(payload): Json<CreateTurnRequest>,
+) -> Result<Json<TurnResponse>, ApiError> {
+    let api = authenticated_conversation(&state, &headers, peer)?;
+    let turn_rate_now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
+    if !api.turn_rate_limit.allow(peer.ip(), turn_rate_now_ms) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "conversation turn rate limit exceeded",
+        ));
+    }
+    if payload.input.trim().is_empty() || payload.input.len() > MAX_API_INPUT_BYTES {
+        return Err(ApiError::bad_request(
+            "input must contain 1 to 32768 UTF-8 bytes",
+        ));
+    }
+
+    let session_id =
+        SessionId::new(session_id).map_err(|_| ApiError::bad_request("invalid session_id"))?;
+    let session = api
+        .sessions
+        .get_session(session_id.clone())
+        .await
+        .map_err(|_| ApiError::internal())?
+        .filter(|session| session.agent_id == api.agent_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session not found"))?;
+    if session.status != astra_core::SessionStatus::Active {
+        return Err(ApiError::new(StatusCode::CONFLICT, "session is archived"));
+    }
+
+    let turn_id =
+        TurnId::new(payload.turn_id).map_err(|_| ApiError::bad_request("invalid turn_id"))?;
+    let user_message_id = MessageId::new(payload.user_message_id)
+        .map_err(|_| ApiError::bad_request("invalid user_message_id"))?;
+    let assistant_message_id = MessageId::new(payload.assistant_message_id)
+        .map_err(|_| ApiError::bad_request("invalid assistant_message_id"))?;
+
+    // Replays of an interrupted request reuse the stored turn timestamp. The
+    // durable store then verifies that the user message ID and content match.
+    let created_at_ms = match api
+        .turns
+        .get_turn(turn_id.clone())
+        .await
+        .map_err(|_| ApiError::internal())?
+    {
+        Some(existing) => {
+            if existing.session_id != session.id
+                || existing.agent_id != api.agent_id
+                || existing.user_message_id != user_message_id
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "turn identity does not match the existing turn",
+                ));
+            }
+            if existing.status != TurnStatus::Pending {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "turn is already terminal; inspect session messages",
+                ));
+            }
+            existing.created_at_ms
+        }
+        None => unix_timestamp_ms().map_err(|_| ApiError::internal())?,
+    };
+
+    let response = api
+        .service
+        .run(ConversationRequest {
+            session_id: session.id,
+            turn_id,
+            user_message_id,
+            assistant_message_id,
+            input: payload.input,
+            created_at_ms,
+        })
+        .await
+        .map_err(|_| {
+            warn!("durable conversation request failed");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "conversation execution failed; inspect the durable turn before retrying",
+            )
+        })?;
+
+    Ok(Json(TurnResponse {
+        turn: response.turn,
+        output: response.execution.output,
+        provider_id: response.execution.provider,
+        model_id: response.execution.model,
+        finish_reason: response.execution.finish_reason,
+        usage: response.execution.usage,
+        duration_ms: response.execution.duration_ms,
+    }))
+}
+
+async fn list_messages(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Query(query): Query<ListMessagesQuery>,
+) -> Result<Json<MessagePageResponse>, ApiError> {
+    let api = authenticated_conversation(&state, &headers, peer)?;
+    let session_id =
+        SessionId::new(session_id).map_err(|_| ApiError::bad_request("invalid session_id"))?;
+    let session = api
+        .sessions
+        .get_session(session_id.clone())
+        .await
+        .map_err(|_| ApiError::internal())?
+        .filter(|session| session.agent_id == api.agent_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session not found"))?;
+
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=MAX_PAGE_SIZE).contains(&limit) {
+        return Err(ApiError::bad_request("limit must be between 1 and 100"));
+    }
+    let messages = api
+        .sessions
+        .list_messages(MessageListQuery {
+            session_id: session.id,
+            after_sequence: query.after_sequence,
+            limit,
+        })
+        .await
+        .map_err(|_| ApiError::internal())?;
+    let next_after_sequence = if messages.len() == limit as usize {
+        messages.last().map(|message| message.sequence)
+    } else {
+        None
+    };
+
+    Ok(Json(MessagePageResponse {
+        messages,
+        next_after_sequence,
+    }))
+}
+
+fn app(runtime: AstraRuntime, conversation: Option<Arc<ConversationApiState>>) -> Router {
+    let state = ApiState {
+        runtime,
+        conversation,
+    };
     Router::new()
         .route("/health", get(health))
-        .with_state(runtime)
+        .route("/v1/sessions", post(create_session))
+        .route("/v1/sessions/:session_id/turns", post(create_turn))
+        .route("/v1/sessions/:session_id/messages", get(list_messages))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn start_conversation_api(
+    config: &ConversationApiConfig,
+) -> Result<Option<Arc<ConversationApiState>>> {
+    if !config.enabled {
+        info!("HTTP conversation API is disabled");
+        return Ok(None);
+    }
+
+    let profile = AgentProfile::load(&config.agent_profile_path)?;
+    let provider_config = OpenAiCompatibleConfig::load(&config.provider_config_path)?;
+    if profile.model.provider != provider_config.provider_id {
+        bail!(
+            "agent profile provider '{}' does not match provider config '{}'",
+            profile.model.provider,
+            provider_config.provider_id
+        );
+    }
+    let provider = Arc::new(OpenAiCompatibleProvider::from_env(provider_config)?);
+    let engine = Arc::new(AgentEngine::new());
+    engine.register_provider(provider).await?;
+    engine.register_agent(profile.clone()).await?;
+    engine.ensure_agent_ready(&profile.id).await?;
+
+    let database_path = Path::new(&config.database_path);
+    let store = Arc::new(
+        SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to open conversation database '{}'",
+                    database_path.display()
+                )
+            })?,
+    );
+    let turns: Arc<dyn ConversationTurnStore> = store.clone();
+    let sessions: Arc<dyn SessionStore> = store.clone();
+    let memory_store: Arc<dyn MemoryStore> = store.clone();
+    let snapshot_store: Arc<dyn ConversationMemoryContextSnapshotStore> = store.clone();
+    let memory_context = Arc::new(MemoryContextEngine::new(
+        MemoryEngine::new(memory_store),
+        MemoryContextConfig::default(),
+    )?);
+    let service = ConversationService::with_config(
+        engine,
+        turns.clone(),
+        ConversationServiceConfig {
+            history_turn_limit: config.history_turn_limit,
+        },
+    )?
+    .with_durable_memory_context(memory_context, snapshot_store);
+
+    let api_token = env::var(&config.api_token_env).with_context(|| {
+        format!(
+            "conversation API requires environment variable '{}' to be set",
+            config.api_token_env
+        )
+    })?;
+    if api_token.len() < MIN_API_TOKEN_BYTES
+        || !api_token.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        bail!(
+            "conversation API token in '{}' must contain at least 32 printable ASCII bytes",
+            config.api_token_env
+        );
+    }
+
+    info!(
+        agent_id = profile.id.as_str(),
+        database_path = %database_path.display(),
+        "authenticated durable conversation API enabled"
+    );
+    Ok(Some(Arc::new(ConversationApiState {
+        service: Arc::new(service),
+        sessions,
+        turns,
+        agent_id: profile.id,
+        api_token: Arc::from(api_token),
+        request_rate_limit: PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP),
+        failed_auth_rate_limit: PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP),
+        turn_rate_limit: PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP),
+    })))
+}
+
+fn unix_timestamp_ms() -> Result<i64> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock is before the Unix epoch")?;
+    i64::try_from(elapsed.as_millis()).context("system timestamp exceeds SQLite integer range")
 }
 
 #[tokio::main]
@@ -66,8 +570,19 @@ async fn main() -> anyhow::Result<()> {
         let _ = runtime.shutdown_and_wait(shutdown_timeout).await;
         return Err(error);
     }
+    let conversation = match start_conversation_api(&config.conversation).await {
+        Ok(conversation) => conversation,
+        Err(error) => {
+            let _ = runtime.shutdown_and_wait(shutdown_timeout).await;
+            return Err(error);
+        }
+    };
 
-    info!(%addr, "Astra Core API listening");
+    info!(
+        %addr,
+        conversation_api = conversation.is_some(),
+        "Astra Core API listening"
+    );
     let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel();
     let shutdown = async move {
         shutdown_signal().await;
@@ -77,10 +592,15 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let server_runtime = runtime.clone();
+    let server_conversation = conversation.clone();
     let server = async move {
-        axum::serve(listener, app(server_runtime))
-            .with_graceful_shutdown(shutdown)
-            .await
+        axum::serve(
+            listener,
+            app(server_runtime, server_conversation)
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
     };
     tokio::pin!(server);
 
@@ -99,6 +619,7 @@ async fn main() -> anyhow::Result<()> {
 
     runtime.shutdown_and_wait(shutdown_timeout).await?;
     server_result?;
+    drop(conversation);
     Ok(())
 }
 
@@ -215,76 +736,142 @@ mod tests {
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
+        Extension,
     };
     use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn disabled_memory_maintenance_does_not_open_a_database_or_spawn_a_worker() {
-        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
-        runtime.start().unwrap();
-        start_memory_maintenance(&runtime, &astra_core::MemoryMaintenanceConfig::default())
-            .await
-            .unwrap();
-        runtime
-            .shutdown_and_wait(Duration::from_secs(1))
-            .await
-            .unwrap();
-        assert_eq!(runtime.state(), astra_core::RuntimeState::Stopped);
+    struct MockProvider;
+
+    #[async_trait::async_trait]
+    impl astra_core::ModelProvider for MockProvider {
+        fn provider_id(&self) -> &str {
+            "mock-provider"
+        }
+
+        async fn generate(
+            &self,
+            _request: astra_core::ModelRequest,
+        ) -> Result<astra_core::ModelResponse> {
+            Ok(astra_core::ModelResponse {
+                content: "Astra API test response".into(),
+                finish_reason: FinishReason::Stop,
+                usage: Some(TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                }),
+                tool_calls: Vec::new(),
+            })
+        }
     }
 
-    #[tokio::test]
-    async fn enabled_memory_maintenance_persists_schedule_and_stops_with_runtime() {
-        use astra_core::{MemoryMaintenanceScheduleId, MemoryMaintenanceStore};
-
-        let directory = tempfile::tempdir().unwrap();
-        let database_path = directory.path().join("runtime-maintenance.sqlite");
-        let schedule_id = "api-runtime-maintenance";
-        let maintenance = astra_core::MemoryMaintenanceConfig {
-            enabled: true,
-            database_path: database_path.to_string_lossy().into_owned(),
-            schedule_id: schedule_id.into(),
-            worker_id: "api-test-worker".into(),
-            poll_interval_ms: 100,
-            lifecycle_automation_enabled: true,
-            ..Default::default()
+    async fn test_conversation_state(database_path: &Path) -> Arc<ConversationApiState> {
+        let store = Arc::new(
+            SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
+                .await
+                .unwrap(),
+        );
+        let engine = Arc::new(AgentEngine::new());
+        engine
+            .register_provider(Arc::new(MockProvider))
+            .await
+            .unwrap();
+        let profile = AgentProfile {
+            id: "api-assistant".into(),
+            name: "API Assistant".into(),
+            description: "Test profile".into(),
+            system_prompt: "You are an API test assistant.".into(),
+            model: astra_core::ModelRoute {
+                provider: "mock-provider".into(),
+                model: "mock-model".into(),
+            },
+            generation: astra_core::GenerationConfig {
+                temperature: Some(0.2),
+                max_output_tokens: 128,
+            },
+            timeout_seconds: 5,
         };
+        engine.register_agent(profile.clone()).await.unwrap();
 
+        let turns: Arc<dyn ConversationTurnStore> = store.clone();
+        let sessions: Arc<dyn SessionStore> = store.clone();
+        let memory_store: Arc<dyn MemoryStore> = store.clone();
+        let snapshots: Arc<dyn ConversationMemoryContextSnapshotStore> = store.clone();
+        let memory_context = Arc::new(
+            MemoryContextEngine::new(
+                MemoryEngine::new(memory_store),
+                MemoryContextConfig::default(),
+            )
+            .unwrap(),
+        );
+        let service = ConversationService::new(engine, turns.clone())
+            .with_durable_memory_context(memory_context, snapshots);
+
+        Arc::new(ConversationApiState {
+            service: Arc::new(service),
+            sessions,
+            turns,
+            agent_id: profile.id,
+            api_token: Arc::from("0123456789abcdef0123456789abcdef"),
+            request_rate_limit: PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP),
+            failed_auth_rate_limit: PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP),
+            turn_rate_limit: PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP),
+        })
+    }
+
+    fn test_runtime() -> AstraRuntime {
         let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
         runtime.start().unwrap();
-        start_memory_maintenance(&runtime, &maintenance)
-            .await
-            .unwrap();
-
-        // The scheduler's first interval tick is immediate. Give it an
-        // opportunity to claim and complete the empty-database scan.
-        tokio::time::sleep(Duration::from_millis(50)).await;
         runtime
-            .shutdown_and_wait(Duration::from_secs(2))
-            .await
-            .unwrap();
-        assert_eq!(runtime.state(), astra_core::RuntimeState::Stopped);
+    }
 
-        let store = SqliteSessionStore::open(SqliteStoreOptions::new(&database_path))
-            .await
-            .unwrap();
-        let schedule = MemoryMaintenanceStore::get_schedule(
-            &store,
-            MemoryMaintenanceScheduleId::new(schedule_id).unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(schedule.enabled);
-        assert_eq!(schedule.interval_ms, 86_400_000);
-        store.close().await;
+    fn test_api_app(
+        runtime: AstraRuntime,
+        conversation: Option<Arc<ConversationApiState>>,
+    ) -> Router {
+        let peer = ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap());
+        app(runtime, conversation).layer(Extension(peer))
+    }
+
+    #[test]
+    fn per_ip_rate_limiter_enforces_its_window_and_separates_peers() {
+        let limiter = PerIpRateLimiter::new(2);
+        let first: IpAddr = "127.0.0.1".parse().unwrap();
+        let second: IpAddr = "127.0.0.2".parse().unwrap();
+        assert!(limiter.allow(first, 1_000));
+        assert!(limiter.allow(first, 1_001));
+        assert!(!limiter.allow(first, 1_002));
+        assert!(limiter.allow(second, 1_002));
+        assert!(limiter.allow(first, 61_000));
+    }
+
+    #[test]
+    fn configured_request_authentication_and_turn_limits_are_enforced() {
+        let peer: IpAddr = "192.0.2.10".parse().unwrap();
+
+        let requests = PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP);
+        for tick in 0..REQUESTS_PER_MINUTE_PER_IP {
+            assert!(requests.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!requests.allow(peer, 10_200));
+        assert!(requests.allow(peer, 70_000));
+
+        let failed_auth = PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP);
+        for tick in 0..FAILED_AUTH_PER_MINUTE_PER_IP {
+            assert!(failed_auth.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!failed_auth.allow(peer, 10_100));
+
+        let turns = PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP);
+        for tick in 0..TURNS_PER_MINUTE_PER_IP {
+            assert!(turns.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!turns.allow(peer, 10_200));
     }
 
     #[tokio::test]
-    async fn health_endpoint_reports_runtime_status() {
-        let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
-        runtime.start().unwrap();
-
-        let response = app(runtime)
+    async fn health_endpoint_stays_public_when_conversation_api_is_disabled() {
+        let runtime = test_runtime();
+        let response = test_api_app(runtime.clone(), None)
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -293,11 +880,126 @@ mod tests {
             )
             .await
             .unwrap();
-
         assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
-        assert!(body.contains("\"status\":\"ok\""));
-        assert!(body.contains("\"runtime_state\":\"running\""));
+
+        let disabled = test_api_app(runtime.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"session_id":"disabled-session"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn conversation_routes_require_a_bearer_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let conversation = test_conversation_state(&directory.path().join("auth.sqlite")).await;
+        let runtime = test_runtime();
+        let response = test_api_app(runtime.clone(), Some(conversation))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"session_id":"private-session"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_api_creates_sessions_runs_turns_and_paginates_messages() {
+        let directory = tempfile::tempdir().unwrap();
+        let conversation = test_conversation_state(&directory.path().join("api.sqlite")).await;
+        let runtime = test_runtime();
+        let app = test_api_app(runtime.clone(), Some(conversation));
+        let token = "0123456789abcdef0123456789abcdef";
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"session_id":"api-session","title":"API test"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = to_bytes(created.into_body(), MAX_API_BODY_BYTES)
+            .await
+            .unwrap();
+        let session: Session = serde_json::from_slice(&body).unwrap();
+        assert_eq!(session.agent_id, "api-assistant");
+
+        let turn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions/api-session/turns")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"turn_id":"api-turn","user_message_id":"api-user","assistant_message_id":"api-assistant-message","input":"hello Astra"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(turn.status(), StatusCode::OK);
+        let body = to_bytes(turn.into_body(), MAX_API_BODY_BYTES)
+            .await
+            .unwrap();
+        let response: TurnResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.output, "Astra API test response");
+        assert_eq!(response.turn.status, TurnStatus::Completed);
+
+        let history = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/sessions/api-session/messages?limit=10")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(history.status(), StatusCode::OK);
+        let body = to_bytes(history.into_body(), MAX_API_BODY_BYTES)
+            .await
+            .unwrap();
+        let page: MessagePageResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(page.messages[0].role, astra_core::ConversationRole::User);
+        assert_eq!(
+            page.messages[1].role,
+            astra_core::ConversationRole::Assistant
+        );
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }

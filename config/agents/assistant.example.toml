@@ -1,5 +1,6 @@
 id = "assistant"
 name = "Astra Assistant"
+# Replace YOUR_MODEL_ID with the model deployed by your OpenAI-compatible endpoint.
 description = "A general-purpose assistant profile for local development."
 system_prompt = """
 You are an assistant running inside Astra Core.
@@ -9,8 +10,8 @@ Do not claim to have executed tools unless a tool result confirms it.
 timeout_seconds = 120
 
 [model]
-provider = "example-provider"
-model = "example-model"
+provider = "openai-compatible"
+model = "YOUR_MODEL_ID"
 
 [generation]
 max_output_tokens = 1024
