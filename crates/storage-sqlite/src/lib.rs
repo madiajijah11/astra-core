@@ -150,6 +150,15 @@ impl SqliteSessionStore {
         Ok(Self { pool })
     }
 
+    /// Verify that the SQLite pool can execute a lightweight read query.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .context("SQLite readiness ping failed")?;
+        Ok(())
+    }
+
     /// Close all pooled connections and wait for in-flight operations to finish.
     pub async fn close(&self) {
         self.pool.close().await;

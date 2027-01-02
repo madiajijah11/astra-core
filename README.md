@@ -839,3 +839,31 @@ completed call.
 Conversation and memory maintenance must use the same effective SQLite file
 when both are enabled. Configuration validation rejects a different
 conversation/maintenance database path.
+
+### Operator surface and readiness — Milestone 2D.17
+
+The operator surface is bounded and protected by the existing deployment
+Bearer token. `/health` remains a public process-liveness endpoint.
+`/ready` is a public dependency-readiness endpoint: it reports runtime,
+conversation-API enablement, and a generic SQLite health state without
+returning database paths, agent IDs, credentials, or provider diagnostics.
+When the conversation API is intentionally disabled, SQLite is reported as
+`not_configured`; process readiness can still be healthy.
+
+Authenticated operator routes:
+
+- `GET /v1/sessions?status=active&limit=50&offset=0` — bounded session page
+  filtered to the configured agent.
+- `GET /v1/sessions/{session_id}` — session metadata for that agent only.
+- `GET /v1/turns/{turn_id}` — durable turn status and safe lease/recovery
+  summary; lease owner IDs and fencing tokens are never returned.
+- `GET /v1/turns/recoverable?limit=50` — bounded page of pending turns whose
+  lease is absent or expired, filtered to the configured agent.
+- `GET /v1/memory/search?query=...&limit=10` — bounded read-only memory
+  retrieval from the configured agent's private namespace. Shared memory is
+  always excluded from this operator endpoint.
+
+Every response includes a server-generated `X-Request-Id` header.
+JSON errors expose stable `code` values alongside the existing safe message.
+Use the request ID when correlating an HTTP failure with server logs; use the
+durable turn ID when inspecting conversation execution or recovery.

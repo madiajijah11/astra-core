@@ -1,8 +1,8 @@
 # Astra Core V1 — Scope, Gap Audit, and Release Checklist
 
-**Audit baseline:** `main` at `7ed65514fa86b47ddb7c575236a27975a8d88895cb07f70804db946bbe374b96`
+**Audit baseline:** `main` at `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a`
 **Audit date:** 2027-01-02
-**Status:** V1 scope proposed; 2D.15 is merged and the post-merge Ubuntu/Windows CI run passed.
+**Status:** 2D.16 is merged with post-merge Ubuntu/Windows CI green; 2D.17 is in progress.
 
 ## 1. V1 finish line
 
@@ -45,24 +45,24 @@ Any item outside this list requires an explicit post-V1 scope decision. It must 
 | Conversation core | Durable sessions/turns/messages, bounded history, leases, fencing, recovery coordinator, tool checkpoints and atomic turn completion. | Implemented |
 | API conversation | Opt-in authenticated session creation, turn execution, message pagination, and POST SSE endpoint. | Implemented |
 | Memory | SQLite persistence, retrieval, hybrid/vector contracts, relationships, review/consolidation, import journal, source governance/lineage/lifecycle, and context snapshots. | Core implemented |
-| Memory operations | CLI supports import/export, trust administration, lineage inspection, lifecycle reviews/decisions, reminder acknowledgement, and automation inspection. | Implemented; general memory search/list UX remains a gap |
+| Memory operations | CLI supports import/export, trust administration, lineage inspection and lifecycle workflows; 2D.17 adds authenticated private-agent memory search. | Core workflows implemented; operator HTTP inspection implemented in 2D.17 |
 | Tool Engine | Registry, schema validation, deny-by-default policy, allowlist discovery, time/concurrency bounds, audit ledger, checkpoints and approval primitives exist in core/SQLite. | Library implemented; API host is not wired |
-| API tool wiring | The API host constructs ToolRegistry, explicit per-agent read-only allowlist, ToolEngine, AgentToolUseService, and the SQLite audit/checkpoint adapter for the host-defined `memory.search` tool. The default allowlist remains empty. | Implemented by 2D.16; pending PR merge/CI |
+| API tool wiring | The API host constructs ToolRegistry, explicit per-agent read-only allowlist, ToolEngine, AgentToolUseService, and SQLite audit/checkpoint adapters for the host-defined `memory.search` tool. The default allowlist remains empty. | **Implemented and merged — PR #12; post-merge CI green** |
 | Auth boundary | Environment-sourced bearer token, constant-time comparison, fixed-window peer-IP quotas, bounded tracker, host-selected agent. | Implemented for one trusted operator |
 | Multi-tenant boundary | API loads one profile and uses one deployment token; no principal or per-user ownership model. | Explicitly excluded from V1 |
-| Runtime/maintenance | Optional durable memory-maintenance worker with lifecycle automation; a separate SQLite store is opened from `memory_maintenance.database_path`. | Implemented, but DB-path consistency must be enforced/documented |
+| Runtime/maintenance | Optional durable memory-maintenance worker with lifecycle automation; config validation requires the conversation and maintenance paths to resolve to the same SQLite file when both are enabled. | Implemented in 2D.16 |
 | CLI | Status/config validation, turn recovery/reconciliation, memory interchange and source/lifecycle commands. | Implemented; no CLI session chat surface |
 | Operations | Graceful API shutdown, tracing filter, bounded request/turn/rate limits, schema migration through SQLite v18. | Partial |
 | Deployment | No Dockerfile, compose file, systemd unit, Windows service wrapper, deployment runbook, or backup/restore command/script is present in the repository. | **Gap — V1 blocker** |
-| Readiness/diagnostics | Public `/health` reports runtime state; no distinct dependency-aware `/ready` endpoint or API operator surface for recovery/session status. | Gap |
+| Readiness/diagnostics | 2D.17 adds public dependency-aware `/ready`, authenticated session/turn/recovery inspection, private memory search, stable safe error codes, and `X-Request-Id`. | Implemented on 2D.17 branch; pending PR/CI |
 | Release verification | GitHub Actions runs formatting, full workspace tests, and Clippy on Ubuntu/Windows. PR #10 passed GitGuardian and Greptile Security; post-merge run #53289555186 passed both OS jobs. | Baseline green |
 
 ### Verified limitations to address
 
-1. **Tool runtime is not reachable through the API.** The deep Tool Engine and AgentToolUseService implementation currently remains a core capability, not a configured runtime feature. Without this host wiring, the API behaves as a durable conversational assistant but cannot use native tools.
+1. **Tool runtime integration is now complete.** PR #12 wires the governed read-only Tool Engine to REST and SSE conversations. The configured `memory.search` tool is private-agent scoped and deny-by-default.
 2. **The API is a single-operator interface.** One configured agent profile and one bearer token protect all conversations. This is acceptable for V1 only when deployment and documentation clearly state the trust boundary.
-3. **Memory administration is CLI-centric.** The API has no general memory inspection/search endpoint. Existing import/export, source trust, lineage and lifecycle operations are available through CLI commands.
-4. **Conversation and maintenance can be pointed at different SQLite files.** Both defaults currently use `data/astra.sqlite`, but configuration validation does not enforce that equality. If paths differ, maintenance/consolidation may act on a different memory store than the API retrieves from.
+3. **Memory administration remains intentionally conservative.** 2D.17 adds bounded read-only private-agent search; import/export, source trust, lineage, and lifecycle decisions remain operator-controlled through CLI. No memory mutation route is in V1.
+4. **Conversation and maintenance storage consistency is enforced.** When both are enabled, 2D.16 configuration validation requires their normalized SQLite paths to match.
 5. **Operational recovery is not release-ready yet.** Core recovery primitives and CLI commands exist, but there is no documented, tested end-to-end operator procedure for backup, restore, upgrade, interrupted SSE turn recovery, and tool uncertainty.
 6. **README onboarding is stale.** The current-foundation section still describes the API as health-only and the provider section says later-completed streaming/memory work is deferred. The default example disables the conversation API; startup instructions must explain opt-in configuration.
 
@@ -74,7 +74,7 @@ Each item below is one independent PR created directly from the latest `main`. N
 
 **Goal:** Make the already-built governed read-only Tool Engine available to real API conversations without granting model-discovered side effects.
 
-**Implementation status:** 2D.16 branch implements the API host wiring and the V1 `memory.search` tool. Count it complete only after its PR is merged and post-merge CI passes.
+**Implementation status:** **Complete.** PR #12 merged directly to `main`; post-merge CI run #53299262755 passed Ubuntu and Windows.
 
 Acceptance criteria:
 
@@ -93,11 +93,13 @@ Acceptance criteria:
 
 **Goal:** Give the single trusted operator enough visibility to diagnose and control a running V1 instance without direct database inspection.
 
+**Implementation status:** In progress on branch `feat/2d17-operator-readiness-surface`; count it complete only after merge and post-merge CI passes.
+
 Acceptance criteria:
 
 - Add a dependency-aware `/ready` endpoint distinct from public process `/health`.
 - Add bounded session listing/detail and turn-status/recovery inspection endpoints, all behind the existing bearer boundary.
-- Add bounded read-only memory search/inspection scoped to the host-selected agent; Shared data remains opt-in and host-controlled.
+- Add bounded read-only memory search/inspection scoped to the host-selected agent; Shared memory is excluded from the V1 operator endpoint.
 - Return stable safe error codes and request/turn correlation IDs without leaking prompts, keys, raw provider errors, or database paths.
 - Expose current config mode and dependency status without disclosing secrets.
 - Document the single-operator security model and the limits of in-memory IP rate tracking behind reverse proxies.
@@ -182,17 +184,18 @@ Acceptance criteria:
 
 ## 5. Estimate and confidence
 
-**Current planning estimate: 2–4 weeks of part-time implementation** for 2D.16–2D.19, assuming each PR stays within the defined scope and does not uncover a major storage/security redesign.
+**Remaining planning estimate: approximately 1.5–3 weeks of part-time implementation** for 2D.17–2D.19, assuming each PR stays within the defined scope and does not uncover a major backup/restore or recovery redesign. The original 2–4 week range for 2D.16–2D.19 was the baseline estimate; 2D.16 is now merged.
 
-Confidence is medium-low until 2D.16 is complete: tool-host integration is the largest unproven product boundary. The estimate is a planning range, not a delivery commitment.
+Confidence remains medium-low until backup/restore and process-level recovery are exercised. This is a planning range, not a delivery commitment. See `docs/roadmap/astra-core-v1-progress.md` for the milestone timeline.
 
 A milestone is complete only when its PR is merged to `main` and the post-merge Ubuntu/Windows CI run passes. Do not count work on an open branch as completed V1 scope.
 
 ## 6. Current repository state
 
-- Main: `7ed65514fa86b47ddb7c575236a27975a8d88895cb07f70804db946bbe374b96`
-- Last merged feature: PR #10, Conversation SSE Streaming (2D.15).
-- Post-merge CI: run #53289555186 — completed successfully.
-- Open PRs at audit: none.
+- Main: `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a` (2D.16 merge commit).
+- Last merged feature: PR #12, API Tool Runtime Integration (2D.16), merged 2027-01-02.
+- Post-merge CI: run #53299262755 — completed successfully on Ubuntu and Windows.
+- Open PRs at timeline update: none before 2D.17 PR creation.
 - SQLite schema version: 18.
-- Next implementation milestone after this scope document: 2D.16 — API Tool Runtime Integration.
+- Current implementation milestone: 2D.17 — Operator Surface and Readiness.
+- Current timeline: `docs/roadmap/astra-core-v1-progress.md` (1 of 4 final V1 milestones complete; 2D.17 in progress).

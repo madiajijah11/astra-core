@@ -719,3 +719,43 @@ When conversation and memory-maintenance workers are both enabled, config
 validation requires their effective SQLite paths to resolve to the same
 database file, so memory retrieval and maintenance cannot silently operate on
 different stores.
+
+## Operator surface and dependency readiness — Milestone 2D.17
+
+`/health` remains a public liveness endpoint. `/ready` is also public but
+returns only coarse dependency state: runtime running/not-running,
+conversation API enabled/disabled, and SQLite ready/unavailable/not-configured.
+When conversation is enabled, readiness executes a bounded one-second SQLite
+`SELECT 1` probe. The endpoint never discloses database paths, agent IDs,
+provider configuration, or credentials. An intentionally disabled
+conversation API does not make a health-only process unready.
+
+Authenticated operator routes use the deployment Bearer token and the same
+per-peer request/authentication quotas:
+
+- Session listing uses the existing indexed `SessionStore::list_sessions`
+  contract, a maximum page size of 100, a maximum offset of 1,000,000, and an
+  agent filter fixed by the host. Session detail verifies the same ownership
+  boundary before returning metadata.
+- Turn detail returns durable status, whether the current lease is active,
+  its expiry time, and whether a Pending turn is currently recoverable. It
+  does not return lease owner IDs or fencing tokens.
+- Recoverable-turn listing uses the store's lease-aware
+  `list_recoverable_pending_turns` query with a bounded page and an exclusive
+  (created timestamp, turn ID) cursor. Results are filtered to the
+  host-selected agent.
+- Memory inspection uses the native bounded retrieval contract with a
+  host-created private-agent scope and `include_shared = false`. Query length
+  is capped at 512 bytes; results are capped at 20; content is truncated to
+  2,000 UTF-8 bytes. Provenance references and storage internals are not
+  exposed, and result content is labeled untrusted reference data.
+
+A middleware adds a server-generated `X-Request-Id` header to every response,
+including errors and SSE responses. JSON errors contain stable machine-safe
+codes (`bad_request`, `unauthorized`, `not_found`, `conflict`,
+`rate_limited`, `upstream_error`, `service_unavailable`, or
+`internal_error`) without raw provider, SQL, prompt, or secret details.
+Durable turn IDs remain the correlation key for execution/recovery inspection.
+
+The SQLite adapter exposes a lightweight `ping` query used by readiness.
+This adds no schema migration and uses the existing SQLite v18 database.
