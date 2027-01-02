@@ -602,3 +602,39 @@ Hosts using the legacy `with_memory_context` builder without attaching a
 snapshot store remain source-compatible but do not receive deterministic
 memory-context replay. Durable hosts should use
 `with_durable_memory_context(memory_context, snapshot_store)`.
+
+
+## Authenticated conversation HTTP API — Milestone 2D.14
+
+The API host composes one configured `AgentProfile`, one matching
+`OpenAiCompatibleProvider`, one `ConversationService`, and one SQLite store.
+The same durable store is passed through the session/turn port, memory recall
+port, and immutable memory-context snapshot port. API startup fails closed if
+the provider ID does not match the agent profile or the configured bearer
+token is absent/too short.
+
+The `[conversation]` section is opt-in. When enabled, all conversation
+endpoints require a deployment-level Bearer token loaded from the configured
+environment variable. `/health` remains public. The host, not the HTTP client,
+selects the agent profile and therefore the private memory namespace. Session
+creation does not accept an agent ID from the request.
+
+The initial routes are non-streaming and bounded:
+- `POST /v1/sessions` creates a session for the configured agent.
+- `POST /v1/sessions/{session_id}/turns` begins or resumes a durable turn
+  using caller-supplied stable turn/message IDs.
+- `GET /v1/sessions/{session_id}/messages` provides exclusive sequence-based
+  pagination.
+
+A pending retry reuses the turn's persisted creation timestamp and the
+2D.13 per-turn memory snapshot. Completed and failed turns are terminal; clients
+must inspect the persisted message history and create a new turn for a new
+interaction. Request bodies and input sizes are bounded, session access is
+restricted to the configured agent, and error responses do not include provider
+prompts, credentials, or storage diagnostics.
+
+This is a single-agent, deployment-token API, not a multi-tenant identity
+system. The server binds to loopback by default. Network exposure requires a
+trusted TLS-terminating proxy and secure handling of the bearer token. This
+milestone does not add SSE, user accounts, per-principal memory namespaces,
+model-directed memory writes, or tool execution routes.

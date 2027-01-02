@@ -9,6 +9,15 @@ bind_addr = "127.0.0.1:8787"
 [observability]
 log_filter = "info,astra_core=debug"
 
+[conversation]
+# Authenticated HTTP conversation endpoints are opt-in.
+enabled = false
+database_path = "data/astra.sqlite"
+agent_profile_path = "config/agents/assistant.example.toml"
+provider_config_path = "config/providers/openai-compatible.example.toml"
+api_token_env = "ASTRA_API_TOKEN"
+history_turn_limit = 20
+
 
 [memory_maintenance]
 # Maintenance is opt-in. Enable only after setting the intended SQLite path.

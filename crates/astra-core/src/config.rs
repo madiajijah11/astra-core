@@ -8,6 +8,7 @@ pub struct AstraConfig {
     pub runtime: RuntimeConfig,
     pub api: ApiConfig,
     pub memory_maintenance: MemoryMaintenanceConfig,
+    pub conversation: ConversationApiConfig,
     pub observability: ObservabilityConfig,
 }
 
@@ -23,6 +24,34 @@ pub struct RuntimeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ApiConfig {
     pub bind_addr: String,
+}
+
+/// Optional authenticated HTTP conversation API backed by durable SQLite sessions.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConversationApiConfig {
+    /// Enable provider/agent composition and the /v1/sessions endpoints.
+    pub enabled: bool,
+    pub database_path: String,
+    pub agent_profile_path: String,
+    pub provider_config_path: String,
+    /// Environment variable containing a high-entropy API bearer token.
+    pub api_token_env: String,
+    /// Maximum completed turns loaded into one model request.
+    pub history_turn_limit: u32,
+}
+
+impl Default for ConversationApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            database_path: "data/astra.sqlite".into(),
+            agent_profile_path: "config/agents/assistant.example.toml".into(),
+            provider_config_path: "config/providers/openai-compatible.example.toml".into(),
+            api_token_env: "ASTRA_API_TOKEN".into(),
+            history_turn_limit: 20,
+        }
+    }
 }
 
 /// Optional native maintenance service settings.
@@ -130,6 +159,35 @@ impl AstraConfig {
 
         if self.observability.log_filter.trim().is_empty() {
             bail!("observability.log_filter must not be empty");
+        }
+
+        if self.conversation.enabled {
+            for (field, value) in [
+                ("database_path", self.conversation.database_path.as_str()),
+                ("agent_profile_path", self.conversation.agent_profile_path.as_str()),
+                ("provider_config_path", self.conversation.provider_config_path.as_str()),
+            ] {
+                if value.trim().is_empty()
+                    || value != value.trim()
+                    || value.len() > 1_024
+                    || value.chars().any(char::is_control)
+                {
+                    bail!("conversation.{field} is invalid");
+                }
+            }
+            let token_env = &self.conversation.api_token_env;
+            if token_env.is_empty()
+                || token_env.len() > 128
+                || !token_env
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+                || !token_env.as_bytes()[0].is_ascii_uppercase()
+            {
+                bail!("conversation.api_token_env must be an uppercase environment variable name");
+            }
+            if !(1..=100).contains(&self.conversation.history_turn_limit) {
+                bail!("conversation.history_turn_limit must be between 1 and 100");
+            }
         }
 
         if self.memory_maintenance.enabled {
@@ -294,6 +352,47 @@ mod tests {
             ..AstraConfig::default()
         };
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn conversation_api_is_disabled_by_default_and_validates_enabled_configuration() {
+        let defaults = AstraConfig::default();
+        assert!(!defaults.conversation.enabled);
+        assert!(defaults.validate().is_ok());
+
+        let enabled: AstraConfig = toml::from_str(
+            r#"
+            [conversation]
+            enabled = true
+            database_path = "data/conversation.sqlite"
+            agent_profile_path = "config/agents/assistant.toml"
+            provider_config_path = "config/providers/openai.toml"
+            api_token_env = "ASTRA_API_TOKEN"
+            history_turn_limit = 20
+            "#,
+        )
+        .unwrap();
+        assert!(enabled.validate().is_ok());
+
+        let invalid_token = AstraConfig {
+            conversation: ConversationApiConfig {
+                enabled: true,
+                api_token_env: "api-token".into(),
+                ..ConversationApiConfig::default()
+            },
+            ..AstraConfig::default()
+        };
+        assert!(invalid_token.validate().is_err());
+
+        let invalid_history = AstraConfig {
+            conversation: ConversationApiConfig {
+                enabled: true,
+                history_turn_limit: 101,
+                ..ConversationApiConfig::default()
+            },
+            ..AstraConfig::default()
+        };
+        assert!(invalid_history.validate().is_err());
     }
 
     #[test]
