@@ -299,13 +299,7 @@ mod tests {
     fn snapshots_can_only_be_created_for_pending_turns() {
         let mut completed = turn();
         completed.status = crate::TurnStatus::Completed;
-        assert!(ConversationMemoryContextSnapshot::new(
-            &completed,
-            "query",
-            None,
-            10_010
-        )
-        .is_err());
+        assert!(ConversationMemoryContextSnapshot::new(&completed, "query", None, 10_010).is_err());
     }
 
     #[test]
