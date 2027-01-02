@@ -2,7 +2,7 @@
 
 **Audit baseline:** `main` at `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a`
 **Audit date:** 2027-01-02
-**Status:** 2D.16 is merged with post-merge Ubuntu/Windows CI green; 2D.17 is in progress.
+**Status:** 2D.16 is merged with post-merge Ubuntu/Windows CI green; 2D.17 implementation and Ubuntu/Windows CI are green on PR #13, with a P1 cross-agent cursor finding fixed and its review thread resolved; refreshed security review and merge are pending.
 
 ## 1. V1 finish line
 
@@ -54,7 +54,7 @@ Any item outside this list requires an explicit post-V1 scope decision. It must 
 | CLI | Status/config validation, turn recovery/reconciliation, memory interchange and source/lifecycle commands. | Implemented; no CLI session chat surface |
 | Operations | Graceful API shutdown, tracing filter, bounded request/turn/rate limits, schema migration through SQLite v18. | Partial |
 | Deployment | No Dockerfile, compose file, systemd unit, Windows service wrapper, deployment runbook, or backup/restore command/script is present in the repository. | **Gap — V1 blocker** |
-| Readiness/diagnostics | 2D.17 adds public dependency-aware `/ready`, authenticated session/turn/recovery inspection, private memory search, stable safe error codes, and `X-Request-Id`. | Implemented on 2D.17 branch; pending PR/CI |
+| Readiness/diagnostics | 2D.17 adds public dependency-aware `/ready`, authenticated session/turn/recovery inspection, private memory search, stable safe error codes, and `X-Request-Id`. | Implemented on PR #13 branch; Ubuntu/Windows CI green; security re-review pending |
 | Release verification | GitHub Actions runs formatting, full workspace tests, and Clippy on Ubuntu/Windows. PR #10 passed GitGuardian and Greptile Security; post-merge run #53289555186 passed both OS jobs. | Baseline green |
 
 ### Verified limitations to address
@@ -195,7 +195,8 @@ A milestone is complete only when its PR is merged to `main` and the post-merge 
 - Main: `a3b33665118b4f0df415175ad378e12f8976307ca8982131dcaeffcce272848a` (2D.16 merge commit).
 - Last merged feature: PR #12, API Tool Runtime Integration (2D.16), merged 2027-01-02.
 - Post-merge CI: run #53299262755 — completed successfully on Ubuntu and Windows.
-- Open PRs at timeline update: none before 2D.17 PR creation.
+- Open PR: #13 — Operator Surface and Readiness (2D.17), base `main`, branch `feat/2d17-operator-readiness-surface`.
+- 2D.17 CI run #53306078460 passed on Ubuntu and Windows; GitGuardian passed. A P1 cross-agent cursor finding was fixed, regression-tested, replied to, and its review thread resolved; refreshed Greptile security review is pending.
 - SQLite schema version: 18.
-- Current implementation milestone: 2D.17 — Operator Surface and Readiness.
+- Current implementation milestone: 2D.17 — Operator Surface and Readiness (implementation and CI green on PR #13; security refresh/merge pending).
 - Current timeline: `docs/roadmap/astra-core-v1-progress.md` (1 of 4 final V1 milestones complete; 2D.17 in progress).
