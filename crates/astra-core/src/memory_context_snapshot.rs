@@ -51,6 +51,9 @@ impl ConversationMemoryContextSnapshot {
         created_at_ms: i64,
     ) -> Result<Self> {
         turn.validate()?;
+        if turn.status != crate::TurnStatus::Pending {
+            bail!("memory context snapshots can only be created for pending turns");
+        }
         let (system_message, memory_ids, estimated_tokens) = match context {
             Some(context) => (
                 Some(context.system_message),
@@ -290,6 +293,19 @@ mod tests {
             restored.memory_ids,
             vec![MemoryId::new("memory-1").unwrap()]
         );
+    }
+
+    #[test]
+    fn snapshots_can_only_be_created_for_pending_turns() {
+        let mut completed = turn();
+        completed.status = crate::TurnStatus::Completed;
+        assert!(ConversationMemoryContextSnapshot::new(
+            &completed,
+            "query",
+            None,
+            10_010
+        )
+        .is_err());
     }
 
     #[test]
