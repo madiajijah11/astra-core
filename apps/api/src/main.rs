@@ -10,10 +10,10 @@ use astra_core::{
     MemoryScanStore, MemorySearchQuery, MemorySearchScope, MemorySourceGovernanceEngine,
     MemorySourceGovernanceStore, MemorySourceLifecycleEngine, MemorySourceLifecycleStore,
     MemorySourceLineageEngine, MemorySourceLineageStore, MemoryStore, MessageId, MessageListQuery,
-    NewSession, PendingTurnQuery, RuntimeState, Session, SessionId, SessionListQuery, SessionStatus,
-    SessionStore, TokenUsage, ToolAllowlistPolicy, ToolAuditSink, ToolDefinition, ToolEngine,
-    ToolExecutionClass, ToolExecutionContext, ToolHandler, ToolId, ToolRegistry, TurnId, TurnStatus,
-    MAX_PAGE_SIZE,
+    NewSession, PendingTurnQuery, RuntimeState, Session, SessionId, SessionListQuery,
+    SessionStatus, SessionStore, TokenUsage, ToolAllowlistPolicy, ToolAuditSink, ToolDefinition,
+    ToolEngine, ToolExecutionClass, ToolExecutionContext, ToolHandler, ToolId, ToolRegistry,
+    TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use astra_provider_openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use astra_storage_sqlite::{
@@ -346,7 +346,11 @@ async fn ready(State(state): State<ApiState>) -> (StatusCode, Json<ReadyResponse
         },
         Json(ReadyResponse {
             ready: is_ready,
-            runtime: if runtime_ready { "running" } else { "not_running" },
+            runtime: if runtime_ready {
+                "running"
+            } else {
+                "not_running"
+            },
             conversation_api,
             sqlite,
         }),
@@ -910,8 +914,7 @@ async fn get_turn_status(
     AxumPath(turn_id): AxumPath<String>,
 ) -> Result<Json<TurnStatusResponse>, ApiError> {
     let api = authenticated_conversation(&state, &headers, peer)?;
-    let turn_id =
-        TurnId::new(turn_id).map_err(|_| ApiError::bad_request("invalid turn_id"))?;
+    let turn_id = TurnId::new(turn_id).map_err(|_| ApiError::bad_request("invalid turn_id"))?;
     let turn = api
         .turns
         .get_turn(turn_id.clone())
@@ -985,12 +988,9 @@ async fn list_recoverable_turns(
         .map_err(|_| ApiError::internal())?;
 
     let next_cursor = if raw_turns.len() == limit as usize {
-        raw_turns.last().map(|turn| {
-            (
-                Some(turn.created_at_ms),
-                Some(turn.id.as_str().to_owned()),
-            )
-        })
+        raw_turns
+            .last()
+            .map(|turn| (Some(turn.created_at_ms), Some(turn.id.as_str().to_owned())))
     } else {
         None
     };
@@ -1957,10 +1957,7 @@ mod tests {
             .await
             .unwrap();
         let pending: RecoverableTurnPageResponse = serde_json::from_slice(&body).unwrap();
-        assert!(pending
-            .turns
-            .iter()
-            .any(|turn| turn.id == pending_turn_id));
+        assert!(pending.turns.iter().any(|turn| turn.id == pending_turn_id));
         assert!(pending
             .turns
             .iter()
