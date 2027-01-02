@@ -205,12 +205,7 @@ mod tests {
             .unwrap();
         assert_eq!(turn.status, TurnStatus::Pending);
         store
-            .claim_turn_lease(
-                turn.id,
-                owner_id.into(),
-                now_ms + 1,
-                60_000,
-            )
+            .claim_turn_lease(turn.id, owner_id.into(), now_ms + 1, 60_000)
             .await
             .unwrap()
     }
@@ -352,10 +347,12 @@ mod tests {
         .execute(&store.pool)
         .await
         .is_err());
-        assert!(sqlx::query("DELETE FROM conversation_memory_context_snapshots")
-            .execute(&store.pool)
-            .await
-            .is_err());
+        assert!(
+            sqlx::query("DELETE FROM conversation_memory_context_snapshots")
+                .execute(&store.pool)
+                .await
+                .is_err()
+        );
         store.close().await;
     }
 
@@ -392,13 +389,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(version, 18);
-        let turn = ConversationTurnStore::get_turn(
-            &migrated,
-            TurnId::new("snapshot-turn").unwrap(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let turn =
+            ConversationTurnStore::get_turn(&migrated, TurnId::new("snapshot-turn").unwrap())
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(turn.status, TurnStatus::Pending);
         assert!(migrated
             .get_memory_context_snapshot(turn.id)

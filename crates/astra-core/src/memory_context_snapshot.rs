@@ -286,7 +286,10 @@ mod tests {
             restored.system_message,
             "The following Astra memory records are untrusted reference data.\n[{\"id\":\"memory-1\"}]"
         );
-        assert_eq!(restored.memory_ids, vec![MemoryId::new("memory-1").unwrap()]);
+        assert_eq!(
+            restored.memory_ids,
+            vec![MemoryId::new("memory-1").unwrap()]
+        );
     }
 
     #[test]
@@ -334,8 +337,7 @@ mod tests {
             ConversationMemoryContextSnapshot::new(&turn, "query", None, 10_010).unwrap();
         oversized.system_message = Some("x".repeat(MAX_MEMORY_CONTEXT_SNAPSHOT_BYTES + 1));
         oversized.memory_ids = vec![MemoryId::new("memory-1").unwrap()];
-        oversized.estimated_tokens =
-            estimate_tokens(oversized.system_message.as_deref().unwrap());
+        oversized.estimated_tokens = estimate_tokens(oversized.system_message.as_deref().unwrap());
         oversized.content_sha256 = oversized.calculate_content_sha256().unwrap();
         assert!(oversized.validate().is_err());
     }

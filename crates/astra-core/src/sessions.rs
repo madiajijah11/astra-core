@@ -677,11 +677,12 @@ mod tests {
             ConversationRequest, ConversationService, ConversationServiceConfig,
             ConversationStreamEvent,
         },
-        memory_context::{MemoryContextConfig, MemoryContextEngine},
+
         memory::{
             InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
             MemoryProvenance, NewMemory, UpdateMemoryRequest,
         },
+        memory_context::{MemoryContextConfig, MemoryContextEngine},
         memory_context_snapshot::{
             ConversationMemoryContextSnapshot, ConversationMemoryContextSnapshotStore,
         },
@@ -1398,7 +1399,9 @@ mod tests {
                     || existing.retrieval_as_of_ms != snapshot.retrieval_as_of_ms
                     || existing.format_version != snapshot.format_version
                 {
-                    bail!("conversation turn is already bound to a different memory-context snapshot");
+                    bail!(
+                        "conversation turn is already bound to a different memory-context snapshot"
+                    );
                 }
                 return Ok(existing.clone());
             }
@@ -2753,8 +2756,7 @@ mod tests {
                 .unwrap(),
         );
 
-        let (base_service, provider) =
-            conversation_service(Arc::clone(&store), false, 10).await;
+        let (base_service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
         let service = base_service.with_durable_memory_context(context_engine, store.clone());
         *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::StallAfterDelta;
         let request = conversation_request(
@@ -2791,7 +2793,9 @@ mod tests {
                 id: MemoryId::new("memory-snapshot-source").unwrap(),
                 expected_version: 1,
                 title: Some("Astra Core — revised".into()),
-                content: "REVISED CONTENT: Astra Core now uses a completely different architecture.".into(),
+                content:
+                    "REVISED CONTENT: Astra Core now uses a completely different architecture."
+                        .into(),
                 tags: vec!["astra".into(), "revised".into()],
                 confidence: 95,
                 importance: 5,

@@ -6,13 +6,12 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
-    CompleteTurnRequest, ConversationMemoryContextSnapshot,
-    ConversationMemoryContextSnapshotStore, ConversationMessage, ConversationRole,
-    ConversationTurn, ConversationTurnLease, ConversationTurnStore, FailTurnRequest,
-    HostMemoryWriteGate,
-    HostMemoryWriteRequest, MemoryContextEngine, MemoryRecord, MessageId, MessageRole,
-    ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus, ToolEngine,
-    ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
+    CompleteTurnRequest, ConversationMemoryContextSnapshot, ConversationMemoryContextSnapshotStore,
+    ConversationMessage, ConversationRole, ConversationTurn, ConversationTurnLease,
+    ConversationTurnStore, FailTurnRequest, HostMemoryWriteGate, HostMemoryWriteRequest,
+    MemoryContextEngine, MemoryRecord, MessageId, MessageRole, ModelMessage, ModelStreamEvent,
+    NewConversationMessage, SessionId, SessionStatus, ToolEngine, ToolErrorCode, ToolId,
+    TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use futures_core::Stream;
@@ -280,12 +279,8 @@ impl ConversationService {
         let persisted_at_ms = unix_timestamp_ms()?
             .max(turn.created_at_ms)
             .max(lease.acquired_at_ms);
-        let snapshot = ConversationMemoryContextSnapshot::new(
-            turn,
-            input,
-            context,
-            persisted_at_ms,
-        )?;
+        let snapshot =
+            ConversationMemoryContextSnapshot::new(turn, input, context, persisted_at_ms)?;
         let stored = snapshot_store
             .create_memory_context_snapshot(snapshot, lease.clone(), persisted_at_ms)
             .await?;

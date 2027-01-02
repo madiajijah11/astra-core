@@ -124,8 +124,8 @@ pub use memory_context::{
 };
 pub use memory_context_snapshot::{
     memory_context_query_sha256, ConversationMemoryContextSnapshot,
-    ConversationMemoryContextSnapshotStore, MEMORY_CONTEXT_SNAPSHOT_FORMAT_VERSION,
-    MAX_MEMORY_CONTEXT_SNAPSHOT_BYTES,
+    ConversationMemoryContextSnapshotStore, MAX_MEMORY_CONTEXT_SNAPSHOT_BYTES,
+    MEMORY_CONTEXT_SNAPSHOT_FORMAT_VERSION,
 };
 pub use memory_import_journal::{
     MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,
