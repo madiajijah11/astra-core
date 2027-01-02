@@ -6,8 +6,10 @@
 use crate::{
     AgentEngine, AgentRunHistoryRequest, AgentRunResult, AgentToolUseConfig, AgentToolUseRequest,
     AgentToolUseService, AgentToolUseStreamEvent, AssistantExecutionMetadata, BeginTurnRequest,
-    CompleteTurnRequest, ConversationMessage, ConversationRole, ConversationTurn,
-    ConversationTurnLease, ConversationTurnStore, FailTurnRequest, HostMemoryWriteGate,
+    CompleteTurnRequest, ConversationMemoryContextSnapshot,
+    ConversationMemoryContextSnapshotStore, ConversationMessage, ConversationRole,
+    ConversationTurn, ConversationTurnLease, ConversationTurnStore, FailTurnRequest,
+    HostMemoryWriteGate,
     HostMemoryWriteRequest, MemoryContextEngine, MemoryRecord, MessageId, MessageRole,
     ModelMessage, ModelStreamEvent, NewConversationMessage, SessionId, SessionStatus, ToolEngine,
     ToolErrorCode, ToolId, TurnFailureCode, TurnId, TurnStatus, MAX_PAGE_SIZE,
@@ -133,6 +135,7 @@ pub struct ConversationService {
     tool_use: Option<Arc<AgentToolUseService>>,
     memory_context: Option<Arc<MemoryContextEngine>>,
     memory_write_gate: Option<Arc<HostMemoryWriteGate>>,
+    memory_context_snapshot_store: Option<Arc<dyn ConversationMemoryContextSnapshotStore>>,
     store: Arc<dyn ConversationTurnStore>,
     config: ConversationServiceConfig,
     active_sessions: Arc<Mutex<HashSet<SessionId>>>,
@@ -169,6 +172,7 @@ impl ConversationService {
             tool_use: None,
             memory_context: None,
             memory_write_gate: None,
+            memory_context_snapshot_store: None,
             store,
             config,
             active_sessions: Arc::new(Mutex::new(HashSet::new())),
@@ -203,6 +207,28 @@ impl ConversationService {
         self
     }
 
+    /// Persist exact per-turn memory context so retries reuse the same prompt data.
+    ///
+    /// This adapter is optional for compatibility. Durable SQLite hosts should
+    /// configure it whenever memory context is enabled.
+    pub fn with_memory_context_snapshot_store(
+        mut self,
+        store: Arc<dyn ConversationMemoryContextSnapshotStore>,
+    ) -> Self {
+        self.memory_context_snapshot_store = Some(store);
+        self
+    }
+
+    /// Enable memory recall and durable, deterministic per-turn context replay.
+    pub fn with_durable_memory_context(
+        self,
+        memory_context: Arc<MemoryContextEngine>,
+        snapshot_store: Arc<dyn ConversationMemoryContextSnapshotStore>,
+    ) -> Self {
+        self.with_memory_context(memory_context)
+            .with_memory_context_snapshot_store(snapshot_store)
+    }
+
     /// Enable explicit host-originated memory writes. Model/tool calls do not use this gate.
     pub fn with_memory_write_gate(mut self, write_gate: Arc<HostMemoryWriteGate>) -> Self {
         self.memory_write_gate = Some(write_gate);
@@ -223,17 +249,48 @@ impl ConversationService {
 
     async fn build_memory_context(
         &self,
-        agent_id: &str,
+        turn: &ConversationTurn,
+        lease: &ConversationTurnLease,
         input: &str,
-        as_of_ms: i64,
     ) -> Result<Option<String>> {
         let Some(memory_context) = &self.memory_context else {
             return Ok(None);
         };
-        Ok(memory_context
-            .build_for_agent(agent_id.to_owned(), input, as_of_ms)
+
+        let Some(snapshot_store) = &self.memory_context_snapshot_store else {
+            // Preserve legacy behavior for custom hosts that have not opted into
+            // the durable snapshot adapter.
+            return Ok(memory_context
+                .build_for_agent(turn.agent_id.clone(), input, turn.created_at_ms)
+                .await?
+                .map(|context| context.system_message));
+        };
+
+        if let Some(snapshot) = snapshot_store
+            .get_memory_context_snapshot(turn.id.clone())
             .await?
-            .map(|context| context.system_message))
+        {
+            snapshot.matches_turn_and_query(turn, input)?;
+            return Ok(snapshot.system_message);
+        }
+
+        let context = memory_context
+            .build_for_agent(turn.agent_id.clone(), input, turn.created_at_ms)
+            .await?;
+        let persisted_at_ms = unix_timestamp_ms()?
+            .max(turn.created_at_ms)
+            .max(lease.acquired_at_ms);
+        let snapshot = ConversationMemoryContextSnapshot::new(
+            turn,
+            input,
+            context,
+            persisted_at_ms,
+        )?;
+        let stored = snapshot_store
+            .create_memory_context_snapshot(snapshot, lease.clone(), persisted_at_ms)
+            .await?;
+        stored.matches_turn_and_query(turn, input)?;
+        Ok(stored.system_message)
     }
 
     fn reserve_session(&self, session_id: &SessionId) -> Result<ActiveSessionGuard> {
@@ -350,7 +407,7 @@ impl ConversationService {
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
         let memory_context = match self
-            .build_memory_context(&session.agent_id, &request.input, turn.created_at_ms)
+            .build_memory_context(&turn, &lease, &request.input)
             .await
         {
             Ok(context) => context,
@@ -527,7 +584,7 @@ impl ConversationService {
             .context("failed to load completed conversation history")?;
         let history = history_to_model_messages(completed_messages)?;
         let memory_context = match self
-            .build_memory_context(&session.agent_id, &request.input, turn.created_at_ms)
+            .build_memory_context(&turn, &lease, &request.input)
             .await
         {
             Ok(context) => context,

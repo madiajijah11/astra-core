@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     cosine_similarity, memory_content_sha256, memory_query_terms, memory_relevance_score,
+    ConversationMemoryContextSnapshot, ConversationMemoryContextSnapshotStore,
     sort_memory_search_results, sort_memory_vector_search_results, ApproveMemoryReviewRequest,
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMessage, ConversationRole, ConversationTurn,
@@ -39,6 +40,7 @@ use std::{
     time::Duration,
 };
 
+mod conversation_memory_context;
 mod import_journal;
 mod maintenance;
 mod source_governance;
@@ -48,7 +50,7 @@ mod source_lifecycle_automation;
 mod source_lineage;
 pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 const MAX_SQLITE_INTEGER: i64 = i64::MAX;
 
 /// Connection and durability settings for the SQLite session store.
@@ -200,6 +202,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         1 => {
             create_schema_v2(&mut transaction).await?;
@@ -218,6 +221,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         2 => {
             create_schema_v3(&mut transaction).await?;
@@ -235,6 +239,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         3 => {
             create_schema_v4(&mut transaction).await?;
@@ -251,6 +256,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         4 => {
             create_schema_v5(&mut transaction).await?;
@@ -266,6 +272,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         5 => {
             create_schema_v6(&mut transaction).await?;
@@ -280,6 +287,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         6 => {
             create_schema_v7(&mut transaction).await?;
@@ -293,6 +301,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         7 => {
             create_schema_v8(&mut transaction).await?;
@@ -305,6 +314,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         8 => {
             create_schema_v9(&mut transaction).await?;
@@ -316,6 +326,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         9 => {
             create_schema_v10(&mut transaction).await?;
@@ -326,6 +337,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         10 => {
             create_schema_v11(&mut transaction).await?;
@@ -335,6 +347,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         11 => {
             create_schema_v12(&mut transaction).await?;
@@ -343,6 +356,7 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         12 => {
             create_schema_v13(&mut transaction).await?;
@@ -350,23 +364,31 @@ async fn migrate(pool: &SqlitePool) -> Result<()> {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         13 => {
             create_schema_v14(&mut transaction).await?;
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         14 => {
             create_schema_v15(&mut transaction).await?;
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
         15 => {
             create_schema_v16(&mut transaction).await?;
             create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
         }
-        16 => create_schema_v17(&mut transaction).await?,
+        16 => {
+            create_schema_v17(&mut transaction).await?;
+            create_schema_v18(&mut transaction).await?;
+        }
+        17 => create_schema_v18(&mut transaction).await?,
         SCHEMA_VERSION => {}
         version => {
             bail!(
@@ -1760,6 +1782,82 @@ async fn create_schema_v17(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>
         .execute(&mut **transaction)
         .await
         .context("failed to set SQLite schema version 17")?;
+    Ok(())
+}
+
+async fn create_schema_v18(transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE conversation_memory_context_snapshots (
+            turn_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES conversation_turns(turn_id) ON DELETE RESTRICT,
+            session_id TEXT NOT NULL
+                REFERENCES sessions(id) ON DELETE RESTRICT,
+            agent_id TEXT NOT NULL CHECK(length(trim(agent_id)) BETWEEN 1 AND 128),
+            query_sha256 TEXT NOT NULL CHECK(
+                length(query_sha256) = 64
+                AND query_sha256 NOT GLOB '*[^0-9a-f]*'
+            ),
+            retrieval_as_of_ms INTEGER NOT NULL CHECK(retrieval_as_of_ms >= 0),
+            system_message TEXT CHECK(
+                system_message IS NULL
+                OR length(CAST(system_message AS BLOB)) BETWEEN 1 AND 16384
+            ),
+            memory_ids_json TEXT NOT NULL CHECK(length(memory_ids_json) <= 8192),
+            estimated_tokens INTEGER NOT NULL CHECK(estimated_tokens BETWEEN 0 AND 8192),
+            format_version INTEGER NOT NULL CHECK(format_version = 1),
+            created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= retrieval_as_of_ms),
+            content_sha256 TEXT NOT NULL CHECK(
+                length(content_sha256) = 64
+                AND content_sha256 NOT GLOB '*[^0-9a-f]*'
+            ),
+            CHECK(
+                (system_message IS NULL AND memory_ids_json = '[]' AND estimated_tokens = 0)
+                OR
+                (system_message IS NOT NULL AND length(trim(system_message)) > 0
+                    AND memory_ids_json <> '[]' AND estimated_tokens > 0)
+            )
+        )
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create conversation memory-context snapshot table")?;
+
+    sqlx::query(
+        "CREATE INDEX idx_conversation_memory_context_session
+         ON conversation_memory_context_snapshots(session_id, created_at_ms, turn_id)",
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create conversation memory-context snapshot index")?;
+
+    sqlx::query(
+        r#"
+        CREATE TRIGGER conversation_memory_context_snapshots_no_update
+        BEFORE UPDATE ON conversation_memory_context_snapshots
+        BEGIN SELECT RAISE(ABORT, 'conversation memory-context snapshots are immutable'); END
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create immutable conversation memory-context update trigger")?;
+
+    sqlx::query(
+        r#"
+        CREATE TRIGGER conversation_memory_context_snapshots_no_delete
+        BEFORE DELETE ON conversation_memory_context_snapshots
+        BEGIN SELECT RAISE(ABORT, 'conversation memory-context snapshots are immutable'); END
+        "#,
+    )
+    .execute(&mut **transaction)
+    .await
+    .context("failed to create immutable conversation memory-context delete trigger")?;
+
+    sqlx::query("PRAGMA user_version = 18")
+        .execute(&mut **transaction)
+        .await
+        .context("failed to set SQLite schema version 18")?;
     Ok(())
 }
 
