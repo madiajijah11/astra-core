@@ -4,11 +4,13 @@ use astra_core::{
     ConversationMemoryContextSnapshotStore, ConversationRequest, ConversationService,
     ConversationServiceConfig, ConversationTurn, ConversationTurnStore, FinishReason,
     MemoryContextConfig, MemoryContextEngine, MemoryEngine, MemoryStore, MessageId,
-    MessageListQuery, NewSession, Session, SessionId, SessionStore, TokenUsage, TurnId,
-    TurnStatus, MAX_PAGE_SIZE,
+    MessageListQuery, NewSession, Session, SessionId, SessionStore, TokenUsage, TurnId, TurnStatus,
+    MAX_PAGE_SIZE,
 };
 use astra_provider_openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
-use astra_storage_sqlite::{SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions};
+use astra_storage_sqlite::{
+    SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions,
+};
 use axum::{
     extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
@@ -176,8 +178,8 @@ async fn create_session(
     Json(payload): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
     let api = authenticated_conversation(&state, &headers)?;
-    let session_id =
-        SessionId::new(payload.session_id).map_err(|_| ApiError::bad_request("invalid session_id"))?;
+    let session_id = SessionId::new(payload.session_id)
+        .map_err(|_| ApiError::bad_request("invalid session_id"))?;
     let input = NewSession {
         id: session_id.clone(),
         agent_id: api.agent_id.clone(),
@@ -232,14 +234,11 @@ async fn create_turn(
         .filter(|session| session.agent_id == api.agent_id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session not found"))?;
     if session.status != astra_core::SessionStatus::Active {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "session is archived",
-        ));
+        return Err(ApiError::new(StatusCode::CONFLICT, "session is archived"));
     }
 
-    let turn_id = TurnId::new(payload.turn_id)
-        .map_err(|_| ApiError::bad_request("invalid turn_id"))?;
+    let turn_id =
+        TurnId::new(payload.turn_id).map_err(|_| ApiError::bad_request("invalid turn_id"))?;
     let user_message_id = MessageId::new(payload.user_message_id)
         .map_err(|_| ApiError::bad_request("invalid user_message_id"))?;
     let assistant_message_id = MessageId::new(payload.assistant_message_id)
@@ -346,10 +345,7 @@ async fn list_messages(
     }))
 }
 
-fn app(
-    runtime: AstraRuntime,
-    conversation: Option<Arc<ConversationApiState>>,
-) -> Router {
+fn app(runtime: AstraRuntime, conversation: Option<Arc<ConversationApiState>>) -> Router {
     let state = ApiState {
         runtime,
         conversation,
@@ -357,14 +353,8 @@ fn app(
     Router::new()
         .route("/health", get(health))
         .route("/v1/sessions", post(create_session))
-        .route(
-            "/v1/sessions/:session_id/turns",
-            post(create_turn),
-        )
-        .route(
-            "/v1/sessions/:session_id/messages",
-            get(list_messages),
-        )
+        .route("/v1/sessions/:session_id/turns", post(create_turn))
+        .route("/v1/sessions/:session_id/messages", get(list_messages))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
 }
@@ -507,12 +497,9 @@ async fn main() -> anyhow::Result<()> {
     let server_runtime = runtime.clone();
     let server_conversation = conversation.clone();
     let server = async move {
-        axum::serve(
-            listener,
-            app(server_runtime, server_conversation),
-        )
-        .with_graceful_shutdown(shutdown)
-        .await
+        axum::serve(listener, app(server_runtime, server_conversation))
+            .with_graceful_shutdown(shutdown)
+            .await
     };
     tokio::pin!(server);
 
@@ -636,7 +623,6 @@ async fn start_memory_maintenance(
     Ok(())
 }
 
-
 async fn shutdown_signal() {
     if let Err(error) = tokio::signal::ctrl_c().await {
         tracing::error!(%error, "failed to listen for shutdown signal");
@@ -676,9 +662,7 @@ mod tests {
         }
     }
 
-    async fn test_conversation_state(
-        database_path: &Path,
-    ) -> Arc<ConversationApiState> {
+    async fn test_conversation_state(database_path: &Path) -> Arc<ConversationApiState> {
         let store = Arc::new(
             SqliteSessionStore::open(SqliteStoreOptions::new(database_path))
                 .await
@@ -761,7 +745,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
-        runtime.shutdown_and_wait(Duration::from_secs(1)).await.unwrap();
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -781,7 +768,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        runtime.shutdown_and_wait(Duration::from_secs(1)).await.unwrap();
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -854,7 +844,13 @@ mod tests {
         let page: MessagePageResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(page.messages.len(), 2);
         assert_eq!(page.messages[0].role, astra_core::ConversationRole::User);
-        assert_eq!(page.messages[1].role, astra_core::ConversationRole::Assistant);
-        runtime.shutdown_and_wait(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(
+            page.messages[1].role,
+            astra_core::ConversationRole::Assistant
+        );
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }

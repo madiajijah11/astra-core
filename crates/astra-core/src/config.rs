@@ -164,8 +164,14 @@ impl AstraConfig {
         if self.conversation.enabled {
             for (field, value) in [
                 ("database_path", self.conversation.database_path.as_str()),
-                ("agent_profile_path", self.conversation.agent_profile_path.as_str()),
-                ("provider_config_path", self.conversation.provider_config_path.as_str()),
+                (
+                    "agent_profile_path",
+                    self.conversation.agent_profile_path.as_str(),
+                ),
+                (
+                    "provider_config_path",
+                    self.conversation.provider_config_path.as_str(),
+                ),
             ] {
                 if value.trim().is_empty()
                     || value != value.trim()
