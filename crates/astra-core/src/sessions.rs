@@ -564,6 +564,8 @@ impl ConversationTurnLease {
 /// Cursor-based, bounded query for pending-turn recovery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTurnQuery {
+    /// Optional trusted agent filter applied by storage before pagination.
+    pub agent_id: Option<AgentId>,
     pub after_created_at_ms: Option<i64>,
     pub after_turn_id: Option<TurnId>,
     /// Must be between 1 and MAX_PAGE_SIZE.
@@ -573,6 +575,7 @@ pub struct PendingTurnQuery {
 impl Default for PendingTurnQuery {
     fn default() -> Self {
         Self {
+            agent_id: None,
             after_created_at_ms: None,
             after_turn_id: None,
             limit: 50,
@@ -583,6 +586,9 @@ impl Default for PendingTurnQuery {
 impl PendingTurnQuery {
     pub fn validate(&self) -> Result<()> {
         validate_page_size(self.limit)?;
+        if let Some(agent_id) = &self.agent_id {
+            validate_identifier(agent_id, "agent_id")?;
+        }
         match (self.after_created_at_ms, &self.after_turn_id) {
             (None, None) => Ok(()),
             (Some(timestamp), Some(turn_id)) => {
@@ -982,6 +988,13 @@ mod tests {
                 .values()
                 .filter(|turn| {
                     if turn.status != TurnStatus::Pending {
+                        return false;
+                    }
+                    if query
+                        .agent_id
+                        .as_ref()
+                        .is_some_and(|agent_id| &turn.agent_id != agent_id)
+                    {
                         return false;
                     }
                     match (query.after_created_at_ms, &query.after_turn_id) {
@@ -1747,19 +1760,47 @@ mod tests {
             .await
             .unwrap();
 
+        store
+            .create_session(NewSession {
+                id: SessionId::new("foreign-session").unwrap(),
+                agent_id: "another-agent".into(),
+                title: Some("Foreign agent session".into()),
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        let mut foreign_turn = begin_request(
+            "aaa-foreign-turn",
+            "foreign-session",
+            "foreign-user",
+            "Foreign",
+        );
+        foreign_turn.agent_id = "another-agent".into();
+        store.begin_turn(foreign_turn).await.unwrap();
+
         let page = store
-            .list_pending_turns(PendingTurnQuery::default())
+            .list_pending_turns(PendingTurnQuery {
+                agent_id: Some("assistant".into()),
+                ..PendingTurnQuery::default()
+            })
             .await
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].id.as_str(), "turn-b");
 
         let cursor = PendingTurnQuery {
+            agent_id: Some("assistant".into()),
             after_created_at_ms: Some(page[0].created_at_ms),
             after_turn_id: Some(page[0].id.clone()),
             limit: 10,
         };
         assert!(store.list_pending_turns(cursor).await.unwrap().is_empty());
+        let global = store
+            .list_pending_turns(PendingTurnQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(global.len(), 2);
+        assert!(global.iter().any(|turn| turn.agent_id == "another-agent"));
     }
 
     #[tokio::test]
@@ -1809,6 +1850,7 @@ mod tests {
         assert!(request.validate().is_err());
 
         let partial_cursor = PendingTurnQuery {
+            agent_id: None,
             after_created_at_ms: Some(1_000),
             after_turn_id: None,
             limit: 10,
@@ -1817,6 +1859,7 @@ mod tests {
 
         assert!(store
             .list_pending_turns(PendingTurnQuery {
+                agent_id: None,
                 after_created_at_ms: None,
                 after_turn_id: None,
                 limit: MAX_PAGE_SIZE + 1,

@@ -150,6 +150,15 @@ impl SqliteSessionStore {
         Ok(Self { pool })
     }
 
+    /// Verify that the SQLite pool can execute a lightweight read query.
+    pub async fn ping(&self) -> Result<()> {
+        sqlx::query_scalar::<_, i64>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await
+            .context("SQLite readiness ping failed")?;
+        Ok(())
+    }
+
     /// Close all pooled connections and wait for in-flight operations to finish.
     pub async fn close(&self) {
         self.pool.close().await;
@@ -3213,15 +3222,17 @@ impl ConversationTurnStore for SqliteSessionStore {
             SELECT {TURN_COLUMNS}
             FROM conversation_turns
             WHERE status = 'pending'
+              AND (?1 IS NULL OR agent_id = ?1)
               AND (
-                  ?1 IS NULL
-                  OR created_at_ms > ?1
-                  OR (created_at_ms = ?1 AND turn_id > ?2)
+                  ?2 IS NULL
+                  OR created_at_ms > ?2
+                  OR (created_at_ms = ?2 AND turn_id > ?3)
               )
             ORDER BY created_at_ms ASC, turn_id ASC
-            LIMIT ?3
+            LIMIT ?4
             "#
         ))
+        .bind(query.agent_id.as_deref())
         .bind(query.after_created_at_ms)
         .bind(after_turn_id)
         .bind(i64::from(query.limit))
@@ -4164,16 +4175,18 @@ impl SqliteSessionStore {
             LEFT JOIN conversation_turn_leases AS lease ON lease.turn_id = turn.turn_id
             WHERE turn.status = 'pending'
               AND (lease.turn_id IS NULL OR lease.expires_at_ms <= ?1)
+              AND (?2 IS NULL OR turn.agent_id = ?2)
               AND (
-                  ?2 IS NULL
-                  OR turn.created_at_ms > ?2
-                  OR (turn.created_at_ms = ?2 AND turn.turn_id > ?3)
+                  ?3 IS NULL
+                  OR turn.created_at_ms > ?3
+                  OR (turn.created_at_ms = ?3 AND turn.turn_id > ?4)
               )
             ORDER BY turn.created_at_ms ASC, turn.turn_id ASC
-            LIMIT ?4
+            LIMIT ?5
             "#
         ))
         .bind(now_ms)
+        .bind(query.agent_id.as_deref())
         .bind(query.after_created_at_ms)
         .bind(after_turn_id)
         .bind(i64::from(query.limit))
@@ -9845,9 +9858,27 @@ mod tests {
             .begin_turn(begin_turn_request("turn-a", "session-1", "user-a", "A"))
             .await
             .unwrap();
+        store
+            .create_session(NewSession {
+                id: SessionId::new("session-foreign").unwrap(),
+                agent_id: "another-agent".into(),
+                title: Some("Foreign agent session".into()),
+                created_at_ms: 1_000,
+            })
+            .await
+            .unwrap();
+        let mut foreign_turn = begin_turn_request(
+            "aaa-foreign-turn",
+            "session-foreign",
+            "foreign-user",
+            "Foreign",
+        );
+        foreign_turn.agent_id = "another-agent".into();
+        store.begin_turn(foreign_turn).await.unwrap();
 
         let first_page = store
             .list_pending_turns(PendingTurnQuery {
+                agent_id: Some("assistant".into()),
                 after_created_at_ms: None,
                 after_turn_id: None,
                 limit: 1,
@@ -9859,6 +9890,7 @@ mod tests {
 
         let next_page = store
             .list_pending_turns(PendingTurnQuery {
+                agent_id: Some("assistant".into()),
                 after_created_at_ms: Some(first_page[0].created_at_ms),
                 after_turn_id: Some(first_page[0].id.clone()),
                 limit: 10,
@@ -9867,6 +9899,21 @@ mod tests {
             .unwrap();
         assert_eq!(next_page.len(), 1);
         assert_eq!(next_page[0].id.as_str(), "turn-b");
+
+        let recoverable = store
+            .list_recoverable_pending_turns(
+                PendingTurnQuery {
+                    agent_id: Some("assistant".into()),
+                    after_created_at_ms: None,
+                    after_turn_id: None,
+                    limit: 1,
+                },
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recoverable.len(), 1);
+        assert_eq!(recoverable[0].id.as_str(), "turn-a");
     }
 
     #[tokio::test]
@@ -10480,6 +10527,7 @@ mod tests {
         let candidates = coordinator
             .list_recoverable(
                 PendingTurnQuery {
+                    agent_id: None,
                     after_created_at_ms: None,
                     after_turn_id: None,
                     limit: 20,
