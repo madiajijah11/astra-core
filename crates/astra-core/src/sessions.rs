@@ -677,7 +677,6 @@ mod tests {
             ConversationRequest, ConversationService, ConversationServiceConfig,
             ConversationStreamEvent,
         },
-
         memory::{
             InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
             MemoryProvenance, NewMemory, UpdateMemoryRequest,
