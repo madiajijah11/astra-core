@@ -41,9 +41,12 @@ pub struct RestoreReport {
 
 /// Verify SQLite page integrity and foreign-key consistency without running migrations.
 pub async fn verify_database(path: impl AsRef<Path>) -> Result<DatabaseVerification> {
-    let path = fs::canonicalize(path.as_ref())
-        .await
-        .with_context(|| format!("failed to resolve SQLite database '{}'", path.as_ref().display()))?;
+    let path = fs::canonicalize(path.as_ref()).await.with_context(|| {
+        format!(
+            "failed to resolve SQLite database '{}'",
+            path.as_ref().display()
+        )
+    })?;
     let file_name = path
         .file_name()
         .context("SQLite database path must include a file name")?
@@ -54,7 +57,10 @@ pub async fn verify_database(path: impl AsRef<Path>) -> Result<DatabaseVerificat
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => {
             return Err(error).with_context(|| {
-                format!("failed to inspect SQLite WAL sidecar '{}'", wal_path.display())
+                format!(
+                    "failed to inspect SQLite WAL sidecar '{}'",
+                    wal_path.display()
+                )
             });
         }
     };
@@ -98,7 +104,12 @@ pub async fn verify_database(path: impl AsRef<Path>) -> Result<DatabaseVerificat
 
     let file_size_bytes = fs::metadata(&path)
         .await
-        .with_context(|| format!("failed to read SQLite database metadata '{}'", path.display()))?
+        .with_context(|| {
+            format!(
+                "failed to read SQLite database metadata '{}'",
+                path.display()
+            )
+        })?
         .len();
 
     Ok(DatabaseVerification {
@@ -120,7 +131,12 @@ pub async fn backup_database(
 ) -> Result<BackupReport> {
     let source = fs::canonicalize(source_path.as_ref())
         .await
-        .with_context(|| format!("failed to resolve source database '{}'", source_path.as_ref().display()))?;
+        .with_context(|| {
+            format!(
+                "failed to resolve source database '{}'",
+                source_path.as_ref().display()
+            )
+        })?;
     let source_report = verify_database(&source).await?;
     let destination = prepare_new_destination(destination_path.as_ref()).await?;
     if source == destination {
@@ -177,7 +193,12 @@ pub async fn restore_database(
 ) -> Result<RestoreReport> {
     let backup = fs::canonicalize(backup_path.as_ref())
         .await
-        .with_context(|| format!("failed to resolve backup file '{}'", backup_path.as_ref().display()))?;
+        .with_context(|| {
+            format!(
+                "failed to resolve backup file '{}'",
+                backup_path.as_ref().display()
+            )
+        })?;
     ensure_no_live_wal_sidecar(&backup).await?;
     let backup_report = verify_database(&backup).await?;
     let destination = prepare_new_destination(destination_path.as_ref()).await?;
@@ -224,7 +245,12 @@ async fn open_readonly_connection(
         .busy_timeout(SQLITE_BUSY_TIMEOUT);
     SqliteConnection::connect_with(&options)
         .await
-        .with_context(|| format!("failed to open SQLite database read-only '{}'", path.display()))
+        .with_context(|| {
+            format!(
+                "failed to open SQLite database read-only '{}'",
+                path.display()
+            )
+        })
 }
 
 async fn open_connection(path: &Path) -> Result<SqliteConnection> {
@@ -257,12 +283,18 @@ async fn prepare_new_destination(path: &Path) -> Result<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .await
-        .with_context(|| format!("failed to create database output directory '{}'", parent.display()))?;
-    let canonical_parent = fs::canonicalize(parent)
-        .await
-        .with_context(|| format!("failed to resolve database output directory '{}'", parent.display()))?;
+    fs::create_dir_all(parent).await.with_context(|| {
+        format!(
+            "failed to create database output directory '{}'",
+            parent.display()
+        )
+    })?;
+    let canonical_parent = fs::canonicalize(parent).await.with_context(|| {
+        format!(
+            "failed to resolve database output directory '{}'",
+            parent.display()
+        )
+    })?;
     let destination = canonical_parent.join(file_name);
 
     match fs::symlink_metadata(&destination).await {
@@ -273,7 +305,10 @@ async fn prepare_new_destination(path: &Path) -> Result<PathBuf> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| {
-                format!("failed to inspect database output '{}'", destination.display())
+                format!(
+                    "failed to inspect database output '{}'",
+                    destination.display()
+                )
             });
         }
     }
@@ -295,7 +330,10 @@ async fn next_staging_path(destination: &Path) -> Result<PathBuf> {
             Ok(_) => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("failed to inspect database staging path '{}'", candidate.display())
+                    format!(
+                        "failed to inspect database staging path '{}'",
+                        candidate.display()
+                    )
                 });
             }
         }
@@ -320,7 +358,10 @@ async fn ensure_no_live_wal_sidecar(backup: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(error).with_context(|| {
-                format!("failed to inspect backup WAL sidecar '{}'", wal_path.display())
+                format!(
+                    "failed to inspect backup WAL sidecar '{}'",
+                    wal_path.display()
+                )
             });
         }
     }
@@ -333,7 +374,12 @@ async fn set_private_file_permissions(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .await
-            .with_context(|| format!("failed to restrict database file permissions '{}'", path.display()))?;
+            .with_context(|| {
+                format!(
+                    "failed to restrict database file permissions '{}'",
+                    path.display()
+                )
+            })?;
     }
     Ok(())
 }
@@ -388,9 +434,7 @@ mod tests {
             .create_if_missing(false)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal);
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .unwrap();
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
         let case_id = format!("lcs-{}", "0".repeat(64));
         let hash = "0".repeat(64);
 
@@ -426,7 +470,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO memory_tags (memory_id, tag) VALUES ('backup-memory', 'backup-fixture')"
+            "INSERT INTO memory_tags (memory_id, tag) VALUES ('backup-memory', 'backup-fixture')",
         )
         .execute(&mut connection)
         .await
@@ -598,10 +642,13 @@ mod tests {
 
         let newer = directory.path().join("newer.sqlite");
         let mut connection = insert_populated_fixture(&newer).await;
-        sqlx::query(&format!("PRAGMA user_version = {}", CURRENT_SCHEMA_VERSION + 1))
-            .execute(&mut connection)
-            .await
-            .unwrap();
+        sqlx::query(&format!(
+            "PRAGMA user_version = {}",
+            CURRENT_SCHEMA_VERSION + 1
+        ))
+        .execute(&mut connection)
+        .await
+        .unwrap();
         connection.close().await.unwrap();
         assert!(verify_database(&newer).await.is_err());
     }

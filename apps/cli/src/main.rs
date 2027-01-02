@@ -1,20 +1,21 @@
 use anyhow::{bail, Context, Result};
 use astra_core::{
     AcknowledgeMemoryLifecycleReminderRequest, AgentProfile, AstraConfig,
-    ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate, MemoryEngine, MemoryExportRequest,
-    MemoryExportScope, MemoryImportBatchId, MemoryImportJournalStore, MemoryImportListQuery,
-    MemoryImportTarget, MemoryInterchangeBundle, MemoryInteroperabilityEngine,
-    MemoryLifecycleAutomationStore, MemoryLifecycleCaseId, MemoryLifecycleCaseListQuery,
-    MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest, MemoryLifecycleReminderId,
-    MemoryLifecycleReminderQuery, MemoryLifecycleTrigger, MemoryNamespace, MemoryOrigin,
-    MemoryRelationStore, MemoryScanStore, MemorySourceEventListQuery, MemorySourceGovernanceEngine,
-    MemorySourceGovernanceStore, MemorySourceLifecycleEngine, MemorySourceLifecycleStore,
-    MemorySourceLineageEngine, MemorySourceLineageQuery, MemorySourceLineageStore,
-    MemorySourceLineageTarget, MemorySourceListQuery, MemorySourceRetentionPolicy,
-    MemorySourceTrust, MemoryStore, MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery,
-    RegisterMemorySourceRequest, SetMemorySourceRetentionPolicyRequest,
-    SetMemorySourceTrustRequest, ToolCallId, ToolExecutionLedger, ToolExecutionResolution, TurnId,
-    MAX_MEMORY_INTERCHANGE_BYTES, MAX_MEMORY_INTERCHANGE_RECORDS,
+    ConversationRecoveryCoordinator, ConversationTurnStore, HostMemoryWriteGate, MemoryEngine,
+    MemoryExportRequest, MemoryExportScope, MemoryImportBatchId, MemoryImportJournalStore,
+    MemoryImportListQuery, MemoryImportTarget, MemoryInterchangeBundle,
+    MemoryInteroperabilityEngine, MemoryLifecycleAutomationStore, MemoryLifecycleCaseId,
+    MemoryLifecycleCaseListQuery, MemoryLifecycleDecisionKind, MemoryLifecycleDecisionRequest,
+    MemoryLifecycleReminderId, MemoryLifecycleReminderQuery, MemoryLifecycleTrigger,
+    MemoryNamespace, MemoryOrigin, MemoryRelationStore, MemoryScanStore,
+    MemorySourceEventListQuery, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
+    MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
+    MemorySourceLineageQuery, MemorySourceLineageStore, MemorySourceLineageTarget,
+    MemorySourceListQuery, MemorySourceRetentionPolicy, MemorySourceTrust, MemoryStore,
+    MemoryWritePolicy, ObsidianMemoryNote, PendingTurnQuery, RegisterMemorySourceRequest,
+    SetMemorySourceRetentionPolicyRequest, SetMemorySourceTrustRequest, ToolCallId,
+    ToolExecutionLedger, ToolExecutionResolution, TurnId, MAX_MEMORY_INTERCHANGE_BYTES,
+    MAX_MEMORY_INTERCHANGE_RECORDS,
 };
 use astra_provider_openai_compatible::OpenAiCompatibleConfig;
 use astra_storage_sqlite::{
@@ -550,7 +551,9 @@ async fn run_database(command: DatabaseCommands) -> Result<()> {
             println!("Source backup: {}", report.backup_path.display());
             println!("Schema version preserved: {}", report.schema_version);
             println!("Size: {} bytes", report.file_size_bytes);
-            println!("The next Astra startup will validate and apply any additive schema migrations.");
+            println!(
+                "The next Astra startup will validate and apply any additive schema migrations."
+            );
         }
     }
     Ok(())
@@ -1753,11 +1756,7 @@ mod database_operation_tests {
         provider_key_env: String,
     }
 
-    fn first_run_fixture(
-        model_id: &str,
-        model_provider: &str,
-        bind_addr: &str,
-    ) -> FirstRunFixture {
+    fn first_run_fixture(model_id: &str, model_provider: &str, bind_addr: &str) -> FirstRunFixture {
         let directory = tempfile::tempdir().unwrap();
         let sequence = directory.path().file_name().unwrap().to_string_lossy();
         let safe_sequence = sequence
@@ -1825,7 +1824,10 @@ mod database_operation_tests {
             "replace_me",
             "<model-id>",
         ] {
-            assert!(is_placeholder_model_id(value), "expected placeholder: {value}");
+            assert!(
+                is_placeholder_model_id(value),
+                "expected placeholder: {value}"
+            );
         }
         assert!(!is_placeholder_model_id("gpt-4.1-mini"));
         assert!(!is_placeholder_model_id("deepseek-chat"));
@@ -1833,8 +1835,7 @@ mod database_operation_tests {
 
     #[test]
     fn first_run_config_accepts_matching_profiles_and_present_secrets() {
-        let fixture =
-            first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
+        let fixture = first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
         validate_with_secrets(
             &fixture,
             Some("test-api-token-value-that-is-at-least-32-bytes"),
@@ -1845,8 +1846,7 @@ mod database_operation_tests {
 
     #[test]
     fn first_run_config_rejects_placeholder_model_and_provider_mismatch() {
-        let placeholder =
-            first_run_fixture("YOUR_MODEL_ID", "openai-compatible", "127.0.0.1:8787");
+        let placeholder = first_run_fixture("YOUR_MODEL_ID", "openai-compatible", "127.0.0.1:8787");
         assert!(validate_with_secrets(
             &placeholder,
             Some("test-api-token-value-that-is-at-least-32-bytes"),
@@ -1854,8 +1854,7 @@ mod database_operation_tests {
         )
         .is_err());
 
-        let mismatch =
-            first_run_fixture("deepseek-chat", "another-provider", "127.0.0.1:8787");
+        let mismatch = first_run_fixture("deepseek-chat", "another-provider", "127.0.0.1:8787");
         assert!(validate_with_secrets(
             &mismatch,
             Some("test-api-token-value-that-is-at-least-32-bytes"),
@@ -1870,8 +1869,7 @@ mod database_operation_tests {
             first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
         assert!(validate_with_secrets(&missing_secrets, None, None).is_err());
 
-        let non_loopback =
-            first_run_fixture("deepseek-chat", "openai-compatible", "0.0.0.0:8787");
+        let non_loopback = first_run_fixture("deepseek-chat", "openai-compatible", "0.0.0.0:8787");
         assert!(validate_with_secrets(
             &non_loopback,
             Some("test-api-token-value-that-is-at-least-32-bytes"),
@@ -1882,16 +1880,28 @@ mod database_operation_tests {
 
     #[test]
     fn first_run_config_rejects_short_api_token() {
-        let fixture =
-            first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
-        assert!(validate_with_secrets(&fixture, Some("too-short"), Some("test-provider-key"))
-            .is_err());
+        let fixture = first_run_fixture("deepseek-chat", "openai-compatible", "127.0.0.1:8787");
+        assert!(
+            validate_with_secrets(&fixture, Some("too-short"), Some("test-provider-key")).is_err()
+        );
     }
 
     #[test]
     fn first_run_binding_requires_a_loopback_address() {
-        assert!("127.0.0.1:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
-        assert!("[::1]:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
-        assert!(!"0.0.0.0:8787".parse::<SocketAddr>().unwrap().ip().is_loopback());
+        assert!("127.0.0.1:8787"
+            .parse::<SocketAddr>()
+            .unwrap()
+            .ip()
+            .is_loopback());
+        assert!("[::1]:8787"
+            .parse::<SocketAddr>()
+            .unwrap()
+            .ip()
+            .is_loopback());
+        assert!(!"0.0.0.0:8787"
+            .parse::<SocketAddr>()
+            .unwrap()
+            .ip()
+            .is_loopback());
     }
 }

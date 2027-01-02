@@ -48,11 +48,11 @@ mod source_governance;
 mod source_lifecycle;
 mod source_lifecycle_automation;
 mod source_lineage;
+pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 pub use operations::{
     backup_database, restore_database, verify_database, BackupReport, DatabaseVerification,
     RestoreReport,
 };
-pub use maintenance::SqliteMemoryMaintenanceCandidateSource;
 
 const SCHEMA_VERSION: i64 = 18;
 /// Latest schema version understood by Astra Core; older versions 0 through 18 are migratable.
