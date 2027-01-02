@@ -27,6 +27,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -38,7 +39,6 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use futures_util::StreamExt;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
 
@@ -1119,21 +1119,21 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
-        let stream_response = test_api_app(runtime.clone(), Some(
-            test_conversation_state(&directory.path().join("stream-auth.sqlite")).await,
-        ))
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/sessions/private-session/turns/stream")
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    r#"{"turn_id":"stream-auth-turn","user_message_id":"stream-auth-user","assistant_message_id":"stream-auth-assistant","input":"hello"}"#,
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+        let stream_conversation =
+            test_conversation_state(&directory.path().join("stream-auth.sqlite")).await;
+        let stream_response = test_api_app(runtime.clone(), Some(stream_conversation))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions/private-session/turns/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"turn_id":"stream-auth-turn","user_message_id":"stream-auth-user","assistant_message_id":"stream-auth-assistant","input":"hello"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(stream_response.status(), StatusCode::UNAUTHORIZED);
         runtime
             .shutdown_and_wait(Duration::from_secs(1))
@@ -1181,17 +1181,20 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
             "text/event-stream"
         );
         assert_eq!(
-            response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(),
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
             "no-cache, no-transform"
         );
-        assert_eq!(
-            response.headers().get("x-accel-buffering").unwrap(),
-            "no"
-        );
+        assert_eq!(response.headers().get("x-accel-buffering").unwrap(), "no");
 
         let body = to_bytes(response.into_body(), MAX_API_BODY_BYTES)
             .await
@@ -1220,10 +1223,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(history.len(), 2);
-        assert_eq!(
-            history[1].content,
-            "Astra API stream response"
-        );
+        assert_eq!(history[1].content, "Astra API stream response");
 
         runtime
             .shutdown_and_wait(Duration::from_secs(1))
