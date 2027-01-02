@@ -9913,7 +9913,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn database_unique_index_rejects_second_pending_turn_directly()
+    async fn database_unique_index_rejects_second_pending_turn_directly() {
         let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
         store
