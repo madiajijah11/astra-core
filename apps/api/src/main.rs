@@ -9,9 +9,8 @@ use astra_core::{
     MemoryMaintenanceScheduler, MemoryMaintenanceStore, MemoryReviewEngine, MemoryReviewStore,
     MemoryScanStore, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
     MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
-    MemorySourceLineageStore, MemoryStore, MessageId, MessageListQuery, ModelEventStream,
-    ModelStreamEvent, NewSession, Session, SessionId, SessionStore, TokenUsage, TurnId, TurnStatus,
-    MAX_PAGE_SIZE,
+    MemorySourceLineageStore, MemoryStore, MessageId, MessageListQuery, NewSession, Session,
+    SessionId, SessionStore, TokenUsage, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use astra_provider_openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use astra_storage_sqlite::{
@@ -919,6 +918,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astra_core::{ModelEventStream, ModelStreamEvent};
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
