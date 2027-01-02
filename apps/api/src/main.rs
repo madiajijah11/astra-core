@@ -94,12 +94,9 @@ impl PerIpRateLimiter {
             return false;
         };
 
-        windows.retain(|_, window| {
-            now_ms.saturating_sub(window.started_at_ms) < API_RATE_WINDOW_MS
-        });
-        if !windows.contains_key(&peer_ip)
-            && windows.len() >= MAX_TRACKED_RATE_LIMIT_CLIENTS
-        {
+        windows
+            .retain(|_, window| now_ms.saturating_sub(window.started_at_ms) < API_RATE_WINDOW_MS);
+        if !windows.contains_key(&peer_ip) && windows.len() >= MAX_TRACKED_RATE_LIMIT_CLIENTS {
             return false;
         }
 
@@ -180,10 +177,7 @@ fn authenticated_conversation(
     };
 
     let now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
-    if !conversation
-        .request_rate_limit
-        .allow(peer.ip(), now_ms)
-    {
+    if !conversation.request_rate_limit.allow(peer.ip(), now_ms) {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "request rate limit exceeded",
@@ -196,10 +190,7 @@ fn authenticated_conversation(
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
     if !constant_time_equal(supplied.as_bytes(), conversation.api_token.as_bytes()) {
-        if !conversation
-            .failed_auth_rate_limit
-            .allow(peer.ip(), now_ms)
-        {
+        if !conversation.failed_auth_rate_limit.allow(peer.ip(), now_ms) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "authentication rate limit exceeded",
