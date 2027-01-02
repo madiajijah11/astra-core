@@ -716,6 +716,8 @@ Conversation routes require `Authorization: Bearer $ASTRA_API_TOKEN`:
   agent; clients cannot choose another agent namespace.
 - `POST /v1/sessions/{session_id}/turns` — execute a durable non-streaming
   turn using caller-supplied stable turn/message IDs.
+- `POST /v1/sessions/{session_id}/turns/stream` — stream a durable turn over
+  Server-Sent Events using the same stable request IDs.
 - `GET /v1/sessions/{session_id}/messages?limit=50&after_sequence=0` —
   retrieve a bounded message page.
 
@@ -727,10 +729,42 @@ authentication attempts/minute, and 20 model turns/minute. The tracker is
 bounded to 4,096 peer IPs and fails closed if exhausted. Behind a reverse
 proxy, the app sees the proxy's peer address; configure equivalent per-client
 limits at the trusted proxy rather than trusting arbitrary forwarding headers.
-This initial API is single-agent and deployment-token scoped; it does not yet
-provide user/principal isolation, per-user authorization, or streaming/SSE.
+The API is single-agent and deployment-token scoped; it does not provide
+user/principal isolation or per-user authorization. Streaming clients use
+Fetch with a POST response body; native browser EventSource cannot send the
+required JSON request body. SSE sends live events only and does not persist an
+event log or support `Last-Event-ID` replay. If a client disconnects before
+completion, retry the same POST with exactly the same turn/message IDs and
+input. The durable turn and memory snapshot are reused after the old worker
+lease expires; clients should use bounded exponential backoff while the turn
+is still leased.
 
 The service always configures `with_durable_memory_context`, so memory
 snapshots are stored before model execution and replayed on pending-turn
 recovery. See
-docs/specification/milestone-2d14-conversation-http-api.md.
+docs/specification/milestone-2d15-conversation-sse-streaming.md.
+
+### Conversation SSE Streaming — Milestone 2D.15
+
+The API exposes `POST /v1/sessions/{session_id}/turns/stream` and requires
+the same Bearer token, stable turn/message IDs, and body limits as the
+non-streaming endpoint. It returns `text/event-stream` with periodic keepalive
+comments and these event names:
+
+- `text_delta` — incremental assistant text.
+- `tool_execution_started`, `tool_execution_completed`, and
+  `tool_execution_failed` — transient tool execution status.
+- `completed` — final persisted turn and assistant response.
+- `error` — safe stream failure code without provider diagnostics.
+
+The final `completed` event is emitted only after the assistant message and
+turn completion have been committed atomically. A dropped HTTP body drops the
+underlying provider stream; before terminal completion, the durable turn stays
+Pending and is eligible for recovery after its lease expires. Retry the same
+POST with the original turn ID, user-message ID, assistant-message ID, and
+input. Partial text from a prior attempt is not replayed by the server; clients
+must discard that attempt's partial buffer before consuming the retry.
+
+This SSE endpoint is a live POST response for Fetch/readable-stream clients.
+It is not a persisted event log and does not implement `Last-Event-ID`
+replay. See docs/specification/milestone-2d15-conversation-sse-streaming.md.

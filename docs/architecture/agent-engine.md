@@ -643,3 +643,36 @@ forwarding headers are not trusted. Behind a reverse proxy, enforce
 per-client limits at that proxy because the API sees the proxy's socket IP.
 This milestone does not add SSE, user accounts, per-principal memory
 namespaces, model-directed memory writes, or tool execution routes.
+
+## Conversation SSE transport — Milestone 2D.15
+
+The API adds `POST /v1/sessions/{session_id}/turns/stream`. It reuses the
+same host-selected agent, bearer-token authentication, per-IP request and turn
+limits, body bounds, durable turn IDs, and `ConversationService::run_stream`
+path as the non-streaming endpoint. The HTTP layer maps provider-neutral
+`ConversationStreamEvent` values to named SSE events without exposing
+provider-specific frames.
+
+Events are `text_delta`, `tool_execution_started`,
+`tool_execution_completed`, `tool_execution_failed`, `completed`, and
+`error`. The final `completed` event is sent only after the durable
+assistant message and turn are committed. Stream errors are mapped to a
+constant safe error code; provider diagnostics are not returned to the client.
+Periodic keepalive comments and `Cache-Control: no-cache, no-transform` plus
+`X-Accel-Buffering: no` reduce proxy buffering and idle connection drops.
+
+The response is a POST-based SSE stream, intended for Fetch API
+ReadableStreams; browser-native EventSource cannot attach the required JSON
+request body. The server does not persist intermediate SSE events and does not
+support `Last-Event-ID` replay. If the HTTP body is dropped before terminal
+completion, Axum drops the core stream and provider work. The durable turn
+remains Pending under its existing lease. A client resumes by repeating the
+same POST with the exact same turn ID, user-message ID, assistant-message ID,
+and input. The durable turn creation timestamp and 2D.13 memory snapshot are
+reused; a worker lease must first expire before another worker can claim it.
+Any tool execution already recorded by the durable ledger continues to use
+the existing fail-closed replay policy.
+
+This design gives deterministic turn recovery, not byte-for-byte replay of
+partial SSE frames. Clients must clear the partial text accumulated from a
+disconnected attempt before reading a retried stream.

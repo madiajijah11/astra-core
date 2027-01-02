@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-stream.workspace = true
 async-trait.workspace = true
+futures-util.workspace = true
 astra-core = { path = "../../crates/astra-core" }
 astra-storage-sqlite = { path = "../../crates/storage-sqlite" }
 astra-provider-openai-compatible = { path = "../../crates/provider-openai-compatible" }

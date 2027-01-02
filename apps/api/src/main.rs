@@ -19,16 +19,22 @@ use astra_storage_sqlite::{
 use axum::{
     extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     routing::{get, post},
     Json, Router,
 };
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
+    convert::Infallible,
     env,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -396,6 +402,181 @@ async fn create_turn(
     }))
 }
 
+async fn create_streaming_turn(
+    State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    AxumPath(session_id): AxumPath<String>,
+    Json(payload): Json<CreateTurnRequest>,
+) -> Result<Response, ApiError> {
+    let api = authenticated_conversation(&state, &headers, peer)?;
+    let turn_rate_now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
+    if !api.turn_rate_limit.allow(peer.ip(), turn_rate_now_ms) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "conversation turn rate limit exceeded",
+        ));
+    }
+    if payload.input.trim().is_empty() || payload.input.len() > MAX_API_INPUT_BYTES {
+        return Err(ApiError::bad_request(
+            "input must contain 1 to 32768 UTF-8 bytes",
+        ));
+    }
+
+    let session_id =
+        SessionId::new(session_id).map_err(|_| ApiError::bad_request("invalid session_id"))?;
+    let session = api
+        .sessions
+        .get_session(session_id.clone())
+        .await
+        .map_err(|_| ApiError::internal())?
+        .filter(|session| session.agent_id == api.agent_id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "session not found"))?;
+    if session.status != astra_core::SessionStatus::Active {
+        return Err(ApiError::new(StatusCode::CONFLICT, "session is archived"));
+    }
+
+    let turn_id =
+        TurnId::new(payload.turn_id).map_err(|_| ApiError::bad_request("invalid turn_id"))?;
+    let user_message_id = MessageId::new(payload.user_message_id)
+        .map_err(|_| ApiError::bad_request("invalid user_message_id"))?;
+    let assistant_message_id = MessageId::new(payload.assistant_message_id)
+        .map_err(|_| ApiError::bad_request("invalid assistant_message_id"))?;
+
+    // A disconnected client resumes with the same stable IDs. The core leaves
+    // the turn Pending when its stream is dropped and reuses the memory snapshot.
+    let created_at_ms = match api
+        .turns
+        .get_turn(turn_id.clone())
+        .await
+        .map_err(|_| ApiError::internal())?
+    {
+        Some(existing) => {
+            if existing.session_id != session.id
+                || existing.agent_id != api.agent_id
+                || existing.user_message_id != user_message_id
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "turn identity does not match the existing turn",
+                ));
+            }
+            if existing.status != TurnStatus::Pending {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "turn is already terminal; inspect session messages",
+                ));
+            }
+            existing.created_at_ms
+        }
+        None => unix_timestamp_ms().map_err(|_| ApiError::internal())?,
+    };
+
+    let mut events = api
+        .service
+        .run_stream(ConversationRequest {
+            session_id: session.id,
+            turn_id,
+            user_message_id,
+            assistant_message_id,
+            input: payload.input,
+            created_at_ms,
+        })
+        .await
+        .map_err(|_| {
+            warn!("durable conversation stream could not be started");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "conversation stream could not be started; inspect the durable turn before retrying",
+            )
+        })?;
+
+    let stream: Pin<Box<dyn futures_util::Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(async_stream::stream! {
+            while let Some(next) = events.next().await {
+                match next {
+                    Ok(astra_core::ConversationStreamEvent::TextDelta(delta)) => {
+                        let payload = serde_json::json!({ "delta": delta });
+                        yield Ok(Event::default().event("text_delta").data(payload.to_string()));
+                    }
+                    Ok(astra_core::ConversationStreamEvent::ToolExecutionStarted {
+                        tool_id,
+                        tool_name,
+                    }) => {
+                        let payload = serde_json::json!({
+                            "tool_id": tool_id.to_string(),
+                            "tool_name": tool_name,
+                        });
+                        yield Ok(Event::default().event("tool_execution_started").data(payload.to_string()));
+                    }
+                    Ok(astra_core::ConversationStreamEvent::ToolExecutionCompleted {
+                        tool_id,
+                        tool_name,
+                        duration_ms,
+                    }) => {
+                        let payload = serde_json::json!({
+                            "tool_id": tool_id.to_string(),
+                            "tool_name": tool_name,
+                            "duration_ms": duration_ms,
+                        });
+                        yield Ok(Event::default().event("tool_execution_completed").data(payload.to_string()));
+                    }
+                    Ok(astra_core::ConversationStreamEvent::ToolExecutionFailed {
+                        tool_id,
+                        tool_name,
+                        code,
+                        execution_started,
+                    }) => {
+                        let payload = serde_json::json!({
+                            "tool_id": tool_id.to_string(),
+                            "tool_name": tool_name,
+                            "code": code,
+                            "execution_started": execution_started,
+                        });
+                        yield Ok(Event::default().event("tool_execution_failed").data(payload.to_string()));
+                    }
+                    Ok(astra_core::ConversationStreamEvent::Completed(response)) => {
+                        let payload = serde_json::json!({
+                            "turn": response.turn,
+                            "output": response.execution.output,
+                            "provider_id": response.execution.provider,
+                            "model_id": response.execution.model,
+                            "finish_reason": response.execution.finish_reason,
+                            "usage": response.execution.usage,
+                            "duration_ms": response.execution.duration_ms,
+                        });
+                        yield Ok(Event::default().event("completed").data(payload.to_string()));
+                        return;
+                    }
+                    Err(_) => {
+                        warn!("durable conversation SSE stream failed");
+                        yield Ok(Event::default().event("error").data(
+                            r#"{"code":"stream_failed"}"#,
+                        ));
+                        return;
+                    }
+                }
+            }
+        });
+
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response();
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    response.headers_mut().insert(
+        "x-accel-buffering",
+        axum::http::HeaderValue::from_static("no"),
+    );
+    Ok(response)
+}
+
 async fn list_messages(
     State(state): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -448,6 +629,10 @@ fn app(runtime: AstraRuntime, conversation: Option<Arc<ConversationApiState>>) -
         .route("/health", get(health))
         .route("/v1/sessions", post(create_session))
         .route("/v1/sessions/:session_id/turns", post(create_turn))
+        .route(
+            "/v1/sessions/:session_id/turns/stream",
+            post(create_streaming_turn),
+        )
         .route("/v1/sessions/:session_id/messages", get(list_messages))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
@@ -733,6 +918,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astra_core::{ModelEventStream, ModelStreamEvent};
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
@@ -761,6 +947,21 @@ mod tests {
                 }),
                 tool_calls: Vec::new(),
             })
+        }
+
+        async fn stream(&self, _request: astra_core::ModelRequest) -> Result<ModelEventStream> {
+            let events = vec![
+                Ok(ModelStreamEvent::TextDelta("Astra ".into())),
+                Ok(ModelStreamEvent::TextDelta("API stream response".into())),
+                Ok(ModelStreamEvent::Completed {
+                    finish_reason: FinishReason::Stop,
+                    usage: Some(TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                    }),
+                }),
+            ];
+            Ok(Box::pin(futures_util::stream::iter(events)))
         }
     }
 
@@ -917,6 +1118,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let stream_conversation =
+            test_conversation_state(&directory.path().join("stream-auth.sqlite")).await;
+        let stream_response = test_api_app(runtime.clone(), Some(stream_conversation))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions/private-session/turns/stream")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"turn_id":"stream-auth-turn","user_message_id":"stream-auth-user","assistant_message_id":"stream-auth-assistant","input":"hello"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stream_response.status(), StatusCode::UNAUTHORIZED);
+        runtime
+            .shutdown_and_wait(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn authenticated_sse_streams_text_and_persists_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let conversation =
+            test_conversation_state(&directory.path().join("api-stream.sqlite")).await;
+        let runtime = test_runtime();
+        let app = test_api_app(runtime.clone(), Some(Arc::clone(&conversation)));
+        let token = "0123456789abcdef0123456789abcdef";
+
+        let created = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"session_id":"stream-session"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/sessions/stream-session/turns/stream")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"turn_id":"stream-turn","user_message_id":"stream-user","assistant_message_id":"stream-assistant","input":"hello Astra"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "text/event-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
+            "no-cache, no-transform"
+        );
+        assert_eq!(response.headers().get("x-accel-buffering").unwrap(), "no");
+
+        let body = to_bytes(response.into_body(), MAX_API_BODY_BYTES)
+            .await
+            .unwrap();
+        let sse = String::from_utf8(body.to_vec()).unwrap();
+        assert!(sse.contains("event: text_delta\n"));
+        assert!(sse.contains(r#"data: {"delta":"Astra "}"#));
+        assert!(sse.contains("event: completed\n"));
+        assert!(sse.contains(r#""output":"Astra API stream response""#));
+        assert!(!sse.contains("stream_failed"));
+
+        let turn = conversation
+            .turns
+            .get_turn(TurnId::new("stream-turn").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        let history = conversation
+            .sessions
+            .list_messages(MessageListQuery {
+                session_id: SessionId::new("stream-session").unwrap(),
+                after_sequence: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].content, "Astra API stream response");
+
         runtime
             .shutdown_and_wait(Duration::from_secs(1))
             .await
