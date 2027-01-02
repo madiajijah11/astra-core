@@ -328,7 +328,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_context_snapshot_rows_are_immutable() {
-        let directory = TempDir::new();
+        let directory = TempDir::new().unwrap();
         let store = open_store(&directory).await;
         let lease = create_pending_turn(&store, "snapshot-worker", 1_000).await;
         let current = snapshot(

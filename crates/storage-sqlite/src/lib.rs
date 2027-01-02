@@ -9,7 +9,7 @@ use astra_core::{
     sort_memory_search_results, sort_memory_vector_search_results, ApproveMemoryReviewRequest,
     ArchiveMemoryRequest, AssistantExecutionMetadata, BeginTurnRequest, CompleteTurnRequest,
     ConsumeToolApprovalRequest, ConversationMemoryContextSnapshot,
-    ConversationMemoryContextSnapshotStore, ConversationMessage, ConversationRole,
+    ConversationMessage, ConversationRole,
     ConversationTurn, ConversationTurnLease, ConversationTurnStore, EmbeddingModel,
     EmbeddingVector, FailTurnRequest, MemoryConsolidationSourceSnapshot, MemoryEmbedding, MemoryId,
     MemoryKind, MemoryMaintenanceCheckpoint, MemoryMaintenanceFailureCode, MemoryMaintenanceLease,
