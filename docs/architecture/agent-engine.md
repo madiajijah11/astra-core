@@ -446,9 +446,10 @@ allowlisting. The default write policy denies all writes. No automatic
 conversation extraction is performed.
 
 The token count is currently a provider-neutral estimate based on UTF-8 byte
-length, not an exact model tokenizer count. Pending-turn retries retrieve
-memory again rather than restoring a prompt-time snapshot; deterministic memory
-snapshot replay is deferred.
+length, not an exact model tokenizer count. When the host configures a durable
+`ConversationMemoryContextSnapshotStore`, the exact memory system message is
+stored for the pending turn and restored on retry. Legacy hosts that configure
+only `with_memory_context` retain the earlier ephemeral-retrieval behavior.
 
 
 ## Memory interoperability — Milestone 2D.7
@@ -564,3 +565,40 @@ operator saw it; it does not resolve the lifecycle review. No external
 notification transport is invoked, and no memory is automatically retained,
 archived, or deleted. SQLite schema v17 owns the automation checkpoint and
 outbox.
+
+
+## Durable memory-context replay — Milestone 2D.13
+
+A host may opt a `ConversationService` into durable memory-context snapshots
+through `with_durable_memory_context`. The service performs the normal
+host-scoped, read-only retrieval once, then stores the exact rendered untrusted
+reference-data system message before invoking the model. A snapshot is keyed
+by `turn_id` and records the session/agent identity, SHA-256 query fingerprint,
+retrieval timestamp, exact system message (or an explicit empty result), memory
+IDs, token estimate, format version, and content checksum.
+
+Both non-streaming `run()` and streaming `run_stream()` use the same path.
+If a pending turn is resumed and its snapshot already exists, the service
+validates the turn/query identity and reuses the stored system message without
+running memory retrieval again. A changed, archived, expired, or newly created
+memory therefore cannot alter the prompt of an already-started turn.
+
+The SQLite adapter verifies that the turn is still pending and that the
+caller's turn-lease fencing token is current inside the insert transaction.
+Snapshots are immutable and one-per-turn. Repeating the insert for the same
+turn/query returns the first persisted snapshot even if a later retrieval
+would produce different content. A different query or turn identity is
+rejected.
+
+A snapshot contains the exact memory text already sent to the model; it is not
+a redacted index-only record. It must be protected and retained with the same
+care as conversation messages. The query fingerprint is a consistency binding,
+not encryption. The SQLite schema v18 table
+`conversation_memory_context_snapshots` has immutable update/delete triggers.
+The v17-to-v18 migration is additive and preserves existing turns and memory
+data.
+
+Hosts using the legacy `with_memory_context` builder without attaching a
+snapshot store remain source-compatible but do not receive deterministic
+memory-context replay. Durable hosts should use
+`with_durable_memory_context(memory_context, snapshot_store)`.

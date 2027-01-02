@@ -9,6 +9,7 @@ pub mod embeddings;
 pub mod events;
 pub mod memory;
 pub mod memory_context;
+pub mod memory_context_snapshot;
 pub mod memory_governance;
 pub mod memory_import_journal;
 pub mod memory_interop;
@@ -120,6 +121,11 @@ pub use memory::{MemoryScanQuery, MemoryScanStore};
 pub use memory_context::{
     HostMemoryWriteGate, HostMemoryWriteRequest, MemoryContext, MemoryContextConfig,
     MemoryContextEngine, MemoryWritePolicy, MAX_MEMORY_CONTEXT_RECORDS, MAX_MEMORY_CONTEXT_TOKENS,
+};
+pub use memory_context_snapshot::{
+    memory_context_query_sha256, ConversationMemoryContextSnapshot,
+    ConversationMemoryContextSnapshotStore, MAX_MEMORY_CONTEXT_SNAPSHOT_BYTES,
+    MEMORY_CONTEXT_SNAPSHOT_FORMAT_VERSION,
 };
 pub use memory_import_journal::{
     MemoryImportBatch, MemoryImportBatchId, MemoryImportBatchStatus, MemoryImportConflictCode,

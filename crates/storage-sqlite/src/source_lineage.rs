@@ -425,6 +425,22 @@ mod tests {
             .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
             .await
             .unwrap();
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_conversation_memory_context_session")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE conversation_memory_context_snapshots")
+            .execute(&store.pool)
+            .await
+            .unwrap();
 
         assert!(store
             .record_memory_source_lineage(MemorySourceLineageRecord {
@@ -561,7 +577,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v15_to_v17_migration_preserves_source_registry_and_import_batch() {
+    async fn schema_v15_to_v18_migration_preserves_source_registry_and_import_batch() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-lineage.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -582,6 +598,22 @@ mod tests {
             .unwrap();
         store
             .record_memory_source_lineage(memory_lineage(batch.manifest.id.clone()))
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_conversation_memory_context_session")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE conversation_memory_context_snapshots")
+            .execute(&store.pool)
             .await
             .unwrap();
         sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
@@ -693,7 +725,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         assert!(migrated
             .get_memory_source("obsidian-main-vault")
             .await

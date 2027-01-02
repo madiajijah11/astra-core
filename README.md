@@ -538,9 +538,11 @@ cargo run -p astra-cli -- memory import-batches --database-path .\data\astra.sql
 cargo run -p astra-cli -- memory import-batch --database-path .\data\astra.sqlite --batch-id imp-<64-hex-digest>
 ```
 
-The import journal was introduced in schema version 13. The current schema is
-version 14 after adding source trust governance. Embedded hosts may omit either
-adapter explicitly; the CLI configures both journal and governance. See
+The import journal was introduced in schema version 13 and source trust
+governance in version 14. Later memory lifecycle and conversation milestones
+additive-migrate the same database; the current schema is version 18. Embedded
+hosts may omit adapters explicitly; the CLI configures the import journal and
+source governance. See
 docs/specification/milestone-2d8-memory-import-journal.md.
 
 ### Memory Source Governance & Trust Controls — Milestone 2D.9
@@ -645,3 +647,42 @@ SQLite schema v17 adds durable automation checkpoints, reminder outbox entries,
 and immutable reminder acknowledgements. The outbox is local; no external
 notifications are sent. See
 docs/specification/milestone-2d12-memory-lifecycle-automation.md.
+
+
+### Durable Memory Context Snapshots — Milestone 2D.13
+
+When a host enables durable memory context on `ConversationService`, Astra
+stores one immutable snapshot per pending turn before the first model request.
+The snapshot includes the exact untrusted-data system message supplied to the
+provider, memory IDs, retrieval timestamp, query fingerprint, format version,
+and a content checksum. Empty retrieval is also persisted, so a retry cannot
+suddenly gain memory context that did not exist during the original attempt.
+
+After a process interruption, `run()` and `run_stream()` restore the saved
+snapshot instead of querying the current memory store again. Updating, expiring,
+or archiving a memory after the original attempt therefore does not change the
+prompt for that turn. The snapshot is bound to the pending turn's lease and
+fencing token and is insert-only in SQLite.
+
+The exact system message is a copy of memory content already supplied to the
+model. Protect the snapshot table with the same database access controls,
+retention, and backup handling as conversation records. The query fingerprint
+is a consistency identifier, not encryption. Hosts that use the legacy
+`with_memory_context` builder without a snapshot adapter retain the previous
+ephemeral-retrieval behavior.
+
+For durable recovery, configure the SQLite store as both the conversation
+store and memory-context snapshot store:
+
+```rust
+let conversation = ConversationService::new(agent_engine, sqlite_store.clone())
+    .with_durable_memory_context(
+        Arc::new(memory_context_engine),
+        sqlite_store.clone(),
+    );
+```
+
+SQLite schema v18 adds `conversation_memory_context_snapshots`, with immutable
+update/delete triggers and a session index. Migration from v17 preserves
+existing sessions, pending turns, memories, source lineage, and lifecycle data.
+See docs/specification/milestone-2d13-durable-memory-context-snapshots.md.

@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v13_to_v17_migration_preserves_preexisting_session_data() {
+    async fn v13_to_v18_migration_preserves_preexisting_session_data() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-governance.sqlite");
         let store = SqliteSessionStore::open(crate::SqliteStoreOptions::new(&database_path))
@@ -417,6 +417,23 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
+
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_delete")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP INDEX idx_conversation_memory_context_session")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE conversation_memory_context_snapshots")
+            .execute(&store.pool)
+            .await
+            .unwrap();
 
         sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
             .execute(&store.pool)
@@ -574,7 +591,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         let session: Option<String> =
             sqlx::query_scalar("SELECT id FROM sessions WHERE id = 'existing-session'")
                 .fetch_optional(&migrated.pool)
@@ -585,7 +602,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_v17_migrates_from_v16_and_preserves_lifecycle_data() {
+    async fn schema_v18_migrates_from_v17_and_preserves_lifecycle_data() {
         let directory = TempDir::new().unwrap();
         let database_path = directory.path().join("source-governance.sqlite");
         let store = open_test_store(&directory).await;
@@ -607,39 +624,23 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_update")
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_update")
             .execute(&store.pool)
             .await
             .unwrap();
-        sqlx::query("DROP TRIGGER memory_lifecycle_reminders_no_delete")
+        sqlx::query("DROP TRIGGER conversation_memory_context_snapshots_no_delete")
             .execute(&store.pool)
             .await
             .unwrap();
-        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_update")
+        sqlx::query("DROP INDEX idx_conversation_memory_context_session")
             .execute(&store.pool)
             .await
             .unwrap();
-        sqlx::query("DROP TRIGGER memory_lifecycle_reminder_acks_no_delete")
+        sqlx::query("DROP TABLE conversation_memory_context_snapshots")
             .execute(&store.pool)
             .await
             .unwrap();
-        sqlx::query("DROP INDEX idx_memory_lifecycle_reminders_pending")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE memory_lifecycle_review_reminder_acks")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE memory_lifecycle_review_reminders")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("DROP TABLE memory_lifecycle_automation_checkpoints")
-            .execute(&store.pool)
-            .await
-            .unwrap();
-        sqlx::query("PRAGMA user_version = 16")
+        sqlx::query("PRAGMA user_version = 17")
             .execute(&store.pool)
             .await
             .unwrap();
@@ -652,7 +653,7 @@ mod tests {
             .fetch_one(&migrated.pool)
             .await
             .unwrap();
-        assert_eq!(version, 17);
+        assert_eq!(version, 18);
         assert!(migrated
             .get_memory_source("obsidian-main-vault")
             .await
@@ -669,16 +670,12 @@ mod tests {
 
         let tables: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master
-             WHERE type = 'table' AND name IN (
-                'memory_lifecycle_automation_checkpoints',
-                'memory_lifecycle_review_reminders',
-                'memory_lifecycle_review_reminder_acks'
-             )",
+             WHERE type = 'table' AND name = 'conversation_memory_context_snapshots'",
         )
         .fetch_one(&migrated.pool)
         .await
         .unwrap();
-        assert_eq!(tables, 3);
+        assert_eq!(tables, 1);
         migrated.close().await;
     }
 }

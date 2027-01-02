@@ -677,6 +677,14 @@ mod tests {
             ConversationRequest, ConversationService, ConversationServiceConfig,
             ConversationStreamEvent,
         },
+        memory::{
+            InMemoryMemoryStore, MemoryEngine, MemoryId, MemoryKind, MemoryNamespace, MemoryOrigin,
+            MemoryProvenance, NewMemory, UpdateMemoryRequest,
+        },
+        memory_context::{MemoryContextConfig, MemoryContextEngine},
+        memory_context_snapshot::{
+            ConversationMemoryContextSnapshot, ConversationMemoryContextSnapshotStore,
+        },
     };
     use anyhow::Context;
     use async_trait::async_trait;
@@ -690,6 +698,7 @@ mod tests {
         messages: RwLock<BTreeMap<SessionId, Vec<ConversationMessage>>>,
         turns: RwLock<BTreeMap<TurnId, ConversationTurn>>,
         leases: RwLock<BTreeMap<TurnId, ConversationTurnLease>>,
+        memory_context_snapshots: RwLock<BTreeMap<TurnId, ConversationMemoryContextSnapshot>>,
     }
 
     #[async_trait]
@@ -1323,6 +1332,81 @@ mod tests {
                         .map_or(true, |lease| lease.expires_at_ms <= now_ms)
                 })
                 .collect())
+        }
+    }
+
+    #[async_trait]
+    impl ConversationMemoryContextSnapshotStore for MemorySessionStore {
+        async fn get_memory_context_snapshot(
+            &self,
+            turn_id: TurnId,
+        ) -> Result<Option<ConversationMemoryContextSnapshot>> {
+            Ok(self
+                .memory_context_snapshots
+                .read()
+                .await
+                .get(&turn_id)
+                .cloned())
+        }
+
+        async fn create_memory_context_snapshot(
+            &self,
+            snapshot: ConversationMemoryContextSnapshot,
+            lease: ConversationTurnLease,
+            persisted_at_ms: i64,
+        ) -> Result<ConversationMemoryContextSnapshot> {
+            snapshot.validate()?;
+            lease.validate()?;
+            if snapshot.turn_id != lease.turn_id
+                || snapshot.created_at_ms != persisted_at_ms
+                || !lease.is_active_at(persisted_at_ms)
+            {
+                bail!("memory-context snapshot lease or timestamp is invalid");
+            }
+
+            let turn = self
+                .turns
+                .read()
+                .await
+                .get(&snapshot.turn_id)
+                .cloned()
+                .context("memory-context snapshot turn does not exist")?;
+            if turn.status != TurnStatus::Pending
+                || turn.session_id != snapshot.session_id
+                || turn.agent_id != snapshot.agent_id
+                || turn.created_at_ms != snapshot.retrieval_as_of_ms
+            {
+                bail!("memory-context snapshot does not match the pending turn");
+            }
+
+            let leases = self.leases.read().await;
+            let current_lease = leases
+                .get(&snapshot.turn_id)
+                .context("memory-context snapshot turn lease does not exist")?;
+            if !current_lease.matches_fence(&lease)
+                || current_lease.expires_at_ms <= persisted_at_ms
+            {
+                bail!("memory-context snapshot turn lease fencing check failed");
+            }
+            drop(leases);
+
+            let mut snapshots = self.memory_context_snapshots.write().await;
+            if let Some(existing) = snapshots.get(&snapshot.turn_id) {
+                if existing.session_id != snapshot.session_id
+                    || existing.agent_id != snapshot.agent_id
+                    || existing.query_sha256 != snapshot.query_sha256
+                    || existing.retrieval_as_of_ms != snapshot.retrieval_as_of_ms
+                    || existing.format_version != snapshot.format_version
+                {
+                    bail!(
+                        "conversation turn is already bound to a different memory-context snapshot"
+                    );
+                }
+                return Ok(existing.clone());
+            }
+
+            snapshots.insert(snapshot.turn_id.clone(), snapshot.clone());
+            Ok(snapshot)
         }
     }
 
@@ -2635,6 +2719,123 @@ mod tests {
         assert_eq!(requests[0].messages[1].content, "Earlier streaming context");
         assert_eq!(requests[0].messages[2].content, "Earlier streaming answer");
         assert_eq!(requests[0].messages[3].content, "Stream this answer");
+    }
+
+    #[tokio::test]
+    async fn dropping_stream_reuses_the_exact_memory_context_snapshot_after_memory_changes() {
+        let store = Arc::new(MemorySessionStore::default());
+        store
+            .create_session(new_session("session-1"))
+            .await
+            .unwrap();
+
+        let memory_store = Arc::new(InMemoryMemoryStore::new());
+        let memory_engine = MemoryEngine::new(memory_store);
+        memory_engine
+            .remember(NewMemory {
+                id: MemoryId::new("memory-snapshot-source").unwrap(),
+                namespace: MemoryNamespace::agent("assistant").unwrap(),
+                kind: MemoryKind::Fact,
+                title: Some("Astra Core".into()),
+                content: "Astra Core baseline architecture uses a Rust agent runtime.".into(),
+                tags: vec!["astra".into(), "architecture".into()],
+                provenance: MemoryProvenance {
+                    origin: MemoryOrigin::UserProvided,
+                    reference: None,
+                },
+                confidence: 95,
+                importance: 5,
+                created_at_ms: 1_000,
+                expires_at_ms: None,
+            })
+            .await
+            .unwrap();
+        let context_engine = Arc::new(
+            MemoryContextEngine::new(memory_engine.clone(), MemoryContextConfig::default())
+                .unwrap(),
+        );
+
+        let (base_service, provider) = conversation_service(Arc::clone(&store), false, 10).await;
+        let service = base_service.with_durable_memory_context(context_engine, store.clone());
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::StallAfterDelta;
+        let request = conversation_request(
+            "turn-memory-snapshot-replay",
+            "user-memory-snapshot-replay",
+            "assistant-memory-snapshot-replay",
+            "Astra Core architecture",
+        );
+
+        let mut interrupted = service.run_stream(request.clone()).await.unwrap();
+        assert!(matches!(
+            interrupted.next().await.unwrap().unwrap(),
+            ConversationStreamEvent::TextDelta(delta) if delta == "partial"
+        ));
+        drop(interrupted);
+
+        let snapshot = store
+            .get_memory_context_snapshot(request.turn_id.clone())
+            .await
+            .unwrap()
+            .expect("the pending turn must have a durable memory-context snapshot");
+        let saved_prompt = snapshot
+            .system_message
+            .clone()
+            .expect("the fixture query should retrieve a memory");
+        assert!(saved_prompt.contains("baseline architecture uses a Rust agent runtime"));
+        assert_eq!(
+            snapshot.memory_ids,
+            vec![MemoryId::new("memory-snapshot-source").unwrap()]
+        );
+
+        memory_engine
+            .update(UpdateMemoryRequest {
+                id: MemoryId::new("memory-snapshot-source").unwrap(),
+                expected_version: 1,
+                title: Some("Astra Core — revised".into()),
+                content:
+                    "REVISED CONTENT: Astra Core now uses a completely different architecture."
+                        .into(),
+                tags: vec!["astra".into(), "revised".into()],
+                confidence: 95,
+                importance: 5,
+                expires_at_ms: None,
+                updated_at_ms: 2_000,
+            })
+            .await
+            .unwrap();
+
+        *provider.stream_behavior.lock().await = ConversationMockStreamBehavior::Normal;
+        let mut resumed = service.run_stream(request).await.unwrap();
+        let mut completed = false;
+        while let Some(event) = resumed.next().await {
+            if let ConversationStreamEvent::Completed(response) = event.unwrap() {
+                assert_eq!(response.turn.status, TurnStatus::Completed);
+                completed = true;
+            }
+        }
+        assert!(completed);
+
+        let requests = provider.requests.lock().await;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].messages, requests[1].messages,
+            "resuming the same turn must send the exact same provider prompt"
+        );
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content == saved_prompt));
+        assert!(!requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("REVISED CONTENT")));
+
+        let persisted_snapshot = store
+            .get_memory_context_snapshot(TurnId::new("turn-memory-snapshot-replay").unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted_snapshot, snapshot);
     }
 
     #[tokio::test]
