@@ -1423,7 +1423,10 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astra_core::{ModelEventStream, ModelStreamEvent};
+    use astra_core::{
+        BeginTurnRequest, ConversationRole, ModelEventStream, ModelStreamEvent,
+        NewConversationMessage,
+    };
     use axum::{body::to_bytes, Extension};
     use tower::ServiceExt;
 
