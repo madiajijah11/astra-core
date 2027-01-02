@@ -421,6 +421,7 @@ impl Drop for StagingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SqliteSessionStore, SqliteStoreOptions};
     use tempfile::tempdir;
 
     async fn insert_populated_fixture(path: &Path) -> SqliteConnection {
