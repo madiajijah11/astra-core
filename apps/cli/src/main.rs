@@ -27,8 +27,8 @@ use cap_std::{ambient_authority, fs::Dir as CapDir, fs::OpenOptions as CapOpenOp
 use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     io::Write as _,
-    path::{Component, Path, PathBuf},
     net::SocketAddr,
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };

@@ -663,9 +663,7 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal);
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .unwrap();
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
         sqlx::query("CREATE TABLE legacy_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
             .execute(&mut connection)
             .await
@@ -695,9 +693,7 @@ mod tests {
             .create_if_missing(true)
             .foreign_keys(false)
             .journal_mode(SqliteJournalMode::Wal);
-        let mut connection = SqliteConnection::connect_with(&options)
-            .await
-            .unwrap();
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
         sqlx::query("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
             .execute(&mut connection)
             .await
