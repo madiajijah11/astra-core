@@ -133,6 +133,13 @@ Authorization: Bearer <token>
 - Provider keys remain in the provider adapter's configured environment variable.
 - Agent identity and private memory namespace are host-selected.
 - Request bodies are limited to 64 KiB; user input is limited to 32 KiB.
+- Fixed-window per-TCP-peer limits: 120 total requests/minute, 10 failed
+  authentication attempts/minute, and 20 model turns/minute.
+- The in-memory limiter tracks at most 4,096 peer IPs and fails closed when
+  that bounded tracker is exhausted.
+- Client-supplied forwarded-IP headers are not trusted. When behind a reverse
+  proxy, enforce per-client limits at the trusted proxy because all proxied
+  requests otherwise share the proxy's socket address.
 - Message pagination is capped at 100 entries.
 - API error responses do not return raw provider errors, database paths,
   prompts, or credentials.
@@ -168,9 +175,13 @@ existing atomic store guarantees.
 11. Message history supports bounded exclusive sequence pagination.
 12. Body and input sizes are bounded.
 13. Errors do not expose prompts, provider diagnostics, or credentials.
-14. Unit/integration tests cover auth, disabled mode, session creation,
-    turn execution, and message pagination.
-15. Formatting, workspace tests, and Clippy pass on Ubuntu and Windows.
+14. Per-IP total requests, failed authentication, and model turn limits return
+    HTTP 429 when their fixed-window quotas are exhausted.
+15. Rate-limit tracking is bounded, per-peer isolated, and does not trust
+    forwarded-IP headers.
+16. Unit/integration tests cover auth, disabled mode, rate limits, session
+    creation, turn execution, and message pagination.
+17. Formatting, workspace tests, and Clippy pass on Ubuntu and Windows.
 
 ## Explicitly deferred
 

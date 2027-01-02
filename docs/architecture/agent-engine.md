@@ -635,6 +635,11 @@ prompts, credentials, or storage diagnostics.
 
 This is a single-agent, deployment-token API, not a multi-tenant identity
 system. The server binds to loopback by default. Network exposure requires a
-trusted TLS-terminating proxy and secure handling of the bearer token. This
-milestone does not add SSE, user accounts, per-principal memory namespaces,
-model-directed memory writes, or tool execution routes.
+trusted TLS-terminating proxy and secure handling of the bearer token. Fixed
+windows limit each TCP peer to 120 total requests/minute, 10 failed
+authentication attempts/minute, and 20 model turns/minute. The tracker is
+bounded to 4,096 peer IPs and fails closed when exhausted. Client-supplied
+forwarding headers are not trusted. Behind a reverse proxy, enforce
+per-client limits at that proxy because the API sees the proxy's socket IP.
+This milestone does not add SSE, user accounts, per-principal memory
+namespaces, model-directed memory writes, or tool execution routes.

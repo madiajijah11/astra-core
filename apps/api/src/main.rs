@@ -17,7 +17,7 @@ use astra_storage_sqlite::{
     SqliteMemoryMaintenanceCandidateSource, SqliteSessionStore, SqliteStoreOptions,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, State},
     http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -25,10 +25,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     env,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::net::TcpListener;
@@ -41,6 +42,11 @@ use crate::serde_status::HealthResponse;
 const MAX_API_INPUT_BYTES: usize = 32 * 1024;
 const MAX_API_BODY_BYTES: usize = 64 * 1024;
 const MIN_API_TOKEN_BYTES: usize = 32;
+const API_RATE_WINDOW_MS: i64 = 60_000;
+const MAX_TRACKED_RATE_LIMIT_CLIENTS: usize = 4_096;
+const REQUESTS_PER_MINUTE_PER_IP: u32 = 120;
+const FAILED_AUTH_PER_MINUTE_PER_IP: u32 = 10;
+const TURNS_PER_MINUTE_PER_IP: u32 = 20;
 
 #[derive(Clone)]
 struct ApiState {
@@ -54,6 +60,65 @@ struct ConversationApiState {
     turns: Arc<dyn ConversationTurnStore>,
     agent_id: String,
     api_token: Arc<str>,
+    request_rate_limit: PerIpRateLimiter,
+    failed_auth_rate_limit: PerIpRateLimiter,
+    turn_rate_limit: PerIpRateLimiter,
+}
+
+#[derive(Clone)]
+struct PerIpRateLimiter {
+    windows: Arc<Mutex<HashMap<IpAddr, RateLimitWindow>>>,
+    max_events: u32,
+}
+
+struct RateLimitWindow {
+    started_at_ms: i64,
+    events: u32,
+}
+
+impl PerIpRateLimiter {
+    fn new(max_events: u32) -> Self {
+        Self {
+            windows: Arc::new(Mutex::new(HashMap::new())),
+            max_events,
+        }
+    }
+
+    /// Fixed-window limiter keyed by the TCP peer IP, never a client-supplied
+    /// forwarding header. Lock poisoning or tracker exhaustion fails closed.
+    fn allow(&self, peer_ip: IpAddr, now_ms: i64) -> bool {
+        if now_ms < 0 || self.max_events == 0 {
+            return false;
+        }
+        let Ok(mut windows) = self.windows.lock() else {
+            return false;
+        };
+
+        windows.retain(|_, window| {
+            now_ms.saturating_sub(window.started_at_ms) < API_RATE_WINDOW_MS
+        });
+        if !windows.contains_key(&peer_ip)
+            && windows.len() >= MAX_TRACKED_RATE_LIMIT_CLIENTS
+        {
+            return false;
+        }
+
+        let window = windows.entry(peer_ip).or_insert(RateLimitWindow {
+            started_at_ms: now_ms,
+            events: 0,
+        });
+        if now_ms < window.started_at_ms
+            || now_ms.saturating_sub(window.started_at_ms) >= API_RATE_WINDOW_MS
+        {
+            window.started_at_ms = now_ms;
+            window.events = 0;
+        }
+        if window.events >= self.max_events {
+            return false;
+        }
+        window.events += 1;
+        true
+    }
 }
 
 async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
@@ -105,6 +170,7 @@ impl IntoResponse for ApiError {
 fn authenticated_conversation(
     state: &ApiState,
     headers: &HeaderMap,
+    peer: SocketAddr,
 ) -> Result<Arc<ConversationApiState>, ApiError> {
     let Some(conversation) = &state.conversation else {
         return Err(ApiError::new(
@@ -113,12 +179,32 @@ fn authenticated_conversation(
         ));
     };
 
+    let now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
+    if !conversation
+        .request_rate_limit
+        .allow(peer.ip(), now_ms)
+    {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "request rate limit exceeded",
+        ));
+    }
+
     let supplied = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
     if !constant_time_equal(supplied.as_bytes(), conversation.api_token.as_bytes()) {
+        if !conversation
+            .failed_auth_rate_limit
+            .allow(peer.ip(), now_ms)
+        {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "authentication rate limit exceeded",
+            ));
+        }
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "valid bearer token required",
@@ -181,10 +267,11 @@ struct TurnResponse {
 
 async fn create_session(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(payload): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<Session>), ApiError> {
-    let api = authenticated_conversation(&state, &headers)?;
+    let api = authenticated_conversation(&state, &headers, peer)?;
     let session_id = SessionId::new(payload.session_id)
         .map_err(|_| ApiError::bad_request("invalid session_id"))?;
     let input = NewSession {
@@ -220,11 +307,19 @@ async fn create_session(
 
 async fn create_turn(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     Json(payload): Json<CreateTurnRequest>,
 ) -> Result<Json<TurnResponse>, ApiError> {
-    let api = authenticated_conversation(&state, &headers)?;
+    let api = authenticated_conversation(&state, &headers, peer)?;
+    let turn_rate_now_ms = unix_timestamp_ms().map_err(|_| ApiError::internal())?;
+    if !api.turn_rate_limit.allow(peer.ip(), turn_rate_now_ms) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "conversation turn rate limit exceeded",
+        ));
+    }
     if payload.input.trim().is_empty() || payload.input.len() > MAX_API_INPUT_BYTES {
         return Err(ApiError::bad_request(
             "input must contain 1 to 32768 UTF-8 bytes",
@@ -312,11 +407,12 @@ async fn create_turn(
 
 async fn list_messages(
     State(state): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     AxumPath(session_id): AxumPath<String>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<MessagePageResponse>, ApiError> {
-    let api = authenticated_conversation(&state, &headers)?;
+    let api = authenticated_conversation(&state, &headers, peer)?;
     let session_id =
         SessionId::new(session_id).map_err(|_| ApiError::bad_request("invalid session_id"))?;
     let session = api
@@ -443,6 +539,9 @@ async fn start_conversation_api(
         turns,
         agent_id: profile.id,
         api_token: Arc::from(api_token),
+        request_rate_limit: PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP),
+        failed_auth_rate_limit: PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP),
+        turn_rate_limit: PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP),
     })))
 }
 
@@ -504,9 +603,13 @@ async fn main() -> anyhow::Result<()> {
     let server_runtime = runtime.clone();
     let server_conversation = conversation.clone();
     let server = async move {
-        axum::serve(listener, app(server_runtime, server_conversation))
-            .with_graceful_shutdown(shutdown)
-            .await
+        axum::serve(
+            listener,
+            app(server_runtime, server_conversation)
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await
     };
     tokio::pin!(server);
 
@@ -642,6 +745,7 @@ mod tests {
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
+        Extension,
     };
     use tower::ServiceExt;
 
@@ -717,6 +821,9 @@ mod tests {
             turns,
             agent_id: profile.id,
             api_token: Arc::from("0123456789abcdef0123456789abcdef"),
+            request_rate_limit: PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP),
+            failed_auth_rate_limit: PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP),
+            turn_rate_limit: PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP),
         })
     }
 
@@ -726,10 +833,54 @@ mod tests {
         runtime
     }
 
+    fn test_api_app(
+        runtime: AstraRuntime,
+        conversation: Option<Arc<ConversationApiState>>,
+    ) -> Router {
+        let peer = ConnectInfo("127.0.0.1:12345".parse().unwrap());
+        app(runtime, conversation).layer(Extension(peer))
+    }
+
+    #[test]
+    fn per_ip_rate_limiter_enforces_its_window_and_separates_peers() {
+        let limiter = PerIpRateLimiter::new(2);
+        let first: IpAddr = "127.0.0.1".parse().unwrap();
+        let second: IpAddr = "127.0.0.2".parse().unwrap();
+        assert!(limiter.allow(first, 1_000));
+        assert!(limiter.allow(first, 1_001));
+        assert!(!limiter.allow(first, 1_002));
+        assert!(limiter.allow(second, 1_002));
+        assert!(limiter.allow(first, 61_000));
+    }
+
+    #[test]
+    fn configured_request_authentication_and_turn_limits_are_enforced() {
+        let peer: IpAddr = "192.0.2.10".parse().unwrap();
+
+        let requests = PerIpRateLimiter::new(REQUESTS_PER_MINUTE_PER_IP);
+        for tick in 0..REQUESTS_PER_MINUTE_PER_IP {
+            assert!(requests.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!requests.allow(peer, 10_200));
+        assert!(requests.allow(peer, 70_000));
+
+        let failed_auth = PerIpRateLimiter::new(FAILED_AUTH_PER_MINUTE_PER_IP);
+        for tick in 0..FAILED_AUTH_PER_MINUTE_PER_IP {
+            assert!(failed_auth.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!failed_auth.allow(peer, 10_100));
+
+        let turns = PerIpRateLimiter::new(TURNS_PER_MINUTE_PER_IP);
+        for tick in 0..TURNS_PER_MINUTE_PER_IP {
+            assert!(turns.allow(peer, 10_000 + i64::from(tick)));
+        }
+        assert!(!turns.allow(peer, 10_200));
+    }
+
     #[tokio::test]
     async fn health_endpoint_stays_public_when_conversation_api_is_disabled() {
         let runtime = test_runtime();
-        let response = app(runtime.clone(), None)
+        let response = test_api_app(runtime.clone(), None)
             .oneshot(
                 Request::builder()
                     .uri("/health")
@@ -740,7 +891,7 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
 
-        let disabled = app(runtime.clone(), None)
+        let disabled = test_api_app(runtime.clone(), None)
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -763,7 +914,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let conversation = test_conversation_state(&directory.path().join("auth.sqlite")).await;
         let runtime = test_runtime();
-        let response = app(runtime.clone(), Some(conversation))
+        let response = test_api_app(runtime.clone(), Some(conversation))
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -786,7 +937,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let conversation = test_conversation_state(&directory.path().join("api.sqlite")).await;
         let runtime = test_runtime();
-        let app = app(runtime.clone(), Some(conversation));
+        let app = test_api_app(runtime.clone(), Some(conversation));
         let token = "0123456789abcdef0123456789abcdef";
 
         let created = app

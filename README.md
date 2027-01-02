@@ -721,9 +721,14 @@ Conversation routes require `Authorization: Bearer $ASTRA_API_TOKEN`:
 
 `/health` remains public. The API binds to loopback by default. When exposing
 it beyond a trusted local machine, terminate TLS at a trusted reverse proxy
-and protect the deployment token as a high-privilege credential. This initial
-API is single-agent and deployment-token scoped; it does not yet provide
-user/principal isolation, per-user authorization, or streaming/SSE.
+and protect the deployment token as a high-privilege credential. The API
+applies fixed-window limits per TCP peer IP: 120 requests/minute, 10 failed
+authentication attempts/minute, and 20 model turns/minute. The tracker is
+bounded to 4,096 peer IPs and fails closed if exhausted. Behind a reverse
+proxy, the app sees the proxy's peer address; configure equivalent per-client
+limits at the trusted proxy rather than trusting arbitrary forwarding headers.
+This initial API is single-agent and deployment-token scoped; it does not yet
+provide user/principal isolation, per-user authorization, or streaming/SSE.
 
 The service always configures `with_durable_memory_context`, so memory
 snapshots are stored before model execution and replayed on pending-turn
