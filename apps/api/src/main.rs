@@ -10,8 +10,7 @@ use astra_core::{
     MemoryScanStore, MemorySourceGovernanceEngine, MemorySourceGovernanceStore,
     MemorySourceLifecycleEngine, MemorySourceLifecycleStore, MemorySourceLineageEngine,
     MemorySourceLineageStore, MemoryStore, MessageId, MessageListQuery, ModelEventStream,
-    ModelStreamEvent, NewSession, Session, SessionId, SessionStore, TokenUsage, ToolErrorCode,
-    TurnId, TurnStatus, MAX_PAGE_SIZE,
+    ModelStreamEvent, NewSession, Session, SessionId, SessionStore, TokenUsage, TurnId, TurnStatus, MAX_PAGE_SIZE,
 };
 use astra_provider_openai_compatible::{OpenAiCompatibleConfig, OpenAiCompatibleProvider};
 use astra_storage_sqlite::{
