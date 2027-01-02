@@ -828,7 +828,7 @@ mod tests {
         runtime: AstraRuntime,
         conversation: Option<Arc<ConversationApiState>>,
     ) -> Router {
-        let peer = ConnectInfo("127.0.0.1:12345".parse().unwrap());
+        let peer = ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap());
         app(runtime, conversation).layer(Extension(peer))
     }
 
