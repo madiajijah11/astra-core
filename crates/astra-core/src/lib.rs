@@ -35,8 +35,7 @@ pub use agent::{
 };
 pub use config::{
     ApiConfig, AstraConfig, ConversationApiConfig, ConversationToolConfig, MemoryMaintenanceConfig,
-    ObservabilityConfig,
-    RuntimeConfig,
+    ObservabilityConfig, RuntimeConfig,
 };
 pub use conversation::{
     ConversationEventStream, ConversationRequest, ConversationResponse, ConversationService,

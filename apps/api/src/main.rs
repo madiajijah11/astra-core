@@ -1190,10 +1190,7 @@ mod tests {
             }
         }
 
-        async fn stream(
-            &self,
-            request: astra_core::ModelRequest,
-        ) -> Result<ModelEventStream> {
+        async fn stream(&self, request: astra_core::ModelRequest) -> Result<ModelEventStream> {
             self.requests.lock().await.push(request.clone());
             let events = if request.tool_exchanges.is_empty() {
                 let tool_name = request
@@ -1238,13 +1235,9 @@ mod tests {
     }
 
     async fn test_conversation_state(database_path: &Path) -> Arc<ConversationApiState> {
-        test_conversation_state_with_provider(
-            database_path,
-            Arc::new(MockProvider),
-            Vec::new(),
-        )
-        .await
-        .0
+        test_conversation_state_with_provider(database_path, Arc::new(MockProvider), Vec::new())
+            .await
+            .0
     }
 
     async fn test_conversation_state_with_provider(
@@ -1279,7 +1272,10 @@ mod tests {
         let turns: Arc<dyn ConversationTurnStore> = store.clone();
         let sessions: Arc<dyn SessionStore> = store.clone();
         let memory = Arc::new(MemoryEngine::new(store.clone()));
-        if allowed_tools.iter().any(|tool| tool == MEMORY_SEARCH_TOOL_ID) {
+        if allowed_tools
+            .iter()
+            .any(|tool| tool == MEMORY_SEARCH_TOOL_ID)
+        {
             let now_ms = unix_timestamp_ms().unwrap();
             memory
                 .remember(astra_core::NewMemory {
@@ -1306,7 +1302,9 @@ mod tests {
                     namespace: astra_core::MemoryNamespace::Shared,
                     kind: astra_core::MemoryKind::Fact,
                     title: Some("Astra Core shared record".into()),
-                    content: "SHARED MEMORY SECRET: this record must never be visible to the agent tool.".into(),
+                    content:
+                        "SHARED MEMORY SECRET: this record must never be visible to the agent tool."
+                            .into(),
                     tags: vec!["astra".into(), "shared".into()],
                     provenance: astra_core::MemoryProvenance {
                         origin: astra_core::MemoryOrigin::UserProvided,
@@ -1353,7 +1351,7 @@ mod tests {
         )
     }
 
-        fn test_runtime() -> AstraRuntime {
+    fn test_runtime() -> AstraRuntime {
         let runtime = AstraRuntime::new(AstraConfig::default()).unwrap();
         runtime.start().unwrap();
         runtime
@@ -1578,16 +1576,13 @@ mod tests {
 
         let deny = ToolEngine::new(
             registry.clone(),
-            Arc::new(ToolAllowlistPolicy::new(
-                Vec::<(String, ToolId)>::new(),
-            )),
+            Arc::new(ToolAllowlistPolicy::new(Vec::<(String, ToolId)>::new())),
             Arc::new(astra_core::InMemoryToolAuditSink::new()),
         );
-        assert!(
-            deny.available_read_only_definitions("api-assistant", None)
-                .await
-                .is_empty()
-        );
+        assert!(deny
+            .available_read_only_definitions("api-assistant", None)
+            .await
+            .is_empty());
 
         let allow = ToolEngine::new(
             registry,
@@ -1603,12 +1598,10 @@ mod tests {
         assert_eq!(definitions.len(), 1);
         assert_eq!(definitions[0].id.as_str(), MEMORY_SEARCH_TOOL_ID);
         assert_eq!(definitions[0].execution_class, ToolExecutionClass::ReadOnly);
-        assert!(
-            allow
-                .available_read_only_definitions("other-agent", None)
-                .await
-                .is_empty()
-        );
+        assert!(allow
+            .available_read_only_definitions("other-agent", None)
+            .await
+            .is_empty());
     }
 
     #[tokio::test]
@@ -1660,10 +1653,7 @@ mod tests {
             .unwrap();
         let response: TurnResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(response.turn.status, TurnStatus::Completed);
-        assert_eq!(
-            response.output,
-            "I found the private Astra Core memory."
-        );
+        assert_eq!(response.output, "I found the private Astra Core memory.");
 
         let requests = provider.requests.lock().await;
         assert_eq!(requests.len(), 2);
